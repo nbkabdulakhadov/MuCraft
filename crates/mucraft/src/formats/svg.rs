@@ -556,13 +556,35 @@ impl Default for Style {
     }
 }
 
-struct Ctx<'a> {
+struct Ctx<'a, 'd> {
     dev: &'a mut dyn Device,
     fonts: HashMap<(String, bool, bool), Option<Arc<TextFont>>>,
     depth: u32,
     vp: (f32, f32),
     /// Render the next element without its filter (it is being filtered).
     skip_filter: bool,
+    /// Containers being rendered (for BackgroundImage): element, its style
+    /// and matrix, and the index of the child being rendered.
+    anc: Vec<Frame<'d>>,
+}
+
+#[derive(Clone)]
+struct Frame<'d> {
+    e: &'d Element,
+    s: Style,
+    m: Matrix,
+    child: usize,
+}
+
+/// A run of text laid out but not yet anchored.
+struct Run {
+    text: String,
+    style: Style,
+    opacity: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    font: Arc<TextFont>,
 }
 
 /// The id in a `url(#id)` reference.
@@ -913,7 +935,7 @@ impl SvgDocument {
         Some((Shading::from_lut(kind, lut), m))
     }
 
-    fn paint(&self, ctx: &mut Ctx<'_>, path: &Path, s: &Style, ctm: &Matrix, opacity: f32) {
+    fn paint<'d>(&'d self, ctx: &mut Ctx<'_, 'd>, path: &Path, s: &Style, ctm: &Matrix, opacity: f32) {
         let bb = path.bounds();
         match &s.fill {
             Fill::Color(c) => ctx.dev.fill_path(path, s.even_odd, ctm, &PaintState { paint: DPaint::Solid(*c), alpha: s.fill_opacity * opacity, blend: BlendMode::Normal }),
@@ -950,7 +972,7 @@ impl SvgDocument {
         }
     }
 
-    fn font(&self, ctx: &mut Ctx<'_>, s: &Style) -> Option<Arc<TextFont>> {
+    fn font(&self, ctx: &mut Ctx<'_, '_>, s: &Style) -> Option<Arc<TextFont>> {
         let key = (s.font_family.clone(), s.bold, s.italic);
         if let Some(f) = ctx.fonts.get(&key) {
             return f.clone();
@@ -960,44 +982,68 @@ impl SvgDocument {
         f
     }
 
-    fn text(&self, ctx: &mut Ctx<'_>, e: &Element, s: &Style, ctm: &Matrix, opacity: f32, pos: &mut (f32, f32), out_text: &mut String) {
+    /// Lays out the text of `e` (and its tspans) into chunks: a new chunk
+    /// starts at every absolute x/y position. Whitespace is collapsed.
+    #[allow(clippy::too_many_arguments)]
+    fn text_layout(&self, ctx: &mut Ctx<'_, '_>, e: &Element, s: &Style, opacity: f32, pos: &mut (f32, f32), chunks: &mut Vec<Vec<Run>>, space: &mut bool) {
         let vp = ctx.vp;
-        if let Some(x) = e.attr("x").and_then(|v| numbers(v).first().copied()) {
-            pos.0 = x;
-        }
-        if let Some(y) = e.attr("y").and_then(|v| numbers(v).first().copied()) {
-            pos.1 = y;
-        }
-        pos.0 += e.attr("dx").and_then(|v| parse_len(v, s.font_size, vp.0)).unwrap_or(0.0);
-        pos.1 += e.attr("dy").and_then(|v| parse_len(v, s.font_size, vp.1)).unwrap_or(0.0);
+        let xs = e.attr("x").map(numbers).unwrap_or_default();
+        let ys = e.attr("y").map(numbers).unwrap_or_default();
+        let dxs: Vec<f32> = e.attr("dx").map(|v| v.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()).filter_map(|t| parse_len(t, s.font_size, vp.0)).collect()).unwrap_or_default();
+        let dys: Vec<f32> = e.attr("dy").map(|v| v.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()).filter_map(|t| parse_len(t, s.font_size, vp.1)).collect()).unwrap_or_default();
         let Some(font) = self.font(ctx, s) else { return };
+        // Per-character positions apply to this element's first characters.
+        let mut ci = 0usize;
         for c in &e.children {
             match c {
                 Node::Text(t) => {
-                    let t: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
-                    let t = if t.is_empty() { continue } else { t };
-                    let w = font.measure(&t, s.font_size);
-                    let x0 = match s.anchor {
-                        1 => pos.0 - w / 2.0,
-                        2 => pos.0 - w,
-                        _ => pos.0,
+                    let mut cur = String::new();
+                    let flush = |cur: &mut String, pos: &mut (f32, f32), chunks: &mut Vec<Vec<Run>>| {
+                        if cur.is_empty() {
+                            return;
+                        }
+                        let w = font.measure(cur, s.font_size);
+                        if chunks.is_empty() {
+                            chunks.push(Vec::new());
+                        }
+                        chunks.last_mut().unwrap().push(Run { text: std::mem::take(cur), style: s.clone(), opacity, x: pos.0, y: pos.1, w, font: font.clone() });
+                        pos.0 += w;
                     };
-                    let col = match s.fill {
-                        Fill::Color(c) => Some(c),
-                        _ => None,
-                    };
-                    if let Some(col) = col {
-                        let ps = PaintState { paint: DPaint::Solid(col), alpha: s.fill_opacity * opacity, blend: BlendMode::Normal };
-                        font.draw(ctx.dev, &t, x0, pos.1, s.font_size, ctm, &ps);
+                    for ch in t.chars() {
+                        let ch = if ch.is_whitespace() { ' ' } else { ch };
+                        if ch == ' ' {
+                            if *space {
+                                continue;
+                            }
+                            *space = true;
+                        } else {
+                            *space = false;
+                        }
+                        let (ax, ay) = (xs.get(ci).copied(), ys.get(ci).copied());
+                        let (dx, dy) = (dxs.get(ci).copied(), dys.get(ci).copied());
+                        if ax.is_some() || ay.is_some() || dx.is_some() || dy.is_some() {
+                            flush(&mut cur, pos, chunks);
+                            if let Some(x) = ax {
+                                pos.0 = x;
+                            }
+                            if let Some(y) = ay {
+                                pos.1 = y;
+                            }
+                            pos.0 += dx.unwrap_or(0.0);
+                            pos.1 += dy.unwrap_or(0.0);
+                            if ax.is_some() || ay.is_some() {
+                                chunks.push(Vec::new());
+                            }
+                        }
+                        cur.push(ch);
+                        ci += 1;
                     }
-                    out_text.push_str(&t);
-                    out_text.push(' ');
-                    pos.0 = x0 + w;
+                    flush(&mut cur, pos, chunks);
                 }
-                Node::Element(ch) if ch.tag() == "tspan" => {
+                Node::Element(ch) if ch.tag() == "tspan" || ch.tag() == "a" => {
                     let (cs, op) = self.style(ch, s);
                     if cs.visible {
-                        self.text(ctx, ch, &cs, ctm, opacity * op, pos, out_text);
+                        self.text_layout(ctx, ch, &cs, opacity * op, pos, chunks, space);
                     }
                 }
                 _ => {}
@@ -1005,7 +1051,39 @@ impl SvgDocument {
         }
     }
 
-    fn element(&self, ctx: &mut Ctx<'_>, e: &Element, parent: &Style, ctm: &Matrix, out_text: &mut String) {
+    fn text(&self, ctx: &mut Ctx<'_, '_>, e: &Element, s: &Style, ctm: &Matrix, opacity: f32, out_text: &mut String) {
+        let mut chunks: Vec<Vec<Run>> = vec![Vec::new()];
+        let mut pos = (0.0, 0.0);
+        let mut space = true; // drop leading whitespace
+        self.text_layout(ctx, e, s, opacity, &mut pos, &mut chunks, &mut space);
+        // Trailing whitespace of the whole text is not drawn.
+        if let Some(last) = chunks.iter_mut().rev().find(|c| !c.is_empty()).and_then(|c| c.last_mut()) {
+            let trimmed = last.text.trim_end().to_string();
+            if trimmed.len() != last.text.len() {
+                last.w = last.font.measure(&trimmed, last.style.font_size);
+                last.text = trimmed;
+            }
+        }
+        for chunk in chunks.iter().filter(|c| !c.is_empty()) {
+            let x0 = chunk.first().unwrap().x;
+            let x1 = chunk.iter().map(|r| r.x + r.w).fold(x0, f32::max);
+            let shift = match chunk[0].style.anchor {
+                1 => -(x1 - x0) / 2.0,
+                2 => -(x1 - x0),
+                _ => 0.0,
+            };
+            for r in chunk {
+                if let Fill::Color(col) = r.style.fill {
+                    let ps = PaintState { paint: DPaint::Solid(col), alpha: r.style.fill_opacity * r.opacity, blend: BlendMode::Normal };
+                    r.font.draw(ctx.dev, &r.text, r.x + shift, r.y, r.style.font_size, ctm, &ps);
+                }
+                out_text.push_str(&r.text);
+            }
+            out_text.push(' ');
+        }
+    }
+
+    fn element<'d>(&'d self, ctx: &mut Ctx<'_, 'd>, e: &'d Element, parent: &Style, ctm: &Matrix, out_text: &mut String) {
         if ctx.depth > 64 {
             return;
         }
@@ -1082,9 +1160,14 @@ impl SvgDocument {
                     let (x, y) = (self.len(e, "x", &s, ctx.vp.0), self.len(e, "y", &s, ctx.vp.1));
                     m = Matrix::translate(x, y).concat(&m);
                 }
-                for c in e.elements() {
+                ctx.anc.push(Frame { e, s: s.clone(), m, child: 0 });
+                for (i, c) in e.elements().enumerate() {
+                    if let Some(f) = ctx.anc.last_mut() {
+                        f.child = i;
+                    }
                     self.element(ctx, c, &s, &m, out_text);
                 }
+                ctx.anc.pop();
             }
             "use" => {
                 let href = e.attr("href").unwrap_or("").trim_start_matches('#');
@@ -1101,8 +1184,7 @@ impl SvgDocument {
                 }
             }
             "text" => {
-                let mut pos = (0.0, 0.0);
-                self.text(ctx, e, &s, &m, child_opacity, &mut pos, out_text);
+                self.text(ctx, e, &s, &m, child_opacity, out_text);
                 out_text.push('\n');
             }
             "image" => {
@@ -1162,7 +1244,7 @@ impl SvgDocument {
 
     /// Bounding box of an element's geometry in its own user space (after
     /// its `transform`), without stroke.
-    fn bbox(&self, ctx: &mut Ctx<'_>, e: &Element, s: &Style) -> Option<Rect> {
+    fn bbox(&self, ctx: &mut Ctx<'_, '_>, e: &Element, s: &Style) -> Option<Rect> {
         if ctx.depth > 64 {
             return None;
         }
@@ -1233,7 +1315,7 @@ impl SvgDocument {
 
     /// Tiles a pattern over the current clip (`bb`: the painted shape's
     /// bounds in user space, `ctm`: user space to device).
-    fn pattern(&self, ctx: &mut Ctx<'_>, pe: &Element, bb: Rect, ctm: &Matrix, alpha: f32) {
+    fn pattern<'d>(&'d self, ctx: &mut Ctx<'_, 'd>, pe: &'d Element, bb: Rect, ctm: &Matrix, alpha: f32) {
         if ctx.depth > 16 || alpha <= 0.0 {
             return;
         }
@@ -1303,7 +1385,7 @@ impl SvgDocument {
     }
 
     /// Draws start/mid/end markers at a path's vertices.
-    fn markers(&self, ctx: &mut Ctx<'_>, p: &Path, s: &Style, ctm: &Matrix) {
+    fn markers<'d>(&'d self, ctx: &mut Ctx<'_, 'd>, p: &Path, s: &Style, ctm: &Matrix) {
         // (point, incoming angle, outgoing angle) per vertex, degrees.
         let mut verts: Vec<(Point, Option<f32>, Option<f32>)> = Vec::new();
         let ang = |a: Point, b: Point| -> Option<f32> {
@@ -1400,7 +1482,7 @@ impl SvgDocument {
         }
     }
 
-    fn marker(&self, ctx: &mut Ctx<'_>, me: &Element, at: Point, angle: f32, stroke_width: f32, ctm: &Matrix) {
+    fn marker<'d>(&'d self, ctx: &mut Ctx<'_, 'd>, me: &'d Element, at: Point, angle: f32, stroke_width: f32, ctm: &Matrix) {
         if ctx.depth > 32 {
             return;
         }
@@ -1438,24 +1520,47 @@ impl SvgDocument {
         }
     }
 
+    /// A filter attribute, following `href` inheritance.
+    fn filter_attr<'e>(&'e self, fe: &'e Element, name: &str) -> Option<&'e str> {
+        let mut cur = fe;
+        for _ in 0..8 {
+            if let Some(v) = cur.attr(name) {
+                return Some(v);
+            }
+            cur = self.ids.get(cur.attr("href")?.trim_start_matches('#'))?;
+        }
+        None
+    }
+
     /// Renders `e` into an offscreen image, runs filter `fe` on it and draws
     /// the result.
-    fn filtered(&self, ctx: &mut Ctx<'_>, e: &Element, parent: &Style, ctm: &Matrix, fe: &Element) {
+    fn filtered<'d>(&'d self, ctx: &mut Ctx<'_, 'd>, e: &'d Element, parent: &Style, ctm: &Matrix, fe: &'d Element) {
         let (s, _) = self.style(e, parent);
         let m = e.attr("transform").map(parse_transform).unwrap_or_default().concat(ctm);
         let bb = self.bbox(ctx, e, &s).unwrap_or(Rect::EMPTY);
-        let units_bbox = fe.attr("filterUnits") != Some("userSpaceOnUse");
+        let units_bbox = self.filter_attr(fe, "filterUnits") != Some("userSpaceOnUse");
         if units_bbox && (bb.width() <= 0.0 || bb.height() <= 0.0) {
             return;
         }
-        let x = region_val(fe.attr("x"), units_bbox, -0.1, bb.width(), bb.x0, ctx.vp.0);
-        let y = region_val(fe.attr("y"), units_bbox, -0.1, bb.height(), bb.y0, ctx.vp.1);
-        let w = region_val(fe.attr("width"), units_bbox, 1.2, bb.width(), 0.0, ctx.vp.0);
-        let h = region_val(fe.attr("height"), units_bbox, 1.2, bb.height(), 0.0, ctx.vp.1);
+        let x = region_val(self.filter_attr(fe, "x"), units_bbox, -0.1, bb.width(), bb.x0, ctx.vp.0);
+        let y = region_val(self.filter_attr(fe, "y"), units_bbox, -0.1, bb.height(), bb.y0, ctx.vp.1);
+        let w = region_val(self.filter_attr(fe, "width"), units_bbox, 1.2, bb.width(), 0.0, ctx.vp.0);
+        let h = region_val(self.filter_attr(fe, "height"), units_bbox, 1.2, bb.height(), 0.0, ctx.vp.1);
         let region = Rect::new(x, y, x + w, y + h);
         let dev_r = m.transform_rect(&region).intersect(&ctx.dev.clip_bounds());
         if dev_r.is_empty() || !dev_r.x0.is_finite() || !dev_r.x1.is_finite() {
             return;
+        }
+        // Primitives come from the first filter in the href chain that has any.
+        let mut prims = fe;
+        for _ in 0..8 {
+            if prims.elements().next().is_some() {
+                break;
+            }
+            match prims.attr("href").and_then(|h| self.ids.get(h.trim_start_matches('#'))) {
+                Some(n) => prims = n,
+                None => break,
+            }
         }
         let ir = dev_r.round_out();
         let (dw, dh) = (ir.width().max(1) as f32, ir.height().max(1) as f32);
@@ -1463,16 +1568,41 @@ impl SvgDocument {
         let sc = (16_000_000.0 / (dw * dh)).sqrt().min(1.0);
         let (pw, ph) = ((dw * sc).ceil().max(1.0) as i32, (dh * sc).ceil().max(1.0) as i32);
         let to_off = Matrix::translate(-ir.x0 as f32, -ir.y0 as f32).concat(&Matrix::scale(sc, sc));
-        let mut dd = DrawDevice::new(Pixmap::new(IRect::new(0, 0, pw, ph), 4, true), None);
-        {
-            let mut c2 = Ctx { dev: &mut dd, fonts: HashMap::new(), depth: ctx.depth + 1, vp: ctx.vp, skip_filter: true };
+        let render = |this: &'d Self, ctx: &mut Ctx<'_, 'd>, f: &mut dyn FnMut(&'d Self, &mut Ctx<'_, 'd>)| -> super::svg_filter::Buf {
+            let mut dd = DrawDevice::new(Pixmap::new(IRect::new(0, 0, pw, ph), 4, true), None);
+            {
+                let mut c2 = Ctx { dev: &mut dd, fonts: HashMap::new(), depth: ctx.depth + 1, vp: ctx.vp, skip_filter: false, anc: ctx.anc.clone() };
+                f(this, &mut c2);
+            }
+            let pix = dd.finish();
+            super::svg_filter::Buf::from_rgba8(pw as usize, ph as usize, &pix.data)
+        };
+        let src = render(self, ctx, &mut |this, c2| {
+            c2.skip_filter = true;
             let mut sink = String::new();
-            self.element(&mut c2, e, parent, &ctm.concat(&to_off), &mut sink);
-        }
-        let pix = dd.finish();
-        let src = super::svg_filter::Buf::from_rgba8(pw as usize, ph as usize, &pix.data);
-        let geom = super::svg_filter::FilterGeom { to_px: m.concat(&to_off), bbox: bb, region, primitive_bbox_units: fe.attr("primitiveUnits") == Some("objectBoundingBox") };
-        let out = super::svg_filter::apply(fe, src, &geom);
+            this.element(c2, e, parent, &ctm.concat(&to_off), &mut sink);
+        });
+        // BackgroundImage: what the nearest container with
+        // enable-background="new" drew before this element.
+        let uses_bg = prims.elements().any(|p| ["in", "in2"].iter().any(|a| matches!(p.attr(a), Some("BackgroundImage") | Some("BackgroundAlpha"))));
+        let background = if uses_bg {
+            let start = ctx.anc.iter().rposition(|f| self.prop(f.e, "enable-background").map(|v| v.trim_start().starts_with("new")).unwrap_or(false));
+            start.map(|st| {
+                let frames: Vec<Frame<'d>> = ctx.anc[st..].to_vec();
+                render(self, ctx, &mut |this, c2| {
+                    let mut sink = String::new();
+                    for f in &frames {
+                        for c in f.e.elements().take(f.child) {
+                            this.element(c2, c, &f.s, &f.m.concat(&to_off), &mut sink);
+                        }
+                    }
+                })
+            })
+        } else {
+            None
+        };
+        let geom = super::svg_filter::FilterGeom { to_px: m.concat(&to_off), bbox: bb, region, primitive_bbox_units: self.filter_attr(fe, "primitiveUnits") == Some("objectBoundingBox") };
+        let out = super::svg_filter::apply(fe, prims, src, background, &geom);
         let img = Image { w: pw as u32, h: ph as u32, n: 4, data: Arc::new(out.to_rgba8()), interpolate: true };
         let im = Matrix::new(dw, 0.0, 0.0, -dh, ir.x0 as f32, ir.y0 as f32 + dh);
         ctx.dev.fill_image(&img, &im, 1.0, BlendMode::Normal);
@@ -1496,7 +1626,7 @@ impl PagedDocument for SvgDocument {
         (self.width, self.height)
     }
     fn run_page(&self, _: usize, dev: &mut dyn Device, ctm: &Matrix) {
-        let mut ctx = Ctx { dev, fonts: HashMap::new(), depth: 0, vp: (self.width, self.height), skip_filter: false };
+        let mut ctx = Ctx { dev, fonts: HashMap::new(), depth: 0, vp: (self.width, self.height), skip_filter: false, anc: Vec::new() };
         let m = self.view.concat(ctm);
         let mut text = String::new();
         self.element(&mut ctx, &self.root, &Style::default(), &m, &mut text);
@@ -1552,6 +1682,16 @@ mod tests {
         let p = render(r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><defs><filter id="f" x="0" y="0" width="2" height="2"><feOffset dx="10" dy="0"/></filter></defs><rect x="5" y="5" width="10" height="10" fill="#f0f" filter="url(#f)"/></svg>"##);
         assert_eq!(px(&p, 20, 10), [255, 0, 255]);
         assert_eq!(px(&p, 8, 10), [255, 255, 255]);
+    }
+
+    #[test]
+    fn background_image_and_lighting() {
+        // The filtered (invisible) rect shows the background shifted right.
+        let p = render(r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="40" height="20"><feOffset in="BackgroundImage" dx="20"/></filter></defs><g enable-background="new"><rect width="10" height="10" fill="#00f"/><rect x="0" y="0" width="1" height="1" fill-opacity="0" filter="url(#f)"/></g></svg>"##);
+        assert_eq!(px(&p, 25, 5), [0, 0, 255]);
+        // A flat surface lit from straight above: diffuse colour = light colour.
+        let p = render(r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><defs><filter id="l" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feDiffuseLighting lighting-color="#808080"><feDistantLight elevation="90"/></feDiffuseLighting></filter></defs><rect width="20" height="20" fill="#000" filter="url(#l)"/></svg>"##);
+        assert_eq!(px(&p, 10, 10), [128, 128, 128]);
     }
 
     #[test]

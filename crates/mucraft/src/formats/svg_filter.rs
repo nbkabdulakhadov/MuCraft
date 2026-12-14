@@ -1,10 +1,11 @@
 //! SVG filter effects (Filter Effects Module Level 1) on premultiplied RGBA
 //! float buffers: feGaussianBlur, feOffset, feFlood, feColorMatrix,
 //! feComposite, feMerge, feBlend, feDropShadow, feMorphology,
-//! feComponentTransfer, feTile, feImage (data URIs), feConvolveMatrix and
-//! feTurbulence, with named results, primitive subregions and
-//! `color-interpolation-filters` (linearRGB by default). Lighting
-//! primitives pass their input through.
+//! feComponentTransfer, feTile, feImage (data URIs), feConvolveMatrix,
+//! feTurbulence, feDiffuseLighting and feSpecularLighting (distant, point
+//! and spot lights), with named results, primitive subregions,
+//! BackgroundImage inputs and `color-interpolation-filters` (linearRGB by
+//! default).
 
 use super::xml::Element;
 use crate::geom::{Matrix, Rect};
@@ -619,12 +620,117 @@ fn turbulence(e: &Element, g: &FilterGeom, w: usize, h: usize) -> Buf {
     out
 }
 
+/// Surface normal from the alpha channel with the filter spec's Sobel
+/// kernels (one-sided at the edges).
+fn normal(a: &Buf, x: usize, y: usize, ss: f32) -> (f32, f32) {
+    let (w, h) = (a.w as i64, a.h as i64);
+    let (x, y) = (x as i64, y as i64);
+    let al = |x: i64, y: i64| a.px[(y * w + x) as usize][3];
+    let (xl, xr) = (if x > 0 { x - 1 } else { x }, if x + 1 < w { x + 1 } else { x });
+    let (yt, yb) = (if y > 0 { y - 1 } else { y }, if y + 1 < h { y + 1 } else { y });
+    let rows: Vec<(i64, f32)> = [(y - 1, 1.0), (y, 2.0), (y + 1, 1.0)].into_iter().filter(|&(r, _)| r >= 0 && r < h).collect();
+    let cols: Vec<(i64, f32)> = [(x - 1, 1.0), (x, 2.0), (x + 1, 1.0)].into_iter().filter(|&(c, _)| c >= 0 && c < w).collect();
+    let nx = if xr > xl {
+        let sum: f32 = rows.iter().map(|&(r, wt)| wt * (al(xr, r) - al(xl, r))).sum();
+        let ws: f32 = rows.iter().map(|r| r.1).sum();
+        -ss * 2.0 / ((xr - xl) as f32 * ws) * sum
+    } else {
+        0.0
+    };
+    let ny = if yb > yt {
+        let sum: f32 = cols.iter().map(|&(c, wt)| wt * (al(c, yb) - al(c, yt))).sum();
+        let ws: f32 = cols.iter().map(|c| c.1).sum();
+        -ss * 2.0 / ((yb - yt) as f32 * ws) * sum
+    } else {
+        0.0
+    };
+    (nx, ny)
+}
+
+/// feDiffuseLighting / feSpecularLighting.
+fn lighting(b: &Buf, e: &Element, g: &FilterGeom, linear: bool, specular: bool) -> Buf {
+    let ss = attr_num(e, "surfaceScale", 1.0);
+    let k = attr_num(e, if specular { "specularConstant" } else { "diffuseConstant" }, 1.0);
+    let spec_exp = attr_num(e, "specularExponent", 1.0).clamp(1.0, 128.0);
+    let col = prop(e, "lighting-color").and_then(|v| super::svg::parse_color(&v, [255, 255, 255])).unwrap_or([255, 255, 255]);
+    let lc = col.map(|c| {
+        let v = c as f32 / 255.0;
+        if linear {
+            to_linear(v)
+        } else {
+            v
+        }
+    });
+    let Some(light) = e.elements().find(|l| matches!(l.tag(), "feDistantLight" | "fePointLight" | "feSpotLight")) else { return Buf::new(b.w, b.h) };
+    // Light positions in buffer pixels; z scaled like x and y.
+    let (sx, sy) = g.scale();
+    let zs = (sx * sy).sqrt();
+    let pos = |px: &str, py: &str, pz: &str| -> [f32; 3] {
+        let (mut x, mut y, mut z) = (attr_num(light, px, 0.0), attr_num(light, py, 0.0), attr_num(light, pz, 0.0));
+        if g.primitive_bbox_units {
+            x = g.bbox.x0 + x * g.bbox.width();
+            y = g.bbox.y0 + y * g.bbox.height();
+            z *= ((g.bbox.width().powi(2) + g.bbox.height().powi(2)) / 2.0).sqrt();
+        }
+        let (dx, dy) = g.to_px.transform_xy(x, y);
+        [dx, dy, z * zs]
+    };
+    let norm = |v: [f32; 3]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-9);
+        [v[0] / l, v[1] / l, v[2] / l]
+    };
+    let distant = (light.tag() == "feDistantLight").then(|| {
+        let (az, el) = (attr_num(light, "azimuth", 0.0).to_radians(), attr_num(light, "elevation", 0.0).to_radians());
+        [az.cos() * el.cos(), az.sin() * el.cos(), el.sin()]
+    });
+    let lpos = pos("x", "y", "z");
+    let spot = (light.tag() == "feSpotLight").then(|| {
+        let at = pos("pointsAtX", "pointsAtY", "pointsAtZ");
+        let s = norm([at[0] - lpos[0], at[1] - lpos[1], at[2] - lpos[2]]);
+        let exp = attr_num(light, "specularExponent", 1.0);
+        let cone = light.attr("limitingConeAngle").and_then(|v| v.trim().parse::<f32>().ok()).map(|a| a.abs().to_radians().cos());
+        (s, exp, cone)
+    });
+    let mut out = Buf::new(b.w, b.h);
+    for y in 0..b.h {
+        for x in 0..b.w {
+            let (nx, ny) = normal(b, x, y, ss);
+            let n = norm([nx, ny, 1.0]);
+            let z = ss * b.px[y * b.w + x][3];
+            let l = match distant {
+                Some(d) => d,
+                None => norm([lpos[0] - (x as f32 + 0.5), lpos[1] - (y as f32 + 0.5), lpos[2] - z]),
+            };
+            let mut c = lc;
+            if let Some((s, exp, cone)) = spot {
+                let minus_ls = -(l[0] * s[0] + l[1] * s[1] + l[2] * s[2]);
+                let f = if minus_ls <= 0.0 || cone.map(|c| minus_ls < c).unwrap_or(false) { 0.0 } else { minus_ls.powf(exp) };
+                c = c.map(|v| v * f);
+            }
+            out.px[y * b.w + x] = if specular {
+                let h = norm([l[0], l[1], l[2] + 1.0]);
+                let f = k * (n[0] * h[0] + n[1] * h[1] + n[2] * h[2]).max(0.0).powf(spec_exp);
+                let r = c.map(|v| (v * f).clamp(0.0, 1.0));
+                let a = r[0].max(r[1]).max(r[2]);
+                [r[0].min(a), r[1].min(a), r[2].min(a), a]
+            } else {
+                let f = k * (n[0] * l[0] + n[1] * l[1] + n[2] * l[2]).max(0.0);
+                let r = c.map(|v| (v * f).clamp(0.0, 1.0));
+                [r[0], r[1], r[2], 1.0]
+            };
+        }
+    }
+    out
+}
+
 /// Resolves `in`/`in2`: a named result or a standard input.
-fn input(name: Option<&str>, results: &[(String, Buf, bool)], source: &(Buf, bool), last: &(Buf, bool)) -> (Buf, bool) {
+fn input(name: Option<&str>, results: &[(String, Buf, bool)], source: &(Buf, bool), last: &(Buf, bool), bg: &(Buf, bool)) -> (Buf, bool) {
     match name {
         Some("SourceGraphic") => source.clone(),
         Some("SourceAlpha") => (source.0.map(|p| [0.0, 0.0, 0.0, p[3]]), source.1),
-        Some("BackgroundImage") | Some("BackgroundAlpha") | Some("FillPaint") | Some("StrokePaint") => (Buf::new(source.0.w, source.0.h), source.1),
+        Some("BackgroundImage") => bg.clone(),
+        Some("BackgroundAlpha") => (bg.0.map(|p| [0.0, 0.0, 0.0, p[3]]), bg.1),
+        Some("FillPaint") | Some("StrokePaint") => (Buf::new(source.0.w, source.0.h), source.1),
         Some(n) => results.iter().rev().find(|r| r.0 == n).map(|r| (r.1.clone(), r.2)).unwrap_or_else(|| last.clone()),
         None => last.clone(),
     }
@@ -698,21 +804,23 @@ fn clip_subregion(b: &mut Buf, e: &Element, g: &FilterGeom) {
     }
 }
 
-/// Runs the primitives of `filter` on `source` (sRGB, premultiplied).
-pub fn apply(filter: &Element, source: Buf, g: &FilterGeom) -> Buf {
+/// Runs the primitives (children of `prims`) of `filter` on `source` and
+/// the optional `background` (both sRGB, premultiplied).
+pub fn apply(filter: &Element, prims: &Element, source: Buf, background: Option<Buf>, g: &FilterGeom) -> Buf {
     let default_linear = prop(filter, "color-interpolation-filters").map(|v| v != "sRGB").unwrap_or(true);
     let (w, h) = (source.w, source.h);
+    let bg = (background.unwrap_or_else(|| Buf::new(w, h)), false);
     let src = (source, false);
     let mut results: Vec<(String, Buf, bool)> = Vec::new();
     let mut last = src.clone();
-    for e in filter.elements() {
+    for e in prims.elements() {
         let tag = e.tag();
         if !tag.starts_with("fe") {
             continue;
         }
         let linear = prop(e, "color-interpolation-filters").map(|v| v != "sRGB").unwrap_or(default_linear);
-        let in1 = || in_space(input(e.attr("in"), &results, &src, &last), linear);
-        let in2 = || in_space(input(e.attr("in2"), &results, &src, &last), linear);
+        let in1 = || in_space(input(e.attr("in"), &results, &src, &last, &bg), linear);
+        let in2 = || in_space(input(e.attr("in2"), &results, &src, &last, &bg), linear);
         let mut out = match tag {
             "feGaussianBlur" => {
                 let sd = e.attr("stdDeviation").map(num_list).unwrap_or_default();
@@ -734,7 +842,7 @@ pub fn apply(filter: &Element, source: Buf, g: &FilterGeom) -> Buf {
             "feMerge" => {
                 let mut acc = Buf::new(w, h);
                 for n in e.elements().filter(|n| n.tag() == "feMergeNode") {
-                    let layer = in_space(input(n.attr("in"), &results, &src, &last), linear);
+                    let layer = in_space(input(n.attr("in"), &results, &src, &last, &bg), linear);
                     acc = composite(&layer, &acc, "over", [0.0; 4]);
                 }
                 acc
@@ -821,7 +929,9 @@ pub fn apply(filter: &Element, source: Buf, g: &FilterGeom) -> Buf {
                 }
             }
             "feTurbulence" => turbulence(e, g, w, h),
-            // Lighting and unknown primitives pass their input through.
+            "feDiffuseLighting" => lighting(&in1(), e, g, linear, false),
+            "feSpecularLighting" => lighting(&in1(), e, g, linear, true),
+            // Unknown primitives pass their input through.
             _ => in1(),
         };
         clip_subregion(&mut out, e, g);
