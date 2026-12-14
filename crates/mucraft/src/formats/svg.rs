@@ -25,14 +25,14 @@ pub struct SvgDocument {
 }
 
 #[derive(Debug, Clone)]
-struct Selector {
+pub(crate) struct Selector {
     parts: Vec<(Option<String>, Option<String>, Option<String>)>, // (tag, class, id) alternatives
 }
 
 // ---------------------------------------------------------------------------
 // Parsing helpers
 
-fn parse_len(s: &str, font_size: f32, percent_of: f32) -> Option<f32> {
+pub(crate) fn parse_len(s: &str, font_size: f32, percent_of: f32) -> Option<f32> {
     let s = s.trim();
     let (num, unit) = s.find(|c: char| c.is_ascii_alphabetic() || c == '%').map(|i| (&s[..i], &s[i..])).unwrap_or((s, ""));
     let v: f32 = num.trim().parse().ok()?;
@@ -172,7 +172,7 @@ fn named_color(n: &str) -> Option<[u8; 3]> {
     })
 }
 
-fn parse_color(s: &str, current: [u8; 3]) -> Option<[u8; 3]> {
+pub(crate) fn parse_color(s: &str, current: [u8; 3]) -> Option<[u8; 3]> {
     let s = s.trim();
     if let Some(h) = s.strip_prefix('#') {
         let h: Vec<u8> = h.bytes().filter_map(|c| (c as char).to_digit(16).map(|v| v as u8)).collect();
@@ -223,7 +223,7 @@ fn parse_selector(s: &str) -> Selector {
     Selector { parts }
 }
 
-fn parse_css(text: &str) -> Vec<(Selector, Vec<(String, String)>)> {
+pub(crate) fn parse_css(text: &str) -> Vec<(Selector, Vec<(String, String)>)> {
     let mut out = Vec::new();
     // Strip comments.
     let mut t = String::new();
@@ -243,7 +243,7 @@ fn parse_css(text: &str) -> Vec<(Selector, Vec<(String, String)>)> {
     out
 }
 
-fn parse_decls(s: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_decls(s: &str) -> Vec<(String, String)> {
     s.split(';')
         .filter_map(|d| d.split_once(':').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().trim_end_matches("!important").trim().to_string())))
         .collect()
@@ -633,6 +633,13 @@ impl SvgDocument {
     }
 
     fn matches(&self, sel: &Selector, e: &Element) -> bool {
+        css_matches(sel, e)
+    }
+}
+
+/// Whether a simple selector (tag, .class, #id, tag.class; comma lists) matches.
+pub(crate) fn css_matches(sel: &Selector, e: &Element) -> bool {
+    {
         let classes: Vec<&str> = e.attr("class").map(|c| c.split_whitespace().collect()).unwrap_or_default();
         sel.parts.iter().any(|(tag, class, id)| {
             tag.as_deref().map(|t| t == e.tag()).unwrap_or(true)
@@ -641,7 +648,9 @@ impl SvgDocument {
                 && (tag.is_some() || class.is_some() || id.is_some())
         })
     }
+}
 
+impl SvgDocument {
     /// Computes the style of `e` given its parent's.
     fn style(&self, e: &Element, parent: &Style) -> (Style, f32) {
         let mut s = parent.clone();

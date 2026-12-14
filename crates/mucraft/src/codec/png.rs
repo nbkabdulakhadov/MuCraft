@@ -129,6 +129,14 @@ pub fn decode_png(d: &[u8]) -> Option<PngImage> {
         6 => 4,
         _ => return None,
     };
+    let valid = match ctype {
+        0 => matches!(depth, 1 | 2 | 4 | 8 | 16),
+        3 => matches!(depth, 1 | 2 | 4 | 8),
+        _ => matches!(depth, 8 | 16),
+    };
+    if !valid {
+        return None;
+    }
     let bpp_bits = samples * depth as usize;
     let raw = crate::filter::flate_decode(&idat, 0).0;
     // Unfilter one (sub)image of size pw x ph starting at raw offset.

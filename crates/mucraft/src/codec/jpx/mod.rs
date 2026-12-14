@@ -320,7 +320,10 @@ fn parse_main_header(cs: &[u8]) -> Result<(Header, usize), JpxError> {
             break; // SOT
         }
         let len = rd16(cs, p + 2) as usize;
-        let seg = &cs[(p + 4).min(cs.len())..(p + 2 + len).min(cs.len())];
+        if len < 2 {
+            return err("bad marker segment length");
+        }
+        let seg = &cs[(p + 4).min(cs.len())..(p + 2 + len).min(cs.len()).max((p + 4).min(cs.len()))];
         match m {
             0x51 => {
                 if seg.len() < 36 {
@@ -1090,7 +1093,10 @@ pub fn decode(data: &[u8], opts: &JpxOptions) -> Result<JpxImage, JpxError> {
         while p + 4 <= end && cs[p] == 0xFF && cs[p + 1] != 0x93 {
             let m = cs[p + 1];
             let len = rd16(cs, p + 2) as usize;
-            let seg = &cs[(p + 4).min(end)..(p + 2 + len).min(end)];
+            if len < 2 {
+                break;
+            }
+            let seg = &cs[(p + 4).min(end)..(p + 2 + len).min(end).max((p + 4).min(end))];
             match m {
                 0x52 if seg.len() >= 5 => {
                     let scod = seg[0];

@@ -49,6 +49,7 @@ The library has **no dependencies** beyond `std`.
 **Other document formats**
 - `AnyDocument` opens files by content and renders them through the same device model as PDF; the CLI's `info`, `draw`, `text` and `bench` accept them directly.
 - SVG: shapes, path data with arcs, transforms, presentation attributes and simple CSS (`<style>`, `style=`), linear/radial gradients (units, transforms, href'd stops), `use`/`defs`/`symbol`, clip paths, group opacity, dashed strokes, text with system fonts, and data-URI images.
+- EPUB 2/3: container and OPF spine, XHTML chapters, linked/embedded/inline CSS subset (font weight/style/size/family, colour, text-align incl. justify, text-indent, margins, display:none, page breaks), and a reflow engine: headings, paragraphs, inline bold/italic/monospace/sub/sup/links, ordered and unordered lists with hanging indents, blockquotes, preformatted text, rules, images; word wrapping with glyph-accurate widths, font fallback for missing glyphs, pagination on A5 pages, each chapter on a new page, text extraction.
 - XPS (OpenXPS/MS XPS): package and fixed-document structure, Canvas/Path/Glyphs, the abbreviated geometry syntax and PathGeometry (including arcs), solid/linear/radial/image brushes (tiling), transforms, clips, opacity, static resources (local and remote dictionaries), embedded and obfuscated fonts, italic simulation, text extraction.
 - Images as documents: JPEG, PNG (all colour types, bit depths, Adam7, transparency), TIFF (none/LZW/Deflate/PackBits/CCITT/JPEG, strips and tiles), JPEG 2000, JBIG2. Comic-book archives (CBZ/ZIP of images, natural page order). Own ZIP reader (stored/deflate, ZIP64).
 
@@ -149,7 +150,7 @@ A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousand
 
 ## Not yet implemented
 
-- Other document formats MuPDF supports: EPUB (in progress), FB2/HTML, GIF/BMP/JPEG XR images; XPS visual brushes; SVG masks, filters, patterns and markers.
+- Other formats MuPDF supports: FB2, plain HTML, GIF/BMP/JPEG XR images; XPS visual brushes; SVG masks, filters, patterns and markers; EPUB tables laid out as grids, floats and CSS box model details.
 - Incremental saving (needed to keep existing signatures valid), linearization and object-stream output.
 - Full JavaScript (regular expressions, Date, the complete Acrobat API); creating signatures, ECDSA verification and certificate-chain trust validation; redaction.
 - Overprint simulation, output intents, and exact non-isolated/knockout group semantics.

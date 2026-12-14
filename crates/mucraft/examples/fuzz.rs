@@ -22,7 +22,17 @@ fn main() {
                 _ => d.truncate(p.max(10)),
             }
         }
+        let ext = f.rsplit('.').next().unwrap_or("").to_string();
         let r = panic::catch_unwind(|| {
+            if ext != "pdf" {
+                if let Ok(doc) = mucraft::AnyDocument::from_bytes(d.clone(), &ext) {
+                    for i in 0..doc.page_count().min(2) {
+                        let _ = doc.render(i, &mucraft::RenderOptions { zoom: 0.3, ..Default::default() });
+                        let _ = doc.text(i);
+                    }
+                }
+                return;
+            }
             if let Ok(doc) = mucraft::Document::from_bytes(d.clone()) {
                 let n = doc.page_count().min(3);
                 for i in 0..n {
