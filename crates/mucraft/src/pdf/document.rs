@@ -34,6 +34,17 @@ struct CryptState {
     permissions: i32,
 }
 
+/// Encryption parameters for writing objects into an encrypted file.
+#[derive(Clone)]
+pub(crate) struct WriteCrypt {
+    pub file_key: Vec<u8>,
+    pub stream_method: CryptMethod,
+    pub string_method: CryptMethod,
+    pub encrypt_metadata: bool,
+    /// The encryption dictionary (never encrypted itself).
+    pub encrypt_dict: Option<ObjRef>,
+}
+
 /// Flattened page tree entry.
 #[derive(Clone, Debug)]
 pub struct PageNode {
@@ -394,6 +405,29 @@ impl Document {
 
     pub fn data(&self) -> &[u8] {
         &self.inner.data
+    }
+
+    /// Generation number of object `num` (0 when unknown or compressed).
+    pub fn generation(&self, num: u32) -> u16 {
+        match self.entry(num) {
+            Some(XrefEntry::InFile { gen, .. }) => gen,
+            _ => 0,
+        }
+    }
+
+    /// Key and methods for encrypting objects written back into this file
+    /// (`None` when the file is unencrypted).
+    pub(crate) fn write_crypt(&self) -> Option<WriteCrypt> {
+        let cs = self.inner.crypt.read().unwrap();
+        let cs = cs.as_ref()?;
+        let enc = self.inner.trailer.get(b"Encrypt").and_then(|o| o.as_ref());
+        Some(WriteCrypt {
+            file_key: cs.file_key.clone(),
+            stream_method: cs.stream_method,
+            string_method: cs.string_method,
+            encrypt_metadata: cs.encrypt_metadata,
+            encrypt_dict: enc,
+        })
     }
 
     pub fn object_count(&self) -> usize {

@@ -1,6 +1,7 @@
 //! PDF writing: serialises objects copied (and renumbered) from one or more
 //! source documents plus new or edited objects into a fresh, unencrypted
-//! file. Used for `clean`, `merge` and form filling.
+//! file. Used for `clean`, `merge` and form filling. Edits can instead be
+//! appended as an incremental update ([`SaveMode::Incremental`]).
 
 use super::document::Document;
 use super::object::{Bytes, Dict, Name, ObjRef, Object, Stream};
@@ -306,6 +307,39 @@ fn write_string(out: &mut Vec<u8>, s: &[u8]) {
 
 // ---------------------------------------------------------------------------
 // High-level operations
+
+/// How edits to an existing document are saved.
+#[derive(Debug, Clone, Copy)]
+pub enum SaveMode {
+    /// Append the changed objects (keeps the original bytes and signatures).
+    Incremental,
+    /// Rewrite the whole file (garbage-collected, unencrypted).
+    Rewrite(WriteOptions),
+}
+
+/// Saves `doc` with objects replaced by `changes` (new objects may be
+/// inlined: nested streams become indirect objects).
+pub fn save_changes(doc: &Document, changes: Vec<(ObjRef, Object)>, mode: SaveMode) -> Result<Vec<u8>> {
+    match mode {
+        SaveMode::Incremental => {
+            let mut iw = super::incremental::IncrementalWriter::new(doc)?;
+            for (r, o) in changes {
+                iw.update(r, o);
+            }
+            iw.write()
+        }
+        SaveMode::Rewrite(opts) => {
+            let mut w = PdfWriter::new(vec![doc.clone()], opts);
+            for (r, o) in changes {
+                w.overrides.insert((0, r), o);
+            }
+            let root_src = doc.trailer().get(b"Root").cloned().unwrap_or(Object::Null);
+            let root = w.import(0, &root_src);
+            let info = doc.trailer().get(b"Info").cloned().map(|i| w.import(0, &i)).filter(|o| !o.is_null());
+            Ok(w.write(root, info))
+        }
+    }
+}
 
 /// Rewrites a document (garbage-collected, renumbered, unencrypted).
 /// With `pages`, only those pages (0-based) are kept.

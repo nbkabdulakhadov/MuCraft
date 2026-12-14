@@ -4,7 +4,7 @@
 
 use super::document::Document;
 use super::object::{Bytes, Dict, ObjRef, Object, Stream};
-use super::writer::{PdfWriter, WriteOptions};
+use super::writer::{save_changes, SaveMode};
 use crate::error::{Error, Result};
 use crate::font::encodings::decode_pdf_text_string;
 use std::collections::HashSet;
@@ -258,13 +258,19 @@ fn text_appearance(doc: &Document, widget: &Dict, field: &Dict, af: &Dict, value
     Some(Object::Stream(Arc::new(Stream { dict: sd, raw: Bytes::from_vec(c), id: None })))
 }
 
-/// Fills fields (`name=value` pairs) and returns the rewritten file.
-pub fn fill(doc: &Document, values: &[(String, String)], opts: WriteOptions) -> Result<Vec<u8>> {
+/// Fills fields (`name=value` pairs) and returns the saved file.
+pub fn fill(doc: &Document, values: &[(String, String)], mode: SaveMode) -> Result<Vec<u8>> {
+    let changes = fill_changes(doc, values)?;
+    save_changes(doc, changes, mode)
+}
+
+/// The objects that change when filling fields.
+pub fn fill_changes(doc: &Document, values: &[(String, String)]) -> Result<Vec<(ObjRef, Object)>> {
     let list = fields(doc);
     let cat = doc.catalog();
     let af_obj = doc.dict_get(&cat, b"AcroForm");
     let af = af_obj.as_dict().cloned().ok_or_else(|| Error::Other("document has no form".into()))?;
-    let mut w = PdfWriter::new(vec![doc.clone()], opts);
+    let mut changes: std::collections::HashMap<ObjRef, Object> = std::collections::HashMap::new();
     for (name, _) in values {
         if !list.iter().any(|f| &f.name == name) {
             return Err(Error::Other(format!("no such field: {name}")));
@@ -317,7 +323,7 @@ pub fn fill(doc: &Document, values: &[(String, String)], opts: WriteOptions) -> 
                     if *wid == fid {
                         nf = nw;
                     } else {
-                        w.overrides.insert((0, *wid), Object::from(nw));
+                        changes.insert(*wid, Object::from(nw));
                     }
                 }
             }
@@ -335,30 +341,32 @@ pub fn fill(doc: &Document, values: &[(String, String)], opts: WriteOptions) -> 
                     if *wid == fid {
                         nf = nw;
                     } else {
-                        w.overrides.insert((0, *wid), Object::from(nw));
+                        changes.insert(*wid, Object::from(nw));
                     }
                 }
             }
             other => return Err(Error::Unsupported(format!("filling {other} fields"))),
         }
-        w.overrides.insert((0, fid), Object::from(nf));
+        changes.insert(fid, Object::from(nf));
     }
-    // Viewers should regenerate appearances anyway.
+    // Viewers should regenerate appearances anyway, except in signed
+    // documents, whose catalog and form dictionary must stay unchanged.
+    let signed = list.iter().any(|f| f.kind == "Sig" && f.id.map(|r| !doc.dict_get(doc.get(r).as_dict().unwrap_or(&Dict::new()), b"V").is_null()).unwrap_or(false));
     let mut naf = af.clone();
     naf.set(b"NeedAppearances", Object::Bool(true));
-    if let Some(r) = cat.get(b"AcroForm").and_then(|o| o.as_ref()) {
-        w.overrides.insert((0, r), Object::from(naf));
+    if signed {
+    } else if let Some(r) = cat.get(b"AcroForm").and_then(|o| o.as_ref()) {
+        changes.insert(r, Object::from(naf));
     } else {
         let mut ncat = (*cat).clone();
         ncat.set(b"AcroForm", Object::from(naf));
         if let Some(r) = doc.trailer().get(b"Root").and_then(|o| o.as_ref()) {
-            w.overrides.insert((0, r), Object::from(ncat));
+            changes.insert(r, Object::from(ncat));
         }
     }
-    let root_src = doc.trailer().get(b"Root").cloned().unwrap_or(Object::Null);
-    let root = w.import(0, &root_src);
-    let info = doc.trailer().get(b"Info").cloned().map(|i| w.import(0, &i)).filter(|o| !o.is_null());
-    Ok(w.write(root, info))
+    let mut list: Vec<(ObjRef, Object)> = changes.into_iter().collect();
+    list.sort_by_key(|(r, _)| r.num);
+    Ok(list)
 }
 
 #[cfg(test)]

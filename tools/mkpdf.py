@@ -286,10 +286,12 @@ def sig_pdf():
     cat = p.reserve(); pages = p.reserve(); page = p.reserve()
     f = p.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>')
     sig = p.add('<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) /Rect [50 50 250 100] /F 4 /P %d 0 R >>' % page)
+    # A text field that can be filled after signing (incremental update).
+    tx = p.add('<< /Type /Annot /Subtype /Widget /FT /Tx /T (note) /Rect [50 150 250 175] /DA (/Helv 12 Tf 0 g) /F 4 /P %d 0 R >>' % page)
     c = p.add(PDF.stream('', 'BT /F1 14 Tf 50 250 Td (Signed document) Tj ET'))
-    p.set(page, '<< /Type /Page /Parent %d 0 R /MediaBox [0 0 300 300] /Contents %d 0 R /Resources << /Font << /F1 %d 0 R >> >> /Annots [%d 0 R] >>' % (pages, c, f, sig))
+    p.set(page, '<< /Type /Page /Parent %d 0 R /MediaBox [0 0 300 300] /Contents %d 0 R /Resources << /Font << /F1 %d 0 R >> >> /Annots [%d 0 R %d 0 R] >>' % (pages, c, f, sig, tx))
     p.set(pages, '<< /Type /Pages /Kids [%d 0 R] /Count 1 >>' % page)
-    p.set(cat, '<< /Type /Catalog /Pages %d 0 R /AcroForm << /Fields [%d 0 R] /SigFlags 3 >> >>' % (pages, sig))
+    p.set(cat, '<< /Type /Catalog /Pages %d 0 R /AcroForm << /Fields [%d 0 R %d 0 R] /SigFlags 3 /DR << /Font << /Helv %d 0 R >> >> >> >>' % (pages, sig, tx, f))
     p.save('unsigned.pdf', cat)
 
 sig_pdf()

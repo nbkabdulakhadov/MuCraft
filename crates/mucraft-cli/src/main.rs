@@ -20,7 +20,7 @@ usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft draw  [-r DPI] [-o OUT] [-
 mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n  \
 mucraft clean [-d] [-z] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -d decompress, -z compress; drops encryption)\n  \
 mucraft merge [-z] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft form  FILE                 (list form fields)\n  \
-mucraft fill  [-z] IN OUT NAME=VALUE ...\n  mucraft verify FILE                (check digital signatures)\n  mucraft js    [-r] FILE            (list JavaScript; -r runs document scripts)\n\n\
+mucraft fill  [-g [-z]] [-p PASSWORD] IN OUT NAME=VALUE ...  (incremental update; -g rewrites the file)\n  mucraft verify FILE                (check digital signatures)\n  mucraft js    [-r] FILE            (list JavaScript; -r runs document scripts)\n\n\
 OUT may contain %d for the page number (default: out%d.png).\n\
 PAGES: e.g. 1,3-5,N (N = last page). -A disables annotations.",
         env!("CARGO_PKG_VERSION")
@@ -460,17 +460,34 @@ fn cmd_form(argv: &[String]) {
 }
 
 fn cmd_fill(argv: &[String]) {
-    let pos: Vec<&String> = argv.iter().filter(|x| !x.starts_with('-')).collect();
+    let mut pos: Vec<&String> = Vec::new();
+    let mut password = None;
+    let mut i = 0;
+    while i < argv.len() {
+        if argv[i] == "-p" {
+            i += 1;
+            password = argv.get(i).cloned();
+        } else if !argv[i].starts_with('-') {
+            pos.push(&argv[i]);
+        }
+        i += 1;
+    }
     if pos.len() < 3 {
         usage();
     }
-    let a = parse_args(&[pos[0].clone()]);
+    let mut a = parse_args(&[pos[0].clone()]);
+    a.password = password;
     let doc = open(&a);
     let values: Vec<(String, String)> = pos[2..]
         .iter()
         .filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
         .collect();
-    write_out(pos[1], mucraft::pdf::forms::fill(&doc, &values, write_opts(argv)));
+    let mode = if argv.iter().any(|a| a == "-g") {
+        mucraft::pdf::writer::SaveMode::Rewrite(write_opts(argv))
+    } else {
+        mucraft::pdf::writer::SaveMode::Incremental
+    };
+    write_out(pos[1], mucraft::pdf::forms::fill(&doc, &values, mode));
 }
 
 fn cmd_verify(argv: &[String]) {

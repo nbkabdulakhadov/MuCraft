@@ -60,6 +60,7 @@ The library has **no dependencies** beyond `std`.
 - `clean`: rewrite a file, optionally keeping only some pages; removes encryption.
 - `merge`: build a new document from page ranges of several files (inherited attributes are made explicit; links to dropped pages become null).
 - Forms (AcroForm): list fields with fully qualified names, values and options; fill text, choice, check box and radio fields, regenerating text appearances (DA font/size/colour, quadding, /MK background and border) and switching button appearance states.
+- Incremental saving: changed and new objects are appended after the untouched original bytes with a new cross-reference section (a table or an xref stream, matching the file) linked by `/Prev`; objects of encrypted files (RC4, AES-128, AES-256) are encrypted with the file key. `fill` saves this way by default, so existing signatures stay valid (in signed documents the catalog and form dictionary are left unchanged); `-g` rewrites the whole file instead.
 
 **Digital signatures**
 - `verify`: finds signature fields and checks each one: byte-range coverage (and whether later incremental updates exist), the CMS/PKCS#7 message digest (adbe.pkcs7.detached, adbe.pkcs7.sha1, ETSI.CAdES.detached; SHA-1/256/384/512), and the RSA PKCS#1 v1.5 signature over the signed attributes; adbe.x509.rsa_sha1 is supported too. Signer/issuer names and signing time are reported. Own DER parser, SHA-1 and big-integer code; no external crypto.
@@ -91,7 +92,7 @@ mucraft bench -r 150 -n 3 file.pdf          # rendering benchmark
 mucraft clean -z in.pdf out.pdf 1-10        # rewrite (compressed), first 10 pages
 mucraft merge -o all.pdf a.pdf b.pdf 2-5 c.pdf N
 mucraft form  form.pdf                      # list fields
-mucraft fill  form.pdf filled.pdf name=Ali agree=Yes city=Samarkand
+mucraft fill  form.pdf filled.pdf name=Ali agree=Yes city=Samarkand   # incremental update (-g: rewrite)
 mucraft verify signed.pdf                   # check digital signatures (exit code 3 if invalid)
 mucraft js    -r form.pdf                   # list (or with -r run) the document's JavaScript
 ```
@@ -153,7 +154,7 @@ A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousand
 ## Not yet implemented
 
 - Other formats MuPDF supports: FB2, plain HTML, GIF/BMP/JPEG XR images; XPS visual brushes; SVG masks, filters, patterns and markers; EPUB tables laid out as grids, floats and CSS box model details.
-- Incremental saving (needed to keep existing signatures valid), linearization and object-stream output.
+- Linearization and object-stream output.
 - Full JavaScript (regular expressions, Date, the complete Acrobat API); creating signatures, ECDSA verification and certificate-chain trust validation; redaction.
 - Overprint simulation, output intents, and exact non-isolated/knockout group semantics.
 - A CJK fallback for non-embedded CID fonts that have no ToUnicode map.

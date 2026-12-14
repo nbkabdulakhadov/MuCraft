@@ -20,3 +20,33 @@ pub use security::{
 };
 pub use sha1::{sha1, Sha1};
 pub use sha2::{sha256, sha384, sha512, Sha256, Sha384, Sha512};
+
+/// Unpredictable bytes from the operating system (`/dev/urandom`), or, where
+/// that is unavailable, from hashing the clock, the process id and a counter.
+pub fn random_bytes(n: usize) -> Vec<u8> {
+    use std::io::Read;
+    let mut out = vec![0u8; n];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut out).is_ok() {
+            return out;
+        }
+    }
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut i = 0;
+    while i < n {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let c = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut seed = Vec::new();
+        seed.extend_from_slice(&t.to_le_bytes());
+        seed.extend_from_slice(&c.to_le_bytes());
+        seed.extend_from_slice(&std::process::id().to_le_bytes());
+        seed.extend_from_slice(&(out.as_ptr() as usize).to_le_bytes());
+        for b in sha256(&seed) {
+            if i < n {
+                out[i] = b;
+                i += 1;
+            }
+        }
+    }
+    out
+}
