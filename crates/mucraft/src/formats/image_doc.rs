@@ -66,6 +66,29 @@ pub fn decode_image_file(d: &[u8]) -> Option<Image> {
         let b = crate::codec::bmp::decode(d)?;
         return Some(image_from_pixels(b.width, b.height, b.channels, &b.data));
     }
+    if crate::codec::jxr::is_jxr(d) {
+        let j = crate::codec::jxr::decode(d).ok()?;
+        let n = (j.width * j.height) as usize;
+        let colour: Vec<u8> = if j.components == 4 {
+            j.data.chunks_exact(4).flat_map(|c| crate::render::colorspace::cmyk8_to_rgb8(c[0], c[1], c[2], c[3])).collect()
+        } else {
+            j.data
+        };
+        let ch = if j.components == 1 { 1 } else { 3 };
+        let Some(a) = j.alpha.filter(|a| a.len() == n) else {
+            return Some(image_from_pixels(j.width, j.height, ch, &colour));
+        };
+        if j.premultiplied && ch == 3 {
+            // Already premultiplied, as images keep their samples.
+            let mut px = Vec::with_capacity(n * 4);
+            for (c, &al) in colour.chunks_exact(3).zip(&a) {
+                px.extend_from_slice(&[c[0].min(al), c[1].min(al), c[2].min(al), al]);
+            }
+            return Some(Image { w: j.width, h: j.height, n: 4, data: Arc::new(px), interpolate: true });
+        }
+        let px: Vec<u8> = colour.chunks_exact(ch as usize).zip(&a).flat_map(|(c, &al)| c.iter().copied().chain(std::iter::once(al))).collect();
+        return Some(image_from_pixels(j.width, j.height, ch + 1, &px));
+    }
     if d.starts_with(&[0x97, 0x4A, 0x42, 0x32]) {
         let b = jbig2::decode_file(d).ok()?;
         let mut px = Vec::with_capacity((b.width * b.height) as usize);

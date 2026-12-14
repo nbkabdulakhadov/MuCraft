@@ -6,6 +6,7 @@ pub mod gif;
 pub mod jbig2;
 pub mod jpeg;
 pub mod jpx;
+pub mod jxr;
 pub mod png;
 pub mod simd;
 pub mod tiff;
