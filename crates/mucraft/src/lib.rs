@@ -24,7 +24,7 @@ pub mod pdf;
 pub mod raster;
 pub mod render;
 pub mod text;
-pub(crate) mod util;
+pub mod util;
 
 pub use error::{Error, Result};
 pub use formats::AnyDocument;

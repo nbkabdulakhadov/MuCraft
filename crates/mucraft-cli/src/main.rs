@@ -20,8 +20,8 @@ usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft draw  [-r DPI] [-o OUT] [-
 mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n  \
 mucraft clean [-d] [-z] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -d decompress, -z compress; drops encryption)\n  \
 mucraft merge [-z] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft form  FILE                 (list form fields)\n  \
-mucraft fill  [-g [-z]] [-p PASSWORD] IN OUT NAME=VALUE ...  (incremental update; -g rewrites the file)\n  mucraft verify [-t CA.pem]... [-T] FILE   (check signatures and certificate trust; -T: no system CAs)\n  \
-mucraft sign  -c CERT.p12|CERT.pem [-k KEY.pem] [-P PASS] [-f FIELD | -g PAGE:x0,y0,x1,y1]\n                [-r REASON] [-l LOCATION] [-C CONTACT] [-H sha256|sha384|sha512] [--pss] IN OUT\n  mucraft js    [-r] FILE            (list JavaScript; -r runs document scripts)\n\n\
+mucraft fill  [-g [-z]] [-p PASSWORD] IN OUT NAME=VALUE ...  (incremental update; -g rewrites the file)\n  mucraft verify [-t CA.pem]... [-T] [-o] FILE   (signatures, time stamps, trust, revocation; -T: no system CAs, -o: online revocation)\n  \
+mucraft sign  -c CERT.p12|CERT.pem [-k KEY.pem] [-P PASS] [-f FIELD | -g PAGE:x0,y0,x1,y1]\n                [-r REASON] [-l LOCATION] [-C CONTACT] [-H sha256|sha384|sha512] [--pss]\n                [--tsa URL] [--certify 1|2|3] [--ltv] IN OUT\n  mucraft timestamp --tsa URL [--ltv] IN OUT   (document time stamp)\n  mucraft ltv   IN OUT               (add certificates and OCSP/CRL data for all signatures)\n  mucraft js    [-r] FILE            (list JavaScript; -r runs document scripts)\n\n\
 OUT may contain %d for the page number (default: out%d.png).\n\
 PAGES: e.g. 1,3-5,N (N = last page). -A disables annotations.",
         env!("CARGO_PKG_VERSION")
@@ -492,10 +492,12 @@ fn cmd_fill(argv: &[String]) {
 }
 
 fn cmd_verify(argv: &[String]) {
-    use mucraft::crypt::x509::{load_certificates, system_anchors, Trust};
-    use mucraft::pdf::signature::{verify_with, Status};
-    // -t FILE adds trusted certificates (PEM or DER); -T ignores the system store.
-    let mut anchors = if argv.iter().any(|a| a == "-T") { Vec::new() } else { system_anchors() };
+    use mucraft::crypt::revocation::RevStatus;
+    use mucraft::crypt::x509::{format_time, load_certificates, system_anchors, Trust};
+    use mucraft::pdf::signature::{verify_with, Status, VerifyOptions};
+    // -t FILE adds trusted certificates (PEM or DER); -T ignores the system
+    // store; -o checks revocation online when nothing is embedded.
+    let mut opts = VerifyOptions { anchors: if argv.iter().any(|a| a == "-T") { Vec::new() } else { system_anchors() }, online: argv.iter().any(|a| a == "-o") };
     let mut rest = Vec::new();
     let mut i = 0;
     while i < argv.len() {
@@ -503,43 +505,48 @@ fn cmd_verify(argv: &[String]) {
             i += 1;
             let Some(f) = argv.get(i) else { usage() };
             match std::fs::read(f) {
-                Ok(d) => anchors.extend(load_certificates(&d)),
+                Ok(d) => opts.anchors.extend(load_certificates(&d)),
                 Err(e) => {
                     eprintln!("error: cannot read {f}: {e}");
                     exit(1)
                 }
             }
-        } else if argv[i] != "-T" {
+        } else if argv[i] != "-T" && argv[i] != "-o" {
             rest.push(argv[i].clone());
         }
         i += 1;
     }
     let a = parse_args(&rest);
     let doc = open(&a);
-    let sigs = verify_with(&doc, &anchors);
+    let sigs = verify_with(&doc, &opts);
     if sigs.is_empty() {
         println!("no signatures");
         return;
     }
+    let status_text = |st: &Status, bad: &mut bool| match st {
+        Status::Valid => "VALID".to_string(),
+        Status::DigestMismatch => {
+            *bad = true;
+            "INVALID: document modified after signing".to_string()
+        }
+        Status::BadSignature => {
+            *bad = true;
+            "INVALID: signature does not verify".to_string()
+        }
+        Status::Unsupported(m) => format!("UNCHECKED: {m}"),
+        Status::Invalid(m) => {
+            *bad = true;
+            format!("INVALID: {m}")
+        }
+    };
+    let trust_text = |t: &Trust| match t {
+        Trust::Trusted { anchor } => format!("trusted (chain to {anchor})"),
+        Trust::Untrusted(why) => format!("not trusted ({why})"),
+    };
     let mut bad = false;
     for s in sigs {
-        let st = match &s.status {
-            Status::Valid => "VALID".to_string(),
-            Status::DigestMismatch => {
-                bad = true;
-                "INVALID: document modified after signing".to_string()
-            }
-            Status::BadSignature => {
-                bad = true;
-                "INVALID: signature does not verify".to_string()
-            }
-            Status::Unsupported(m) => format!("UNCHECKED: {m}"),
-            Status::Invalid(m) => {
-                bad = true;
-                format!("INVALID: {m}")
-            }
-        };
-        println!("{}: {}", s.field, st);
+        let st = status_text(&s.status, &mut bad);
+        println!("{}: {} [{}]", s.field, st, s.kind);
         println!("  signer: {}", s.signer);
         if !s.issuer.is_empty() {
             println!("  issuer: {}", s.issuer);
@@ -555,10 +562,54 @@ fn cmd_verify(argv: &[String]) {
         if let Some(r) = &s.reason {
             println!("  reason: {r}");
         }
-        println!("  covers whole document: {}", if s.covers_whole_file { "yes" } else { "no (changed after signing by incremental update)" });
-        match &s.trust {
-            Trust::Trusted { anchor } => println!("  certificate: trusted (chain to {anchor})"),
-            Trust::Untrusted(why) => println!("  certificate: not trusted ({why})"),
+        if let Some(ts) = &s.timestamp {
+            let mut tb = false;
+            println!("  time stamp: {} at {} by {} — TSA {}", status_text(&ts.status, &mut tb), ts.time.as_deref().unwrap_or("?"), ts.tsa, trust_text(&ts.trust));
+        }
+        println!("  certificate: {}", trust_text(&s.trust));
+        for (subject, r) in &s.revocation {
+            let txt = match r {
+                RevStatus::Good { source, at } => format!("not revoked ({source}, {})", format_time(*at)),
+                RevStatus::Revoked { source, at } => {
+                    bad = true;
+                    format!("REVOKED on {} ({source})", format_time(*at))
+                }
+                RevStatus::Unknown(why) => format!("unknown ({why})"),
+            };
+            println!("  revocation: {subject}: {txt}");
+        }
+        if s.covers_whole_file {
+            println!("  covers whole document: yes");
+        } else {
+            let c = &s.changes;
+            let mut what = Vec::new();
+            if c.form_fields > 0 {
+                what.push(format!("{} form field(s) filled", c.form_fields));
+            }
+            if c.signatures > 0 {
+                what.push(format!("{} signature object(s) added", c.signatures));
+            }
+            if c.annotations > 0 {
+                what.push(format!("{} annotation(s) changed", c.annotations));
+            }
+            if c.dss {
+                what.push("validation data added".into());
+            }
+            for o in &c.other {
+                what.push(format!("other change: {o}"));
+            }
+            println!("  covers whole document: no — later updates: {}", if what.is_empty() { "none".into() } else { what.join("; ") });
+        }
+        if let Some(p) = s.certification {
+            let ok = s.changes_permitted.unwrap_or(true);
+            if !ok {
+                bad = true;
+            }
+            println!("  certification: P={p} ({}) — later changes {}", match p {
+                1 => "no changes allowed",
+                2 => "form filling and signing allowed",
+                _ => "form filling, signing and annotations allowed",
+            }, if ok { "permitted" } else { "NOT permitted" });
         }
     }
     if bad {
@@ -566,7 +617,7 @@ fn cmd_verify(argv: &[String]) {
     }
 }
 
-fn cmd_sign(argv: &[String]) {
+fn cmd_sign(argv: &[String], doc_timestamp: bool) {
     use mucraft::crypt::hash::HashAlg;
     use mucraft::pdf::sign::{sign, SignOptions};
     let mut opts = SignOptions::default();
@@ -588,6 +639,15 @@ fn cmd_sign(argv: &[String]) {
             "-l" => opts.location = Some(val(&mut i)),
             "-C" => opts.contact = Some(val(&mut i)),
             "--pss" => opts.pss = true,
+            "--ltv" => opts.ltv = true,
+            "--tsa" => opts.tsa = Some(val(&mut i)),
+            "--certify" => {
+                let v = val(&mut i);
+                opts.certify = Some(v.parse::<u8>().ok().filter(|p| (1..=3).contains(p)).unwrap_or_else(|| {
+                    eprintln!("error: --certify takes 1, 2 or 3");
+                    exit(2)
+                }))
+            }
             "-H" => {
                 let h = val(&mut i);
                 opts.digest = HashAlg::from_name(&h).unwrap_or_else(|| {
@@ -614,15 +674,26 @@ fn cmd_sign(argv: &[String]) {
     if pos.len() != 2 {
         usage();
     }
-    let Some(cert) = cert else {
-        eprintln!("error: -c CERT (PKCS#12 file or PEM certificate) is required");
-        exit(2)
-    };
     let read = |f: &str| {
         std::fs::read(f).unwrap_or_else(|e| {
             eprintln!("error: cannot read {f}: {e}");
             exit(1)
         })
+    };
+    let mut a = parse_args(&[pos[0].clone()]);
+    a.password = doc_pass;
+    let doc = open(&a);
+    if doc_timestamp {
+        if opts.tsa.is_none() {
+            eprintln!("error: --tsa URL is required");
+            exit(2)
+        }
+        write_out(&pos[1], mucraft::pdf::sign::timestamp(&doc, &opts));
+        return;
+    }
+    let Some(cert) = cert else {
+        eprintln!("error: -c CERT (PKCS#12 file or PEM certificate) is required");
+        exit(2)
     };
     let cert_data = read(&cert);
     let key_data = key.as_deref().map(read);
@@ -633,9 +704,6 @@ fn cmd_sign(argv: &[String]) {
             exit(1)
         }
     };
-    let mut a = parse_args(&[pos[0].clone()]);
-    a.password = doc_pass;
-    let doc = open(&a);
     write_out(&pos[1], sign(&doc, &id, &opts));
 }
 
@@ -670,7 +738,16 @@ fn main() {
         "form" => return cmd_form(&argv[1..]),
         "fill" => return cmd_fill(&argv[1..]),
         "verify" => return cmd_verify(&argv[1..]),
-        "sign" => return cmd_sign(&argv[1..]),
+        "sign" => return cmd_sign(&argv[1..], false),
+        "timestamp" => return cmd_sign(&argv[1..], true),
+        "ltv" => {
+            let pos: Vec<String> = argv[1..].iter().filter(|x| !x.starts_with('-')).cloned().collect();
+            if pos.len() != 2 {
+                usage();
+            }
+            let doc = open(&parse_args(&[pos[0].clone()]));
+            return write_out(&pos[1], mucraft::pdf::sign::add_validation_data(&doc, &mucraft::crypt::x509::system_anchors()));
+        }
         "js" => return cmd_js(&argv[1..]),
         _ => {}
     }

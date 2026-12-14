@@ -14,7 +14,8 @@ use super::object::{Bytes, Dict, ObjRef, Object, Stream};
 use crate::crypt::asn1::{alg_id, ctx, int_bytes, octets, oid_der, seq, set_of, tlv};
 use crate::crypt::hash::HashAlg;
 use crate::crypt::keys::{Identity, PrivateKey};
-use crate::crypt::x509;
+use crate::crypt::tsp;
+use crate::crypt::x509::{self, Certificate};
 use crate::error::{Error, Result};
 use crate::geom::Rect;
 use std::sync::Arc;
@@ -33,13 +34,19 @@ pub struct SignOptions {
     pub digest: HashAlg,
     /// RSA keys: sign with RSASSA-PSS instead of PKCS#1 v1.5.
     pub pss: bool,
+    /// Time-stamp authority (http URL) for a signature time stamp.
+    pub tsa: Option<String>,
+    /// Certification signature with DocMDP permissions 1-3.
+    pub certify: Option<u8>,
+    /// Add validation data (certificates, OCSP/CRL) afterwards (PAdES LTV).
+    pub ltv: bool,
     /// Signing time (Unix); defaults to now.
     pub time: Option<i64>,
 }
 
 impl Default for SignOptions {
     fn default() -> Self {
-        SignOptions { field: None, page: 0, rect: None, reason: None, location: None, contact: None, digest: HashAlg::Sha256, pss: false, time: None }
+        SignOptions { field: None, page: 0, rect: None, reason: None, location: None, contact: None, digest: HashAlg::Sha256, pss: false, tsa: None, certify: None, ltv: false, time: None }
     }
 }
 
@@ -109,24 +116,73 @@ fn appearance(w: f32, h: f32, lines: &[String]) -> Object {
 
 /// Signs `doc` and returns the file with the signature appended.
 pub fn sign(doc: &Document, id: &Identity, opts: &SignOptions) -> Result<Vec<u8>> {
+    let out = sign_impl(doc, Some(id), opts)?;
+    finish_ltv(out, opts.ltv)
+}
+
+/// Adds a document time stamp (ETSI.RFC3161) from the TSA in `opts.tsa`.
+pub fn timestamp(doc: &Document, opts: &SignOptions) -> Result<Vec<u8>> {
+    if opts.tsa.is_none() {
+        return Err(Error::Other("a time-stamp authority URL is required".into()));
+    }
+    let out = sign_impl(doc, None, opts)?;
+    finish_ltv(out, opts.ltv)
+}
+
+fn finish_ltv(out: Vec<u8>, ltv: bool) -> Result<Vec<u8>> {
+    if !ltv {
+        return Ok(out);
+    }
+    let d = Document::from_bytes(out)?;
+    add_validation_data(&d, &x509::system_anchors())
+}
+
+/// Signs with `id`, or adds a document time stamp when `id` is None.
+fn sign_impl(doc: &Document, id: Option<&Identity>, opts: &SignOptions) -> Result<Vec<u8>> {
     if doc.is_encrypted() {
         return Err(Error::Unsupported("signing encrypted documents".into()));
     }
     let t = opts.time.unwrap_or_else(x509::now);
-    let cn = common_name(&id.cert.subject);
+    let cn = id.map(|i| common_name(&i.cert.subject)).unwrap_or_default();
+    if opts.certify.is_some() {
+        if id.is_none() {
+            return Err(Error::Other("a document time stamp cannot certify".into()));
+        }
+        if forms::fields(doc).iter().any(|f| f.kind == "Sig" && is_signed(doc, f.id)) {
+            return Err(Error::Other("a certification signature must be the document's first signature".into()));
+        }
+    }
     let mut iw = IncrementalWriter::new(doc)?;
 
     // The signature dictionary with placeholders.
-    let certs_len: usize = std::iter::once(&id.cert).chain(&id.chain).map(|c| c.raw.len()).sum();
-    let reserve = certs_len + id.key.max_signature_len() + 2048;
+    let reserve = match id {
+        Some(id) => {
+            let certs_len: usize = std::iter::once(&id.cert).chain(&id.chain).map(|c| c.raw.len()).sum();
+            certs_len + id.key.max_signature_len() + 2048 + if opts.tsa.is_some() { 12288 } else { 0 }
+        }
+        None => 16384,
+    };
     let mut sd = Dict::new();
-    sd.set(b"Type", Object::name(b"Sig"));
+    sd.set(b"Type", Object::name(if id.is_some() { b"Sig" } else { b"DocTimeStamp" }));
     sd.set(b"Filter", Object::name(b"Adobe.PPKLite"));
-    sd.set(b"SubFilter", Object::name(b"adbe.pkcs7.detached"));
+    sd.set(b"SubFilter", Object::name(if id.is_some() { b"adbe.pkcs7.detached" } else { b"ETSI.RFC3161" }));
     sd.set(b"ByteRange", Object::from(vec![Object::Int(9_999_999_999); 4]));
     sd.set(b"Contents", Object::String(Arc::from(vec![0u8; reserve])));
-    sd.set(b"M", Object::string(pdf_date(t).as_bytes()));
-    sd.set(b"Name", text(&cn));
+    if let Some(p) = opts.certify {
+        let mut tp = Dict::new();
+        tp.set(b"Type", Object::name(b"TransformParams"));
+        tp.set(b"P", Object::Int(p.clamp(1, 3) as i64));
+        tp.set(b"V", Object::name(b"1.2"));
+        let mut r = Dict::new();
+        r.set(b"Type", Object::name(b"SigRef"));
+        r.set(b"TransformMethod", Object::name(b"DocMDP"));
+        r.set(b"TransformParams", Object::from(tp));
+        sd.set(b"Reference", Object::from(vec![Object::from(r)]));
+    }
+    if id.is_some() {
+        sd.set(b"M", Object::string(pdf_date(t).as_bytes()));
+        sd.set(b"Name", text(&cn));
+    }
     if let Some(r) = &opts.reason {
         sd.set(b"Reason", text(r));
     }
@@ -138,7 +194,7 @@ pub fn sign(doc: &Document, id: &Identity, opts: &SignOptions) -> Result<Vec<u8>
     }
     let sig_ref = iw.add(Object::from(sd));
 
-    let mut lines = vec![format!("Digitally signed by {cn}"), format!("Date: {}", x509::format_time(t))];
+    let mut lines = if id.is_some() { vec![format!("Digitally signed by {cn}"), format!("Date: {}", x509::format_time(t))] } else { vec!["Document time stamp".to_string()] };
     if let Some(r) = &opts.reason {
         lines.push(format!("Reason: {r}"));
     }
@@ -241,6 +297,14 @@ pub fn sign(doc: &Document, id: &Identity, opts: &SignOptions) -> Result<Vec<u8>
         }
     }
 
+    if opts.certify.is_some() {
+        let root = doc.trailer().get(b"Root").and_then(|o| o.as_ref()).ok_or_else(|| Error::Other("no catalog".into()))?;
+        let mut c = iw.get(root).as_dict().cloned().unwrap_or_default();
+        let mut perms = Dict::new();
+        perms.set(b"DocMDP", Object::Ref(sig_ref));
+        c.set(b"Perms", Object::from(perms));
+        iw.update(root, Object::from(c));
+    }
     let (mut out, offsets) = iw.write_with_offsets()?;
     // Locate the placeholders inside the signature dictionary.
     let start = offsets[&sig_ref.num];
@@ -260,11 +324,16 @@ pub fn sign(doc: &Document, id: &Identity, opts: &SignOptions) -> Result<Vec<u8>
     }
     let padded = format!("{ranges:<width$}");
     out[br_open + 1..br_close].copy_from_slice(padded.as_bytes());
-    // Digest of the signed ranges and the CMS message.
-    // Ed25519 in CMS uses SHA-512 for the message digest (RFC 8419).
-    let h = if matches!(id.key, PrivateKey::Ed25519(_)) { HashAlg::Sha512 } else { opts.digest };
-    let digest = h.digest(&[&out[..a], &out[b..]]);
-    let cms = build_cms(id, h, &digest, t, opts.pss).ok_or_else(|| Error::Other("signing failed".into()))?;
+    // The CMS signature or the time-stamp token over the byte ranges.
+    let cms = match id {
+        Some(id) => {
+            // Ed25519 in CMS uses SHA-512 for the message digest (RFC 8419).
+            let h = if matches!(id.key, PrivateKey::Ed25519(_)) { HashAlg::Sha512 } else { opts.digest };
+            let digest = h.digest(&[&out[..a], &out[b..]]);
+            build_cms(id, h, &digest, t, opts.pss, opts.tsa.as_deref())?
+        }
+        None => tsp::request(opts.tsa.as_deref().unwrap_or(""), &[&out[..a], &out[b..]], opts.digest).map_err(Error::Other)?,
+    };
     let hex: Vec<u8> = cms.iter().flat_map(|x| format!("{x:02X}").into_bytes()).collect();
     if hex.len() > c_close - c_open - 1 {
         return Err(Error::Other("signature larger than the reserved space".into()));
@@ -325,7 +394,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Detached CMS SignedData over `digest` (RFC 5652 §5).
-fn build_cms(id: &Identity, h: HashAlg, digest: &[u8], t: i64, pss: bool) -> Option<Vec<u8>> {
+fn build_cms(id: &Identity, h: HashAlg, digest: &[u8], t: i64, pss: bool, tsa: Option<&str>) -> Result<Vec<u8>> {
     const DATA: &str = "1.2.840.113549.1.7.1";
     let attr = |o: &str, v: Vec<u8>| seq(&[oid_der(o), set_of(&[v])]);
     let cert_hash = HashAlg::Sha256.digest(&[&id.cert.raw]);
@@ -339,14 +408,148 @@ fn build_cms(id: &Identity, h: HashAlg, digest: &[u8], t: i64, pss: bool) -> Opt
         attr("1.2.840.113549.1.9.16.2.47", ess),
     ];
     let signed_attrs = set_of(&attrs);
-    let (signature, sig_alg) = id.key.sign_message(h, &signed_attrs, pss)?;
+    let (signature, sig_alg) = id.key.sign_message(h, &signed_attrs, pss).ok_or_else(|| Error::Other("signing failed".into()))?;
     let mut sa_implicit = signed_attrs.clone();
     sa_implicit[0] = 0xA0;
     let digest_alg = alg_id(h.oid(), false);
-    let signer_info = seq(&[int_bytes(&[1]), issuer_serial, digest_alg.clone(), sa_implicit, sig_alg, octets(&signature)]);
+    let mut si = vec![int_bytes(&[1]), issuer_serial, digest_alg.clone(), sa_implicit, sig_alg, octets(&signature)];
+    if let Some(url) = tsa {
+        // Signature time stamp over the signature value (unsigned attribute).
+        let token = tsp::request(url, &[&signature], HashAlg::Sha256).map_err(Error::Other)?;
+        si.push(ctx(1, &tsp::token_attribute(&token)));
+    }
+    let signer_info = seq(&si);
     let certs: Vec<u8> = std::iter::once(&id.cert).chain(&id.chain).flat_map(|c| c.raw.clone()).collect();
     let signed_data = seq(&[int_bytes(&[1]), set_of(&[digest_alg]), seq(&[oid_der(DATA)]), ctx(0, &certs), set_of(&[signer_info])]);
-    Some(seq(&[oid_der("1.2.840.113549.1.7.2"), ctx(0, &signed_data)]))
+    Ok(seq(&[oid_der("1.2.840.113549.1.7.2"), ctx(0, &signed_data)]))
+}
+
+/// Certificates from a CA-issuers URL (DER, PEM or a certs-only PKCS#7).
+fn fetch_issuer(url: &str) -> Vec<Certificate> {
+    let Ok(d) = crate::util::net::get(url) else { return Vec::new() };
+    let mut v = x509::load_certificates(&d);
+    if v.is_empty() {
+        v = crate::crypt::cms::verify(&d, crate::crypt::cms::Content::Encapsulated).certs;
+    }
+    v
+}
+
+/// Adds a document security store (PAdES LTV, ETSI EN 319 142-1 §5.4):
+/// the certificates on the path of every signature and time stamp, with OCSP
+/// responses or CRLs for them fetched online, and per-signature VRI entries.
+pub fn add_validation_data(doc: &Document, anchors: &[Certificate]) -> Result<Vec<u8>> {
+    use crate::crypt::cms::{verify, Content};
+    use crate::crypt::revocation::RevData;
+    let mut certs: Vec<Vec<u8>> = Vec::new();
+    let mut ocsps: Vec<Vec<u8>> = Vec::new();
+    let mut crls: Vec<Vec<u8>> = Vec::new();
+    let mut vri: Vec<(String, Vec<usize>, Vec<usize>, Vec<usize>)> = Vec::new();
+    fn idx(list: &mut Vec<Vec<u8>>, item: &[u8]) -> usize {
+        match list.iter().position(|x| x == item) {
+            Some(i) => i,
+            None => {
+                list.push(item.to_vec());
+                list.len() - 1
+            }
+        }
+    }
+    let mut errors = Vec::new();
+    for f in forms::fields(doc) {
+        if f.kind != "Sig" {
+            continue;
+        }
+        let Some(fd) = f.id.map(|r| doc.get(r)) else { continue };
+        let v = fd.as_dict().map(|d| doc.dict_get(d, b"V")).unwrap_or(Object::Null);
+        let Some(sd) = v.as_dict() else { continue };
+        let contents = doc.dict_get(sd, b"Contents");
+        let Some(raw) = contents.as_string() else { continue };
+        let der_len = crate::crypt::asn1::read(raw).map(|(t, _)| t.raw.len()).unwrap_or(raw.len());
+        let der = &raw[..der_len.min(raw.len())];
+        // Signers: the signature (or time stamp) and its signature time stamp.
+        let main = verify(der, Content::Encapsulated);
+        let mut signers = vec![(main.signer.clone(), main.certs.clone())];
+        if let Some((_, vals)) = main.unsigned_attrs.iter().find(|(o, _)| o == "1.2.840.113549.1.9.16.2.14") {
+            for tok in vals {
+                let t = verify(tok, Content::Encapsulated);
+                signers.push((t.signer.clone(), t.certs.clone()));
+            }
+        }
+        let (mut ci, mut oi, mut li) = (Vec::new(), Vec::new(), Vec::new());
+        for (signer, pool) in signers {
+            let Some(leaf) = signer else { continue };
+            let mut pool = pool;
+            let (_, mut path) = x509::evaluate_path(&leaf, &pool, anchors, x509::now());
+            // Complete the path from CA-issuers URLs.
+            for _ in 0..4 {
+                let last = path.last().unwrap().clone();
+                if last.is_self_issued() {
+                    break;
+                }
+                let more: Vec<Certificate> = last.ca_issuer_urls.iter().filter(|u| u.starts_with("http://")).flat_map(|u| fetch_issuer(u)).collect();
+                if more.is_empty() {
+                    break;
+                }
+                pool.extend(more);
+                path = x509::evaluate_path(&leaf, &pool, anchors, x509::now()).1;
+            }
+            let mut rev = RevData::default();
+            for (subject, st) in super::signature::path_revocation(&path, &mut rev, true) {
+                if let crate::crypt::revocation::RevStatus::Unknown(why) = st {
+                    errors.push(format!("{subject}: {why}"));
+                }
+            }
+            for c in &path {
+                ci.push(idx(&mut certs, &c.raw));
+            }
+            for o in &rev.ocsps {
+                oi.push(idx(&mut ocsps, o));
+            }
+            for c in &rev.crls {
+                li.push(idx(&mut crls, c));
+            }
+        }
+        let key: String = HashAlg::Sha1.digest(&[raw]).iter().map(|b| format!("{b:02X}")).collect();
+        vri.push((key, ci, oi, li));
+    }
+    if ocsps.is_empty() && crls.is_empty() && !errors.is_empty() {
+        return Err(Error::Other(format!("no revocation data could be fetched: {}", errors.join("; "))));
+    }
+    let mut iw = IncrementalWriter::new(doc)?;
+    let mut put = |data: &[u8]| -> Object {
+        let mut d = Dict::new();
+        d.set(b"Length", Object::Int(data.len() as i64));
+        Object::Ref(iw.add(Object::Stream(Arc::new(Stream { dict: d, raw: Bytes::from_vec(data.to_vec()), id: None }))))
+    };
+    let cref: Vec<Object> = certs.iter().map(|c| put(c)).collect();
+    let oref: Vec<Object> = ocsps.iter().map(|c| put(c)).collect();
+    let lref: Vec<Object> = crls.iter().map(|c| put(c)).collect();
+    let cat = doc.catalog();
+    let old = doc.dict_get(&cat, b"DSS");
+    let old = old.as_dict();
+    let merge = |key: &[u8], new: &[Object]| -> Object {
+        let mut v: Vec<Object> = old.and_then(|d| doc.dict_get(d, key).as_array().map(|a| a.to_vec())).unwrap_or_default();
+        v.extend(new.iter().cloned());
+        Object::from(v)
+    };
+    let mut dss = Dict::new();
+    dss.set(b"Certs", merge(b"Certs", &cref));
+    dss.set(b"OCSPs", merge(b"OCSPs", &oref));
+    dss.set(b"CRLs", merge(b"CRLs", &lref));
+    let mut vd = old.and_then(|d| doc.dict_get(d, b"VRI").as_dict().cloned()).unwrap_or_default();
+    for (key, ci, oi, li) in vri {
+        let mut e = Dict::new();
+        e.set(b"Cert", Object::from(ci.iter().map(|&i| cref[i].clone()).collect::<Vec<_>>()));
+        e.set(b"OCSP", Object::from(oi.iter().map(|&i| oref[i].clone()).collect::<Vec<_>>()));
+        e.set(b"CRL", Object::from(li.iter().map(|&i| lref[i].clone()).collect::<Vec<_>>()));
+        vd.set(key.as_bytes(), Object::from(e));
+    }
+    dss.set(b"VRI", Object::from(vd));
+    let dss_ref = iw.add(Object::from(dss));
+    let root = doc.trailer().get(b"Root").and_then(|o| o.as_ref()).ok_or_else(|| Error::Other("no catalog".into()))?;
+    let mut c = (*cat).clone();
+    c.set(b"DSS", Object::Ref(dss_ref));
+    iw.update(root, Object::from(c));
+    iw.write()
 }
 
 #[cfg(test)]
@@ -356,7 +559,7 @@ mod tests {
     use crate::crypt::bigint::BigUint;
     use crate::crypt::ec::p256;
     use crate::crypt::x509::{Certificate, Trust};
-    use crate::pdf::signature::{verify_with, Status};
+    use crate::pdf::signature::{verify_with, Status, VerifyOptions};
     use crate::pdf::writer::{PdfWriter, WriteOptions};
 
     /// A self-signed P-256 certificate built from scratch.
@@ -409,19 +612,19 @@ mod tests {
         let opts = SignOptions { rect: Some(Rect::from_corners(10.0, 10.0, 200.0, 60.0)), reason: Some("Test".into()), ..Default::default() };
         let signed = sign(&doc, &id, &opts).unwrap();
         let d2 = Document::from_bytes(signed.clone()).unwrap();
-        let v = verify_with(&d2, std::slice::from_ref(&id.cert));
+        let v = verify_with(&d2, &VerifyOptions { anchors: vec![id.cert.clone()], online: false });
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].status, Status::Valid);
         assert!(v[0].covers_whole_file);
         assert!(matches!(v[0].trust, Trust::Trusted { .. }));
         assert_eq!(v[0].reason.as_deref(), Some("Test"));
         // Without the anchor the self-signed certificate is not trusted.
-        assert!(matches!(verify_with(&d2, &[])[0].trust, Trust::Untrusted(_)));
+        assert!(matches!(verify_with(&d2, &VerifyOptions::default())[0].trust, Trust::Untrusted(_)));
         // Changing a signed byte breaks the digest.
         let mut bad = signed;
         let p = bad.windows(7).position(|w| w == b"/Count ").unwrap();
         bad[p + 7] = b'2';
         let d3 = Document::from_bytes(bad).unwrap();
-        assert_eq!(verify_with(&d3, &[])[0].status, Status::DigestMismatch);
+        assert_eq!(verify_with(&d3, &VerifyOptions::default())[0].status, Status::DigestMismatch);
     }
 }

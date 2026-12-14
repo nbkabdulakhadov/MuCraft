@@ -192,6 +192,32 @@ pub struct Certificate {
     pub is_ca: bool,
     /// keyUsage keyCertSign, when the extension is present.
     pub key_cert_sign: Option<bool>,
+    /// The subjectPublicKey bits (for OCSP issuer key hashes).
+    pub key_bits: Vec<u8>,
+    /// OCSP responders and CA issuer URLs (authorityInfoAccess).
+    pub ocsp_urls: Vec<String>,
+    pub ca_issuer_urls: Vec<String>,
+    /// CRL distribution point URLs.
+    pub crl_urls: Vec<String>,
+    /// Extended key usage OIDs.
+    pub eku: Vec<String>,
+    /// id-pkix-ocsp-nocheck: an OCSP responder certificate not to be checked.
+    pub ocsp_nocheck: bool,
+    pub subject_key_id: Option<Vec<u8>>,
+}
+
+/// URIs (GeneralName [6]) found anywhere inside a DER value.
+fn uris(d: &[u8], out: &mut Vec<String>, depth: u32) {
+    if depth > 8 {
+        return;
+    }
+    for t in children(d) {
+        if t.tag == 0x86 {
+            out.push(String::from_utf8_lossy(t.value).into_owned());
+        } else if t.tag & 0x20 != 0 {
+            uris(t.value, out, depth + 1);
+        }
+    }
 }
 
 impl Certificate {
@@ -225,6 +251,13 @@ impl Certificate {
             signature,
             is_ca: false,
             key_cert_sign: None,
+            key_bits: children(spki.value).get(1).and_then(|b| b.value.get(1..)).unwrap_or(&[]).to_vec(),
+            ocsp_urls: Vec::new(),
+            ca_issuer_urls: Vec::new(),
+            crl_urls: Vec::new(),
+            eku: Vec::new(),
+            ocsp_nocheck: false,
+            subject_key_id: None,
         };
         // Extensions [3].
         if let Some(ext) = tbs.iter().skip(off + 6).find(|t| t.tag == 0xA3) {
@@ -244,6 +277,25 @@ impl Certificate {
                             c.key_cert_sign = Some(bits.value.get(1).map(|b| b & 0x04 != 0).unwrap_or(false));
                         }
                     }
+                    "1.3.6.1.5.5.7.1.1" => {
+                        // AccessDescription: (method, location).
+                        for ad in read(val.value).map(|(s, _)| children(s.value)).unwrap_or_default() {
+                            let f = children(ad.value);
+                            let (Some(m), Some(loc)) = (f.first(), f.get(1)) else { continue };
+                            if loc.tag == 0x86 {
+                                let url = String::from_utf8_lossy(loc.value).into_owned();
+                                match oid(m.value).as_str() {
+                                    "1.3.6.1.5.5.7.48.1" => c.ocsp_urls.push(url),
+                                    "1.3.6.1.5.5.7.48.2" => c.ca_issuer_urls.push(url),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    "2.5.29.31" => uris(val.value, &mut c.crl_urls, 0),
+                    "2.5.29.37" => c.eku = read(val.value).map(|(s, _)| children(s.value).iter().map(|o| oid(o.value)).collect()).unwrap_or_default(),
+                    "1.3.6.1.5.5.7.48.1.5" => c.ocsp_nocheck = true,
+                    "2.5.29.14" => c.subject_key_id = read(val.value).map(|(t, _)| t.value.to_vec()),
                     _ => {}
                 }
             }
@@ -288,6 +340,18 @@ pub enum Trust {
 /// (certificates shipped with the signature) to one of `anchors`, with all
 /// certificates valid at `at` (Unix time).
 pub fn evaluate(leaf: &Certificate, pool: &[Certificate], anchors: &[Certificate], at: i64) -> Trust {
+    evaluate_path(leaf, pool, anchors, at).0
+}
+
+/// Like [`evaluate`], also returning the path from the leaf up to (and
+/// including) the anchor, or as far as it could be built.
+pub fn evaluate_path(leaf: &Certificate, pool: &[Certificate], anchors: &[Certificate], at: i64) -> (Trust, Vec<Certificate>) {
+    let mut path = vec![leaf.clone()];
+    let t = evaluate_inner(leaf, pool, anchors, at, &mut path);
+    (t, path)
+}
+
+fn evaluate_inner(leaf: &Certificate, pool: &[Certificate], anchors: &[Certificate], at: i64, path: &mut Vec<Certificate>) -> Trust {
     let mut cur = leaf.clone();
     let mut seen: Vec<Vec<u8>> = Vec::new();
     for _ in 0..12 {
@@ -302,6 +366,7 @@ pub fn evaluate(leaf: &Certificate, pool: &[Certificate], anchors: &[Certificate
         seen.push(cur.raw.clone());
         let issued_by = |c: &Certificate| names_match(&c.subject_raw, &cur.issuer_raw) && cur.signed_by(c);
         if let Some(a) = anchors.iter().find(|a| issued_by(a)) {
+            path.push(a.clone());
             if at > a.not_after {
                 return Trust::Untrusted(format!("trust anchor expired: {}", a.subject));
             }
@@ -312,6 +377,7 @@ pub fn evaluate(leaf: &Certificate, pool: &[Certificate], anchors: &[Certificate
                 if !next.can_issue() && !next.is_self_issued() {
                     return Trust::Untrusted(format!("issuer is not a CA: {}", next.subject));
                 }
+                path.push(next.clone());
                 cur = next.clone();
             }
             None => {

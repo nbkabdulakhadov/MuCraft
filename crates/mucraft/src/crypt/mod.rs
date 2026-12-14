@@ -5,6 +5,7 @@
 pub mod aes;
 pub mod asn1;
 pub mod bigint;
+pub mod cms;
 pub mod des;
 pub mod ec;
 pub mod ed25519;
@@ -12,11 +13,13 @@ pub mod hash;
 pub mod keys;
 pub mod md5;
 pub mod rc2;
+pub mod revocation;
 pub mod rc4;
 pub mod rsa;
 pub mod security;
 pub mod sha1;
 pub mod sha2;
+pub mod tsp;
 pub mod x509;
 
 pub use aes::{aes_cbc_decrypt, aes_cbc_encrypt, aes_ecb_decrypt_block, aes_ecb_encrypt_block, Aes};
