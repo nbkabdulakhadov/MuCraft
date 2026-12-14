@@ -364,6 +364,8 @@ struct Edits {
     flatten: Vec<(PageKey, bool)>,
     overlays: Vec<Overlay>,
     words: HashMap<usize, Rc<Vec<Word>>>,
+    /// doc.applyRedactions(): (keep the marks, only these marks).
+    redact: Option<(bool, Option<Vec<String>>)>,
 }
 
 /// What scripts see of a document, and what they changed.
@@ -395,6 +397,12 @@ impl Model {
             || e.labels_dirty
             || !e.flatten.is_empty()
             || !e.overlays.is_empty()
+            || e.redact.is_some()
+    }
+
+    /// The redaction a script asked for: (keep the marks, only these names).
+    pub fn redaction(&self) -> Option<(bool, Option<Vec<String>>)> {
+        self.e.borrow().redact.clone()
     }
 
     fn page_count(&self) -> usize {
@@ -1489,6 +1497,18 @@ fn synthesize(d: &mut Dict) -> Option<Object> {
             f.set(b"BaseFont", Object::name(b"Helvetica-Bold"));
             f.set(b"Encoding", Object::name(b"WinAnsiEncoding"));
             fonts.set(b"Helv", Object::from(f));
+        }
+        b"Redact" => {
+            let col = if stroke.is_empty() { vec![1.0, 0.0, 0.0] } else { stroke.clone() };
+            let q = n(b"QuadPoints");
+            c.push_str(&format!("{} 1 w ", color_ops(&col, true)));
+            if q.len() >= 8 {
+                for quad in q.chunks(8).filter(|x| x.len() == 8) {
+                    c.push_str(&format!("{} {} m {} {} l {} {} l {} {} l h S\n", fmt(quad[0]), fmt(quad[1]), fmt(quad[2]), fmt(quad[3]), fmt(quad[6]), fmt(quad[7]), fmt(quad[4]), fmt(quad[5])));
+                }
+            } else {
+                c.push_str(&format!("{} {} {} {} re S\n", fmt(rect.x0 + 0.5), fmt(rect.y0 + 0.5), fmt(rect.width() - 1.0), fmt(rect.height() - 1.0)));
+            }
         }
         b"Caret" => {
             let col = if stroke.is_empty() { vec![0.0, 0.0, 1.0] } else { stroke.clone() };
@@ -3019,6 +3039,17 @@ pub fn install(it: &mut Interp, doc_obj: &Value, m: Rc<Model>) {
         Ok(annot_object(it, &mm, &dd, idx))
     }));
     it.put(&d, "syncAnnotScan", native(|_, _, _| Ok(Value::Undef)));
+    let mm = m.clone();
+    it.put(&d, "applyRedactions", native(move |it, _, a| {
+        let a = named(it, &a, &["aMarks", "bKeepMarks", "bShowConfirmation", "cProgText"]);
+        let only = match &a[0] {
+            Value::Undef | Value::Null => None,
+            v => Some(value_items(v).iter().map(|x| it.get(x, "name").to_str()).collect::<Vec<_>>()),
+        };
+        // The marks are applied when the document is saved.
+        mm.e.borrow_mut().redact = Some((a[1].truthy(), only));
+        Ok(Value::Bool(true))
+    }));
     it.put(&d, "getAnnots3D", native(|_, _, _| Ok(Value::Undef)));
     it.put(&d, "getAnnot3D", native(|_, _, _| Ok(Value::Null)));
     it.put(&d, "getAnnotsRichMedia", native(|_, _, _| Ok(Value::Undef)));

@@ -1231,7 +1231,16 @@ pub fn run_document_scripts_save(doc: &Document, mode: super::writer::SaveMode) 
     let info = m.apply(&mut changes, &mut next);
     let mut list: Vec<_> = changes.into_iter().collect();
     list.sort_by_key(|(r, _)| r.num);
-    (log, Some(super::writer::save_changes_info(doc, list, info, mode)))
+    let write = match &mode {
+        super::writer::SaveMode::Rewrite(o) => *o,
+        super::writer::SaveMode::Incremental => Default::default(),
+    };
+    let saved = super::writer::save_changes_info(doc, list, info, mode);
+    let saved = match (saved, m.redaction()) {
+        (Ok(bytes), Some((keep, only))) => super::redact::apply_requested(bytes, keep, only, write),
+        (r, _) => r,
+    };
+    (log, Some(saved))
 }
 
 /// Runs document-level and open-action scripts; returns their output.

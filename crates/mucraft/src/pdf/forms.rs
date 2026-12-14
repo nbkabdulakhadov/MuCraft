@@ -260,13 +260,26 @@ fn text_appearance(doc: &Document, widget: &Dict, field: &Dict, af: &Dict, value
 
 /// Fills fields (`name=value` pairs) and returns the saved file.
 pub fn fill(doc: &Document, values: &[(String, String)], mode: SaveMode) -> Result<Vec<u8>> {
-    let (changes, info) = fill_changes(doc, values)?;
-    save_changes_info(doc, changes, info, mode)
+    let (changes, info, redaction) = fill_changes(doc, values)?;
+    let write = match &mode {
+        SaveMode::Rewrite(o) => *o,
+        SaveMode::Incremental => Default::default(),
+    };
+    let bytes = save_changes_info(doc, changes, info, mode)?;
+    match redaction {
+        // Scripts asked to apply redactions: the file is rewritten.
+        Some((keep, only)) => super::redact::apply_requested(bytes, keep, only, write),
+        None => Ok(bytes),
+    }
 }
 
-/// The objects that change (or are added) when filling fields, and a new
-/// document information dictionary if scripts made one.
-pub fn fill_changes(doc: &Document, values: &[(String, String)]) -> Result<(Vec<(ObjRef, Object)>, Option<ObjRef>)> {
+/// What scripts asked to redact: (keep the marks, only these marks).
+pub type Redaction = Option<(bool, Option<Vec<String>>)>;
+
+/// The objects that change (or are added) when filling fields, a new
+/// document information dictionary if scripts made one, and the redaction
+/// scripts asked for (to apply after saving).
+pub fn fill_changes(doc: &Document, values: &[(String, String)]) -> Result<(Vec<(ObjRef, Object)>, Option<ObjRef>, Redaction)> {
     let list = fields(doc);
     let cat = doc.catalog();
     let af_obj = doc.dict_get(&cat, b"AcroForm");
@@ -373,13 +386,15 @@ pub fn fill_changes(doc: &Document, values: &[(String, String)]) -> Result<(Vec<
     }
     // Changes scripts made outside the fields (annotations, pages, …).
     let mut info = None;
+    let mut redaction = None;
     if let Some(m) = run.model.filter(|m| m.changed()) {
         let mut next = next_object_number(doc);
         info = m.apply(&mut changes, &mut next);
+        redaction = m.redaction();
     }
     let mut list: Vec<(ObjRef, Object)> = changes.into_iter().collect();
     list.sort_by_key(|(r, _)| r.num);
-    Ok((list, info))
+    Ok((list, info, redaction))
 }
 
 #[cfg(test)]

@@ -61,6 +61,7 @@ The library has **no dependencies** beyond `std`.
 - `merge`: build a new document from page ranges of several files (inherited attributes are made explicit; links to dropped pages become null).
 - Forms (AcroForm): list fields with fully qualified names, values and options; fill text, choice, check box and radio fields, regenerating text appearances (DA font/size/colour, quadding, /MK background and border) and switching button appearance states.
 - Incremental saving: changed and new objects are appended after the untouched original bytes with a new cross-reference section (a table or an xref stream, matching the file) linked by `/Prev`; objects of encrypted files (RC4, AES-128, AES-256) are encrypted with the file key. `fill` saves this way by default, so existing signatures stay valid (in signed documents the catalog and form dictionary are left unchanged); `-g` rewrites the whole file instead.
+- Redaction (`redact`): applies Redact annotations, the occurrences of search strings (`-s`, case-insensitive `-S`) and given rectangles. Glyphs whose centre lies in an area are removed from the content streams (the remaining text keeps its positions, through TJ adjustments), marked-content `ActualText`/`Alt` over removed text is dropped, images lose the covered pixels (or are removed: `-i`), line art can be removed when covered or touched (`-l`), form XObjects are filtered recursively as copies, and annotations and form fields over the areas are removed. Boxes (the /IC colour, else black) and overlay text are drawn over the areas. The file is always rewritten, so no earlier revision keeps the removed content. `-m` only adds Redact annotations for review; scripts can call `doc.applyRedactions()`.
 
 **Digital signatures**
 - `verify`: finds signature fields and checks each one: byte-range coverage, the CMS/PKCS#7 message digest (adbe.pkcs7.detached, adbe.pkcs7.sha1, ETSI.CAdES.detached; SHA-1/256/384/512), and the signer's RSA PKCS#1 v1.5, RSASSA-PSS, ECDSA (P-256, P-384, P-521) or Ed25519 signature over the signed attributes; adbe.x509.rsa_sha1 too. RFC 3161 signature time stamps and document time stamps (ETSI.RFC3161) are verified (TSA signature, message imprint, TSA certificate). The signer certificate's path is built through the embedded and DSS certificates to a trust anchor (the system CA bundle and `-t` files), checking signatures, validity at the time-stamped time, and CA flags. Every certificate on the path is checked for revocation with OCSP responses (issuer- or delegate-signed) or CRLs from the document security store or the CMS revocation-info attribute, or fetched online with `-o`. Later incremental updates are classified (form filling, signatures, annotations, validation data, other) and checked against certification (DocMDP P=1/2/3) permissions.
@@ -101,6 +102,8 @@ mucraft sign  -c me.p12 -P pass --tsa http://tsa.example/ --ltv in.pdf ltv.pdf  
 mucraft verify -o signed.pdf                # also check revocation online
 mucraft js    -r form.pdf                   # list (or with -r run) the document's JavaScript
 mucraft js    -r in.pdf -o out.pdf          # run it and save what the scripts changed
+mucraft redact -S "John Smith" -a 2:72,600,300,640 in.pdf out.pdf  # remove text, images and line art under the areas
+mucraft redact -m -s SECRET in.pdf marked.pdf   # mark for review; `mucraft redact marked.pdf out.pdf` applies the marks
 ```
 
 ## Library
@@ -161,7 +164,6 @@ A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousand
 
 - Other formats MuPDF supports: FB2, plain HTML, GIF/BMP/JPEG XR images; XPS visual brushes; in EPUB, descendant/attribute CSS selectors, floats other than images, and inline-block/flex/grid layout.
 - Linearization and object-stream output.
-- Redaction.
 - Overprint simulation, output intents, and exact non-isolated/knockout group semantics.
 - A CJK fallback for non-embedded CID fonts that have no ToUnicode map.
 - SIMD-optimised JPEG and JPEG 2000 decoding. The JPEG decoder is about 2× slower than libjpeg-turbo, and the JPEG 2000 decoder about 2–3× slower than OpenJPEG.

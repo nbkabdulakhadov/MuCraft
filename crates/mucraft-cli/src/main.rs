@@ -21,7 +21,8 @@ mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft bench [-r DPI] [-n ROUNDS] [
 mucraft clean [-d] [-z] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -d decompress, -z compress; drops encryption)\n  \
 mucraft merge [-z] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft form  FILE                 (list form fields)\n  \
 mucraft fill  [-g [-z]] [-p PASSWORD] IN OUT NAME=VALUE ...  (incremental update; -g rewrites the file)\n  mucraft verify [-t CA.pem]... [-T] [-o] FILE   (signatures, time stamps, trust, revocation; -T: no system CAs, -o: online revocation)\n  \
-mucraft sign  -c CERT.p12|CERT.pem [-k KEY.pem] [-P PASS] [-f FIELD | -g PAGE:x0,y0,x1,y1]\n                [-r REASON] [-l LOCATION] [-C CONTACT] [-H sha256|sha384|sha512] [--pss]\n                [--tsa URL] [--certify 1|2|3] [--ltv] IN OUT\n  mucraft timestamp --tsa URL [--ltv] IN OUT   (document time stamp)\n  mucraft ltv   IN OUT               (add certificates and OCSP/CRL data for all signatures)\n  mucraft js    [-r [-o OUT [-g]]] FILE (list JavaScript; -r runs document scripts, -o saves their changes)\n\n\
+mucraft sign  -c CERT.p12|CERT.pem [-k KEY.pem] [-P PASS] [-f FIELD | -g PAGE:x0,y0,x1,y1]\n                [-r REASON] [-l LOCATION] [-C CONTACT] [-H sha256|sha384|sha512] [--pss]\n                [--tsa URL] [--certify 1|2|3] [--ltv] IN OUT\n  mucraft timestamp --tsa URL [--ltv] IN OUT   (document time stamp)\n  mucraft ltv   IN OUT               (add certificates and OCSP/CRL data for all signatures)\n  mucraft js    [-r [-o OUT [-g]]] FILE (list JavaScript; -r runs document scripts, -o saves their changes)\n  \
+mucraft redact [-s TEXT]... [-S TEXT]... [-a PAGE:x0,y0,x1,y1]... [-i keep|remove|pixels] [-l keep|covered|touched]\n                [-k] [-n] [-t OVERLAY] [-m] [-z] [-p PASSWORD] IN OUT\n                (applies Redact annotations and the given areas: -s/-S text, case-insensitive with -S;\n                 -k keeps text, -n draws no boxes, -m only marks the areas with Redact annotations)\n\n\
 OUT may contain %d for the page number (default: out%d.png).\n\
 PAGES: e.g. 1,3-5,N (N = last page). -A disables annotations.",
         env!("CARGO_PKG_VERSION")
@@ -745,6 +746,100 @@ fn cmd_js(argv: &[String]) {
     }
 }
 
+fn cmd_redact(argv: &[String]) {
+    use mucraft::pdf::redact::{self, Area, ImageMode, LineArt, RedactOptions};
+    let mut pos: Vec<String> = Vec::new();
+    let mut searches: Vec<(String, bool)> = Vec::new();
+    let mut rects: Vec<(usize, [f32; 4])> = Vec::new();
+    let mut opts = RedactOptions::default();
+    let mut pass = None;
+    let mut overlay = None;
+    let mut mark = false;
+    let mut i = 0;
+    while i < argv.len() {
+        let arg = argv[i].clone();
+        let mut val = || {
+            i += 1;
+            argv.get(i).cloned().unwrap_or_else(|| usage())
+        };
+        match arg.as_str() {
+            "-s" => searches.push((val(), false)),
+            "-S" => searches.push((val(), true)),
+            "-a" => {
+                let v = val();
+                let Some((p, r)) = v.split_once(':') else { usage() };
+                let page: usize = p.parse().unwrap_or_else(|_| usage());
+                let n: Vec<f32> = r.split(',').map(|x| x.trim().parse().unwrap_or_else(|_| usage())).collect();
+                if n.len() != 4 || page == 0 {
+                    usage();
+                }
+                rects.push((page - 1, [n[0], n[1], n[2], n[3]]));
+            }
+            "-i" => {
+                opts.images = match val().as_str() {
+                    "keep" => ImageMode::Keep,
+                    "remove" => ImageMode::Remove,
+                    "pixels" => ImageMode::Pixels,
+                    _ => usage(),
+                }
+            }
+            "-l" => {
+                opts.line_art = match val().as_str() {
+                    "keep" => LineArt::Keep,
+                    "covered" => LineArt::Covered,
+                    "touched" => LineArt::Touched,
+                    _ => usage(),
+                }
+            }
+            "-k" => opts.text = false,
+            "-n" => opts.boxes = false,
+            "-t" => overlay = Some(val()),
+            "-m" => mark = true,
+            "-z" => opts.write.compress = true,
+            "-p" => pass = Some(val()),
+            s if s.starts_with('-') => usage(),
+            _ => pos.push(arg.clone()),
+        }
+        i += 1;
+    }
+    if pos.len() != 2 {
+        usage();
+    }
+    let mut a = parse_args(&[pos[0].clone()]);
+    a.password = pass;
+    let doc = open(&a);
+    let mut areas: Vec<Area> = Vec::new();
+    for (text, ic) in &searches {
+        let found = redact::search_areas(&doc, text, *ic);
+        eprintln!("{text:?}: {} occurrence(s)", found.len());
+        areas.extend(found);
+    }
+    for (page, r) in rects {
+        if page >= doc.page_count() {
+            eprintln!("error: no page {}", page + 1);
+            exit(1)
+        }
+        let rect = mucraft::geom::Rect::from_corners(r[0], r[1], r[2], r[3]);
+        areas.push(Area { page, quads: vec![redact::rect_quad(rect)], ..Default::default() });
+    }
+    for ar in areas.iter_mut() {
+        ar.overlay_text = overlay.clone();
+    }
+    if mark {
+        if areas.is_empty() {
+            eprintln!("error: nothing to mark (use -s, -S or -a)");
+            exit(1)
+        }
+        return write_out(&pos[1], redact::mark(&doc, &areas, overlay.as_deref()));
+    }
+    let existing = redact::redaction_areas(&doc).len();
+    if areas.is_empty() && existing == 0 {
+        eprintln!("error: the document has no Redact annotations and no areas were given");
+        exit(1)
+    }
+    write_out(&pos[1], redact::redact(&doc, &areas, &opts));
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
@@ -768,6 +863,7 @@ fn main() {
             return write_out(&pos[1], mucraft::pdf::sign::add_validation_data(&doc, &mucraft::crypt::x509::system_anchors()));
         }
         "js" => return cmd_js(&argv[1..]),
+        "redact" => return cmd_redact(&argv[1..]),
         _ => {}
     }
     let a = parse_args(&argv[1..]);

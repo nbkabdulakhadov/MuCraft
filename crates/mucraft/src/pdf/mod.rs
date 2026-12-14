@@ -9,6 +9,7 @@ pub mod lexer;
 pub mod object;
 pub mod page;
 pub mod parser;
+pub mod redact;
 pub mod sign;
 pub mod signature;
 pub mod stream;
