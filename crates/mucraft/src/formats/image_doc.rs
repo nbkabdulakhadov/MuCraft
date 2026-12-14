@@ -53,6 +53,10 @@ pub fn decode_image_file(d: &[u8]) -> Option<Image> {
         }
         return Some(image_from_pixels(j.width, j.height, ch, &px));
     }
+    if d.starts_with(b"II*\0") || d.starts_with(b"MM\0*") {
+        let t = crate::codec::tiff::decode(d)?;
+        return Some(image_from_pixels(t.width, t.height, t.channels, &t.data));
+    }
     if d.starts_with(&[0x97, 0x4A, 0x42, 0x32]) {
         let b = jbig2::decode_file(d).ok()?;
         let mut px = Vec::with_capacity((b.width * b.height) as usize);
@@ -115,7 +119,7 @@ impl ImageDocument {
             .map(|e| e.name.clone())
             .filter(|n| {
                 let l = n.to_ascii_lowercase();
-                !l.starts_with("__macosx") && [".jpg", ".jpeg", ".png", ".jp2", ".j2k", ".jpx", ".jb2"].iter().any(|e| l.ends_with(e))
+                !l.starts_with("__macosx") && [".jpg", ".jpeg", ".png", ".jp2", ".j2k", ".jpx", ".jb2", ".tif", ".tiff"].iter().any(|e| l.ends_with(e))
             })
             .collect();
         if names.is_empty() {

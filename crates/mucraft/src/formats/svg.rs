@@ -342,7 +342,7 @@ fn arc_to(path: &mut Path, p0: Point, rx: f32, ry: f32, rot: f32, large: bool, s
     }
 }
 
-fn parse_path(d: &str) -> Path {
+pub(crate) fn parse_path(d: &str) -> Path {
     let mut path = Path::new();
     let b = d.as_bytes();
     let mut i = 0;
