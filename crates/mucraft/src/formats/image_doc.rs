@@ -1,0 +1,172 @@
+//! Single images (JPEG, PNG, JPEG 2000, JBIG2) and image archives (CBZ/ZIP)
+//! as documents: one image per page, 1 pixel = 1 point.
+
+use super::zip::Zip;
+use super::{image_from_pixels, PagedDocument};
+use crate::codec::{jbig2, jpeg, jpx, png};
+use crate::error::{Error, Result};
+use crate::geom::Matrix;
+use crate::render::device::Device;
+use crate::render::image::Image;
+use crate::raster::pixmap::BlendMode;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+/// Decodes a standalone image file.
+pub fn decode_image_file(d: &[u8]) -> Option<Image> {
+    if d.starts_with(&[0xFF, 0xD8]) {
+        let j = jpeg::decode(d, &jpeg::DecodeOptions::default()).ok()?;
+        let px = if j.components == 4 {
+            // Adobe CMYK JPEGs are stored inverted.
+            let inv = jpeg::read_info(d).ok().and_then(|i| i.adobe_transform).is_some();
+            j.data
+                .chunks_exact(4)
+                .flat_map(|c| {
+                    let f = |v: u8| if inv { 255 - v } else { v };
+                    crate::render::colorspace::cmyk8_to_rgb8(f(c[0]), f(c[1]), f(c[2]), f(c[3]))
+                })
+                .collect()
+        } else {
+            j.data
+        };
+        let ch = if j.components == 1 { 1 } else { 3 };
+        return Some(image_from_pixels(j.width, j.height, ch, &px));
+    }
+    if d.starts_with(b"\x89PNG") {
+        let p = png::decode_png(d)?;
+        return Some(image_from_pixels(p.width, p.height, p.channels, &p.data));
+    }
+    if d.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]) || d.get(4..8) == Some(b"jP  ") {
+        let j = jpx::decode(d, &jpx::JpxOptions::default()).ok()?;
+        let mut px = j.data;
+        let mut ch = j.components as u8;
+        if let Some(a) = j.alpha {
+            px = px.chunks(ch as usize).zip(a.iter()).flat_map(|(c, &al)| {
+                let mut v = if c.len() == 1 { vec![c[0]] } else { c[..3.min(c.len())].to_vec() };
+                v.push(al);
+                v
+            }).collect();
+            ch = if ch == 1 { 2 } else { 4 };
+        } else if ch > 3 {
+            px = px.chunks(ch as usize).flat_map(|c| [c[0], c[1], c[2]]).collect();
+            ch = 3;
+        }
+        return Some(image_from_pixels(j.width, j.height, ch, &px));
+    }
+    if d.starts_with(&[0x97, 0x4A, 0x42, 0x32]) {
+        let b = jbig2::decode_file(d).ok()?;
+        let mut px = Vec::with_capacity((b.width * b.height) as usize);
+        for y in 0..b.height as usize {
+            for x in 0..b.width as usize {
+                px.push(if (b.data[y * b.stride + x / 8] >> (7 - x % 8)) & 1 == 1 { 0 } else { 255 });
+            }
+        }
+        return Some(image_from_pixels(b.width, b.height, 1, &px));
+    }
+    None
+}
+
+enum Source {
+    Single(Arc<Image>),
+    Zip(Zip, Vec<String>),
+}
+
+pub struct ImageDocument {
+    src: Source,
+    cache: Mutex<HashMap<usize, Option<Arc<Image>>>>,
+}
+
+fn natural_key(s: &str) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    let mut num = String::new();
+    let mut txt = String::new();
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            if !txt.is_empty() {
+                out.push((0, std::mem::take(&mut txt)));
+            }
+            num.push(c);
+        } else {
+            if !num.is_empty() {
+                out.push((num.parse().unwrap_or(0), String::new()));
+                num.clear();
+            }
+            txt.push(c.to_ascii_lowercase());
+        }
+    }
+    if !num.is_empty() {
+        out.push((num.parse().unwrap_or(0), String::new()));
+    }
+    if !txt.is_empty() {
+        out.push((0, txt));
+    }
+    out
+}
+
+impl ImageDocument {
+    pub fn single(img: Image) -> ImageDocument {
+        ImageDocument { src: Source::Single(Arc::new(img)), cache: Mutex::new(HashMap::new()) }
+    }
+
+    pub fn from_zip(z: Zip) -> Result<ImageDocument> {
+        let mut names: Vec<String> = z
+            .entries
+            .iter()
+            .map(|e| e.name.clone())
+            .filter(|n| {
+                let l = n.to_ascii_lowercase();
+                !l.starts_with("__macosx") && [".jpg", ".jpeg", ".png", ".jp2", ".j2k", ".jpx", ".jb2"].iter().any(|e| l.ends_with(e))
+            })
+            .collect();
+        if names.is_empty() {
+            return Err(Error::Unsupported("archive contains no images".into()));
+        }
+        names.sort_by_key(|n| natural_key(n));
+        Ok(ImageDocument { src: Source::Zip(z, names), cache: Mutex::new(HashMap::new()) })
+    }
+
+    fn image(&self, i: usize) -> Option<Arc<Image>> {
+        match &self.src {
+            Source::Single(img) => Some(img.clone()),
+            Source::Zip(z, names) => {
+                if let Some(c) = self.cache.lock().unwrap().get(&i) {
+                    return c.clone();
+                }
+                let img = names.get(i).and_then(|n| z.read_name(n)).and_then(|d| decode_image_file(&d)).map(Arc::new);
+                let mut cache = self.cache.lock().unwrap();
+                if cache.len() > 8 {
+                    cache.clear();
+                }
+                cache.insert(i, img.clone());
+                img
+            }
+        }
+    }
+}
+
+impl PagedDocument for ImageDocument {
+    fn format(&self) -> &'static str {
+        match self.src {
+            Source::Single(_) => "Image",
+            Source::Zip(..) => "CBZ",
+        }
+    }
+
+    fn page_count(&self) -> usize {
+        match &self.src {
+            Source::Single(_) => 1,
+            Source::Zip(_, n) => n.len(),
+        }
+    }
+
+    fn page_size(&self, i: usize) -> (f32, f32) {
+        self.image(i).map(|im| (im.w as f32, im.h as f32)).unwrap_or((612.0, 792.0))
+    }
+
+    fn run_page(&self, i: usize, dev: &mut dyn Device, ctm: &Matrix) {
+        let Some(img) = self.image(i) else { return };
+        // Unit square -> page rectangle (image space y up).
+        let m = Matrix::new(img.w as f32, 0.0, 0.0, -(img.h as f32), 0.0, img.h as f32).concat(ctm);
+        dev.fill_image(&img, &m, 1.0, BlendMode::Normal);
+    }
+}

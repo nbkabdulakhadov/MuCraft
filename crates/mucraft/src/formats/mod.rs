@@ -1,0 +1,268 @@
+//! Non-PDF document formats rendered through the same device model:
+//! images (JPEG, PNG, JPEG 2000, JBIG2) and comic-book archives (CBZ), SVG,
+//! XPS and EPUB. `AnyDocument` opens any supported file by content.
+
+pub mod epub;
+pub mod image_doc;
+pub mod svg;
+pub mod xml;
+pub mod xps;
+pub mod zip;
+
+use crate::error::{Error, Result};
+use crate::font::outline::OutlineSink;
+use crate::geom::{IRect, Matrix};
+use crate::pdf::document::Document;
+use crate::raster::path::Path;
+use crate::raster::pixmap::Pixmap;
+use crate::render::device::{Device, PaintState};
+use crate::render::draw::DrawDevice;
+use crate::render::font::FontProgram;
+use crate::render::image::Image;
+use std::sync::Arc;
+
+/// A paginated non-PDF document.
+pub trait PagedDocument: Send + Sync {
+    fn format(&self) -> &'static str;
+    fn page_count(&self) -> usize;
+    /// Page size in points.
+    fn page_size(&self, page: usize) -> (f32, f32);
+    /// Draws a page; `ctm` maps page space (points, y down, origin at the
+    /// top-left) to device space.
+    fn run_page(&self, page: usize, dev: &mut dyn Device, ctm: &Matrix);
+    fn page_text(&self, _page: usize) -> String {
+        String::new()
+    }
+}
+
+pub enum AnyDocument {
+    Pdf(Document),
+    Other(Box<dyn PagedDocument>),
+}
+
+impl AnyDocument {
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<AnyDocument> {
+        let p = path.as_ref();
+        let data = std::fs::read(p)?;
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        Self::from_bytes(data, &ext)
+    }
+
+    /// Detects the format from content (falling back to the extension).
+    pub fn from_bytes(data: Vec<u8>, ext: &str) -> Result<AnyDocument> {
+        let head = data[..data.len().min(1024)].to_vec();
+        let is_pdf = head.windows(5).any(|w| w == b"%PDF-") || ext == "pdf";
+        if is_pdf {
+            return Document::from_bytes(data).map(AnyDocument::Pdf);
+        }
+        let shared: Arc<[u8]> = Arc::from(data);
+        if zip::Zip::is_zip(&shared) {
+            let z = zip::Zip::open(shared.clone()).ok_or_else(|| Error::Syntax("bad zip archive".into()))?;
+            if z.find("META-INF/container.xml").is_some() || z.find("mimetype").and_then(|e| z.read(e)).map(|m| m.starts_with(b"application/epub")).unwrap_or(false) {
+                return Ok(AnyDocument::Other(epub::EpubDocument::open(z)?));
+            }
+            if z.find("FixedDocumentSequence.fdseq").is_some() || z.entries.iter().any(|e| e.name.ends_with(".fdseq") || e.name.ends_with(".fpage")) {
+                return Ok(AnyDocument::Other(xps::XpsDocument::open(z)?));
+            }
+            return Ok(AnyDocument::Other(Box::new(image_doc::ImageDocument::from_zip(z)?)));
+        }
+        let text_head = String::from_utf8_lossy(&head);
+        if text_head.contains("<svg") || ext == "svg" {
+            return Ok(AnyDocument::Other(svg::SvgDocument::parse(&shared)?));
+        }
+        if let Some(img) = image_doc::decode_image_file(&shared) {
+            return Ok(AnyDocument::Other(Box::new(image_doc::ImageDocument::single(img))));
+        }
+        Err(Error::Unsupported("unknown document format".into()))
+    }
+
+    pub fn page_count(&self) -> usize {
+        match self {
+            AnyDocument::Pdf(d) => d.page_count(),
+            AnyDocument::Other(d) => d.page_count(),
+        }
+    }
+
+    pub fn format(&self) -> &'static str {
+        match self {
+            AnyDocument::Pdf(_) => "PDF",
+            AnyDocument::Other(d) => d.format(),
+        }
+    }
+
+    pub fn page_size(&self, i: usize) -> (f32, f32) {
+        match self {
+            AnyDocument::Pdf(d) => d.page(i).map(|p| p.size()).unwrap_or((0.0, 0.0)),
+            AnyDocument::Other(d) => d.page_size(i),
+        }
+    }
+
+    pub fn render(&self, i: usize, opts: &crate::RenderOptions) -> Result<Pixmap> {
+        match self {
+            AnyDocument::Pdf(d) => crate::render::render_page(&d.page(i)?, opts),
+            AnyDocument::Other(d) => {
+                if i >= d.page_count() {
+                    return Err(Error::PageRange(i));
+                }
+                let (w, h) = d.page_size(i);
+                let z = opts.zoom;
+                let ir = IRect::new(0, 0, (w * z).ceil().max(1.0) as i32, (h * z).ceil().max(1.0) as i32);
+                let pix = if opts.alpha { Pixmap::new(ir, 4, true) } else { Pixmap::filled(ir, 3, false, 255) };
+                let mut dev = DrawDevice::new(pix, None);
+                d.run_page(i, &mut dev, &Matrix::scale(z, z));
+                Ok(dev.finish())
+            }
+        }
+    }
+
+    pub fn text(&self, i: usize) -> String {
+        match self {
+            AnyDocument::Pdf(d) => d.page(i).map(|p| crate::text::extract_text(&p)).unwrap_or_default(),
+            AnyDocument::Other(d) => d.page_text(i),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+
+/// Builds an image from 8-bit pixels with 1 (gray), 2 (gray+alpha), 3 (RGB)
+/// or 4 (RGBA) channels.
+pub fn image_from_pixels(w: u32, h: u32, channels: u8, px: &[u8]) -> Image {
+    let n = (w * h) as usize;
+    let has_alpha = channels == 2 || channels == 4;
+    let mut out = Vec::with_capacity(n * if has_alpha { 4 } else { 3 });
+    for i in 0..n {
+        let (r, g, b, a) = match channels {
+            1 => (px[i], px[i], px[i], 255),
+            2 => (px[i * 2], px[i * 2], px[i * 2], px[i * 2 + 1]),
+            3 => (px[i * 3], px[i * 3 + 1], px[i * 3 + 2], 255),
+            _ => (px[i * 4], px[i * 4 + 1], px[i * 4 + 2], px[i * 4 + 3]),
+        };
+        if has_alpha {
+            let m = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
+            out.extend_from_slice(&[m(r), m(g), m(b), a]);
+        } else {
+            out.extend_from_slice(&[r, g, b]);
+        }
+    }
+    Image { w, h, n: if has_alpha { 4 } else { 3 }, data: Arc::new(out), interpolate: true }
+}
+
+struct Flip<'a>(&'a mut Path);
+
+impl OutlineSink for Flip<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to(x, -y)
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to(x, -y)
+    }
+    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) {
+        self.0.quad_to(a, -b, x, -y)
+    }
+    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
+        self.0.curve_to(a, -b, c, -d, x, -y)
+    }
+    fn close(&mut self) {
+        self.0.close()
+    }
+}
+
+/// A font program plus a glyph outline cache, for drawing text as paths.
+pub struct TextFont {
+    pub prog: Arc<FontProgram>,
+    m: Matrix,
+    cache: std::sync::Mutex<std::collections::HashMap<u32, Arc<Path>>>,
+}
+
+impl TextFont {
+    pub fn new(prog: Arc<FontProgram>) -> TextFont {
+        let m = prog.matrix();
+        TextFont { prog, m, cache: Default::default() }
+    }
+
+    pub fn gid(&self, c: char) -> u32 {
+        self.prog.lookup_unicode(c as u32).unwrap_or(0)
+    }
+
+    /// Advance of a glyph in em units.
+    pub fn advance(&self, gid: u32) -> f32 {
+        self.prog.advance(gid).map(|a| a * self.m.a).unwrap_or(0.5)
+    }
+
+    /// Outline in em units with y pointing down.
+    pub fn outline(&self, gid: u32) -> Arc<Path> {
+        if let Some(p) = self.cache.lock().unwrap().get(&gid) {
+            return p.clone();
+        }
+        let mut raw = Path::new();
+        self.prog.glyph_outline(gid, &mut raw);
+        raw.transform(&self.m);
+        let mut flipped = Path::new();
+        let mut f = Flip(&mut flipped);
+        // Re-emit with y flipped.
+        let mut pi = 0;
+        for v in &raw.verbs {
+            use crate::raster::path::Verb;
+            match v {
+                Verb::Move => {
+                    f.move_to(raw.pts[pi].x, raw.pts[pi].y);
+                    pi += 1;
+                }
+                Verb::Line => {
+                    f.line_to(raw.pts[pi].x, raw.pts[pi].y);
+                    pi += 1;
+                }
+                Verb::Quad => {
+                    f.quad_to(raw.pts[pi].x, raw.pts[pi].y, raw.pts[pi + 1].x, raw.pts[pi + 1].y);
+                    pi += 2;
+                }
+                Verb::Cubic => {
+                    f.curve_to(raw.pts[pi].x, raw.pts[pi].y, raw.pts[pi + 1].x, raw.pts[pi + 1].y, raw.pts[pi + 2].x, raw.pts[pi + 2].y);
+                    pi += 3;
+                }
+                Verb::Close => f.close(),
+            }
+        }
+        let p = Arc::new(flipped);
+        self.cache.lock().unwrap().insert(gid, p.clone());
+        p
+    }
+
+    /// Draws a string with its baseline origin at (x, y) in page space;
+    /// returns the advance.
+    pub fn draw(&self, dev: &mut dyn Device, text: &str, x: f32, y: f32, size: f32, ctm: &Matrix, ps: &PaintState) -> f32 {
+        let mut pen = 0f32;
+        for c in text.chars() {
+            let g = self.gid(c);
+            let path = self.outline(g);
+            if !path.is_empty() {
+                let m = Matrix::new(size, 0.0, 0.0, size, x + pen, y).concat(ctm);
+                dev.fill_path(&path, false, &m, ps);
+            }
+            pen += self.advance(g) * size;
+        }
+        pen
+    }
+
+    pub fn measure(&self, text: &str, size: f32) -> f32 {
+        text.chars().map(|c| self.advance(self.gid(c)) * size).sum()
+    }
+}
+
+/// Loads a system font for a CSS-like family/weight/style.
+pub fn system_font(family: &str, bold: bool, italic: bool) -> Option<Arc<TextFont>> {
+    use crate::render::fontsub::{load, Family, SubstKey};
+    let f = family.to_ascii_lowercase();
+    let fam = if f.contains("mono") || f.contains("courier") || f.contains("consol") {
+        Family::Mono
+    } else if f.contains("serif") && !f.contains("sans") || f.contains("times") || f.contains("georgia") || f.contains("roman") {
+        Family::Serif
+    } else {
+        Family::Sans
+    };
+    // Prefer TrueType/OpenType families with wide Unicode coverage for these formats.
+    let prog = load(SubstKey { family: fam, bold, italic })?;
+    Some(Arc::new(TextFont::new(prog)))
+}

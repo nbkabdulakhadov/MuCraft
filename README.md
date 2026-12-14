@@ -46,6 +46,10 @@ The library has **no dependencies** beyond `std`.
 - Optional content (OCGs/OCMDs), annotation appearance streams and inline images.
 - ICC colour management: matrix/TRC, gray TRC and LUT profiles (mft1, mft2, mAB) with XYZ or Lab connection spaces, relative colorimetric intent with black point compensation. Embedded ICCBased profiles are honoured. DeviceCMYK uses `$MUCRAFT_CMYK_ICC` or an installed system CMYK profile (Ghostscript/colord); without one, a SWOP-like approximation is used.
 
+**Other document formats**
+- `AnyDocument` opens files by content and renders them through the same device model as PDF; the CLI's `info`, `draw`, `text` and `bench` accept them directly.
+- Images as documents: JPEG, PNG (all colour types, bit depths, Adam7, transparency), JPEG 2000, JBIG2. Comic-book archives (CBZ/ZIP of images, natural page order). Own ZIP reader (stored/deflate, ZIP64).
+
 **Writing and editing**
 - PDF writer: copies objects from one or more documents with renumbering and garbage collection, writes a fresh unencrypted file, optionally decompressing (generic filters only; image codecs are kept) or Flate-compressing streams.
 - `clean`: rewrite a file, optionally keeping only some pages; removes encryption.
@@ -143,7 +147,7 @@ A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousand
 
 ## Not yet implemented
 
-- Other document formats MuPDF supports: XPS, EPUB/FB2/HTML, CBZ, SVG, and image-as-document.
+- Other document formats MuPDF supports: XPS, EPUB/FB2/HTML, SVG (in progress), TIFF/GIF/BMP images.
 - Incremental saving (needed to keep existing signatures valid), linearization and object-stream output.
 - Full JavaScript (regular expressions, Date, the complete Acrobat API); creating signatures, ECDSA verification and certificate-chain trust validation; redaction.
 - Overprint simulation, output intents, and exact non-isolated/knockout group semantics.

@@ -1,0 +1,10 @@
+//! Placeholder, implemented in a later step.
+use super::zip::Zip;
+use super::PagedDocument;
+use crate::error::{Error, Result};
+pub struct XpsDocument;
+impl XpsDocument {
+    pub fn open(_z: Zip) -> Result<Box<dyn PagedDocument>> {
+        Err(Error::Unsupported("xps".into()))
+    }
+}

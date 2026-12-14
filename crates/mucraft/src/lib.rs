@@ -17,6 +17,7 @@ pub mod crypt;
 pub mod error;
 pub mod filter;
 pub mod font;
+pub mod formats;
 pub mod geom;
 pub mod js;
 pub mod pdf;
@@ -26,6 +27,7 @@ pub mod text;
 pub(crate) mod util;
 
 pub use error::{Error, Result};
+pub use formats::AnyDocument;
 pub use geom::{IRect, Matrix, Point, Rect};
 pub use pdf::document::Document;
 pub use pdf::page::Page;

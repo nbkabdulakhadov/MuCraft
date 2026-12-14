@@ -15,7 +15,7 @@ use std::time::Instant;
 
 fn usage() -> ! {
     eprintln!(
-        "MuCraft {} — fast MIT-licensed PDF toolkit\n\n\
+        "MuCraft {} — fast MIT-licensed PDF/XPS/EPUB/SVG/CBZ toolkit\n\n\
 usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft draw  [-r DPI] [-o OUT] [-F png|ppm|pam|txt] [-A] [-T THREADS] [-p PASSWORD] FILE [PAGES]\n  \
 mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n  \
 mucraft clean [-d] [-z] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -d decompress, -z compress; drops encryption)\n  \
@@ -131,7 +131,60 @@ fn open(a: &Args) -> Document {
     doc
 }
 
+/// Opens non-PDF documents (images, CBZ, SVG, XPS, EPUB); None for PDF.
+fn open_other(file: &str) -> Option<mucraft::AnyDocument> {
+    let head = std::fs::read(file).ok()?;
+    if head[..head.len().min(1024)].windows(5).any(|w| w == b"%PDF-") {
+        return None;
+    }
+    match mucraft::AnyDocument::open(file) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            eprintln!("error: cannot open {file}: {e}");
+            exit(1)
+        }
+    }
+}
+
+fn other_info(file: &str, d: &mucraft::AnyDocument) {
+    println!("{file}:");
+    println!("Format: {}", d.format());
+    println!("Pages: {}", d.page_count());
+    for i in 0..d.page_count().min(10) {
+        let (w, h) = d.page_size(i);
+        println!("  page {}: {:.2} x {:.2} pt", i + 1, w, h);
+    }
+}
+
+fn other_draw(a: &Args, d: &mucraft::AnyDocument, fmt: &str) {
+    let pages = parse_pages(a.pages.as_deref(), d.page_count());
+    if fmt == "txt" || fmt == "text" {
+        for &p in &pages {
+            print!("{}\u{c}", d.text(p));
+        }
+        return;
+    }
+    let pattern = a.out.clone().unwrap_or_else(|| format!("out%d.{fmt}"));
+    let opts = RenderOptions { zoom: a.dpi / 72.0, alpha: a.alpha, ..Default::default() };
+    let t = Instant::now();
+    for &p in &pages {
+        match d.render(p, &opts) {
+            Ok(pix) => {
+                let name = out_name(&pattern, p + 1, pages.len() > 1);
+                if let Err(e) = write_pixmap(&name, fmt, &pix) {
+                    eprintln!("error: writing {name}: {e}");
+                }
+            }
+            Err(e) => eprintln!("warning: page {}: {e}", p + 1),
+        }
+    }
+    eprintln!("rendered {} page(s) in {:.1} ms", pages.len(), t.elapsed().as_secs_f64() * 1000.0);
+}
+
 fn cmd_info(a: &Args) {
+    if let Some(d) = open_other(&a.file) {
+        return other_info(&a.file, &d);
+    }
     let doc = open(a);
     let (maj, min) = doc.version();
     println!("{}:", a.file);
@@ -231,6 +284,10 @@ fn render_pages(doc: &Document, pages: &[usize], opts: RenderOptions, threads: u
 }
 
 fn cmd_draw(a: &Args) {
+    if let Some(d) = open_other(&a.file) {
+        let fmt = a.format.clone().unwrap_or_else(|| a.out.as_deref().and_then(|o| o.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase())).unwrap_or_else(|| "png".into()));
+        return other_draw(a, &d, &fmt);
+    }
     let doc = open(a);
     let pages = parse_pages(a.pages.as_deref(), doc.page_count());
     let fmt = a.format.clone().unwrap_or_else(|| {
@@ -264,6 +321,9 @@ fn cmd_draw(a: &Args) {
 }
 
 fn cmd_text(a: &Args) {
+    if let Some(d) = open_other(&a.file) {
+        return other_draw(a, &d, "txt");
+    }
     let doc = open(a);
     let pages = parse_pages(a.pages.as_deref(), doc.page_count());
     for &p in &pages {
@@ -275,6 +335,17 @@ fn cmd_text(a: &Args) {
 }
 
 fn cmd_bench(a: &Args) {
+    if let Some(d) = open_other(&a.file) {
+        let pages = parse_pages(a.pages.as_deref(), d.page_count());
+        let opts = RenderOptions { zoom: a.dpi / 72.0, ..Default::default() };
+        let t = Instant::now();
+        for &p in &pages {
+            let _ = d.render(p, &opts);
+        }
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        println!("{}: {} pages in {:.1} ms ({:.2} ms/page)", d.format(), pages.len(), ms, ms / pages.len().max(1) as f64);
+        return;
+    }
     let t0 = Instant::now();
     let doc = open(a);
     let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
