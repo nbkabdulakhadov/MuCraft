@@ -56,7 +56,7 @@ The library has **no dependencies** beyond `std`.
 - HTML files (`.html`, `.xhtml`, or detected by content), laid out by the same engine: a tolerant HTML parser (encodings from BOM, XML declaration or `<meta charset>` with a Windows-1252 fallback; named and numeric character references; void and raw-text elements; optional end tags of paragraphs, list items, table parts and options; implicit `html`/`head`/`body`), linked style sheets and images read next to the file.
 - FictionBook 2 (`.fb2`, `.fb2.zip`): sections (top-level ones on new pages), titles, subtitles, epigraphs, poems and stanzas, citations, text authors, emphasis/strong/strikethrough, tables, embedded images and cover pages, notes bodies; converted to HTML with a FictionBook style sheet.
 - XPS (OpenXPS/MS XPS): package and fixed-document structure, Canvas/Path/Glyphs, the abbreviated geometry syntax and PathGeometry (including arcs), solid/linear/radial/image brushes (tiling), transforms, clips, opacity, static resources (local and remote dictionaries), embedded and obfuscated fonts, italic simulation, text extraction.
-- Images as documents: JPEG, PNG (all colour types, bit depths, Adam7, transparency), TIFF (none/LZW/Deflate/PackBits/CCITT/JPEG, strips and tiles), JPEG 2000, JBIG2. Comic-book archives (CBZ/ZIP of images, natural page order). Own ZIP reader (stored/deflate, ZIP64).
+- Images as documents: JPEG, PNG (all colour types, bit depths, Adam7, transparency), TIFF (none/LZW/Deflate/PackBits/CCITT/JPEG, strips and tiles), JPEG 2000, JBIG2, GIF (87a/89a: LZW, interlacing, transparency, animation frames composited with their disposal methods, one page per frame), BMP (OS/2 1.x/2.x and Windows V1–V5 headers; 1/2/4/8/16/24/32 bits; palettes, bit-field masks with alpha, RLE4/RLE8, embedded JPEG/PNG; bottom-up and top-down). Comic-book archives (CBZ/ZIP of images, natural page order). Own ZIP reader (stored/deflate, ZIP64).
 
 **Writing and editing**
 - PDF writer: copies objects from one or more documents with renumbering and garbage collection, writes a fresh unencrypted file, optionally decompressing (generic filters only; image codecs are kept) or Flate-compressing streams. `-O` packs the objects into compressed object streams with a cross-reference stream; `-L` writes a linearized file (fast web view: linearization dictionary, first-page cross-reference section, catalog and first page first, then the other pages, shared objects and the rest, with page offset, shared object and outline hint tables; checked with qpdf's `--check-linearization`).
@@ -166,7 +166,7 @@ A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousand
 
 ## Not yet implemented
 
-- Other formats MuPDF supports: GIF/BMP/JPEG XR images; XPS visual brushes.
+- Other formats MuPDF supports: JPEG XR images; XPS visual brushes.
 - SIMD-optimised JPEG and JPEG 2000 decoding. The JPEG decoder is about 2× slower than libjpeg-turbo, and the JPEG 2000 decoder about 2–3× slower than OpenJPEG.
 
 ## License

@@ -1,4 +1,4 @@
-//! Single images (JPEG, PNG, JPEG 2000, JBIG2) and image archives (CBZ/ZIP)
+//! Single images (JPEG, PNG, JPEG 2000, JBIG2, TIFF, GIF, BMP, JPEG XR) and image archives (CBZ/ZIP)
 //! as documents: one image per page, 1 pixel = 1 point.
 
 use super::zip::Zip;
@@ -57,6 +57,15 @@ pub fn decode_image_file(d: &[u8]) -> Option<Image> {
         let t = crate::codec::tiff::decode(d)?;
         return Some(image_from_pixels(t.width, t.height, t.channels, &t.data));
     }
+    if d.starts_with(b"GIF8") {
+        let g = crate::codec::gif::decode(d)?;
+        let f = g.frames.first()?;
+        return Some(image_from_pixels(g.width, g.height, 4, &f.rgba));
+    }
+    if d.starts_with(b"BM") {
+        let b = crate::codec::bmp::decode(d)?;
+        return Some(image_from_pixels(b.width, b.height, b.channels, &b.data));
+    }
     if d.starts_with(&[0x97, 0x4A, 0x42, 0x32]) {
         let b = jbig2::decode_file(d).ok()?;
         let mut px = Vec::with_capacity((b.width * b.height) as usize);
@@ -70,8 +79,19 @@ pub fn decode_image_file(d: &[u8]) -> Option<Image> {
     None
 }
 
+/// All frames of an image file (GIF animations, multi-page TIFF), or the
+/// single image.
+pub fn decode_image_frames(d: &[u8]) -> Option<Vec<Image>> {
+    if d.starts_with(b"GIF8") {
+        let g = crate::codec::gif::decode(d)?;
+        return Some(g.frames.iter().map(|f| image_from_pixels(g.width, g.height, 4, &f.rgba)).collect());
+    }
+    decode_image_file(d).map(|i| vec![i])
+}
+
 enum Source {
     Single(Arc<Image>),
+    Frames(Vec<Arc<Image>>),
     Zip(Zip, Vec<String>),
 }
 
@@ -112,6 +132,14 @@ impl ImageDocument {
         ImageDocument { src: Source::Single(Arc::new(img)), cache: Mutex::new(HashMap::new()) }
     }
 
+    /// One page per frame.
+    pub fn frames(imgs: Vec<Image>) -> ImageDocument {
+        if imgs.len() == 1 {
+            return Self::single(imgs.into_iter().next().unwrap());
+        }
+        ImageDocument { src: Source::Frames(imgs.into_iter().map(Arc::new).collect()), cache: Mutex::new(HashMap::new()) }
+    }
+
     pub fn from_zip(z: Zip) -> Result<ImageDocument> {
         let mut names: Vec<String> = z
             .entries
@@ -119,7 +147,7 @@ impl ImageDocument {
             .map(|e| e.name.clone())
             .filter(|n| {
                 let l = n.to_ascii_lowercase();
-                !l.starts_with("__macosx") && [".jpg", ".jpeg", ".png", ".jp2", ".j2k", ".jpx", ".jb2", ".tif", ".tiff"].iter().any(|e| l.ends_with(e))
+                !l.starts_with("__macosx") && [".jpg", ".jpeg", ".png", ".jp2", ".j2k", ".jpx", ".jb2", ".tif", ".tiff", ".gif", ".bmp", ".jxr", ".wdp", ".hdp"].iter().any(|e| l.ends_with(e))
             })
             .collect();
         if names.is_empty() {
@@ -132,6 +160,7 @@ impl ImageDocument {
     fn image(&self, i: usize) -> Option<Arc<Image>> {
         match &self.src {
             Source::Single(img) => Some(img.clone()),
+            Source::Frames(f) => f.get(i).cloned(),
             Source::Zip(z, names) => {
                 if let Some(c) = self.cache.lock().unwrap().get(&i) {
                     return c.clone();
@@ -151,7 +180,7 @@ impl ImageDocument {
 impl PagedDocument for ImageDocument {
     fn format(&self) -> &'static str {
         match self.src {
-            Source::Single(_) => "Image",
+            Source::Single(_) | Source::Frames(_) => "Image",
             Source::Zip(..) => "CBZ",
         }
     }
@@ -159,6 +188,7 @@ impl PagedDocument for ImageDocument {
     fn page_count(&self) -> usize {
         match &self.src {
             Source::Single(_) => 1,
+            Source::Frames(f) => f.len(),
             Source::Zip(_, n) => n.len(),
         }
     }
