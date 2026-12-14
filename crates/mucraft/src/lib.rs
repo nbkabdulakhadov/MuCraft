@@ -18,6 +18,7 @@ pub mod error;
 pub mod filter;
 pub mod font;
 pub mod geom;
+pub mod js;
 pub mod pdf;
 pub mod raster;
 pub mod render;

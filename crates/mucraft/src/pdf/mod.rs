@@ -2,6 +2,7 @@
 
 pub mod document;
 pub mod forms;
+pub mod javascript;
 pub mod lexer;
 pub mod object;
 pub mod page;

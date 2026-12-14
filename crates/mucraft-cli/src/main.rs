@@ -20,7 +20,7 @@ usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft draw  [-r DPI] [-o OUT] [-
 mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n  \
 mucraft clean [-d] [-z] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -d decompress, -z compress; drops encryption)\n  \
 mucraft merge [-z] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft form  FILE                 (list form fields)\n  \
-mucraft fill  [-z] IN OUT NAME=VALUE ...\n  mucraft verify FILE                (check digital signatures)\n\n\
+mucraft fill  [-z] IN OUT NAME=VALUE ...\n  mucraft verify FILE                (check digital signatures)\n  mucraft js    [-r] FILE            (list JavaScript; -r runs document scripts)\n\n\
 OUT may contain %d for the page number (default: out%d.png).\n\
 PAGES: e.g. 1,3-5,N (N = last page). -A disables annotations.",
         env!("CARGO_PKG_VERSION")
@@ -449,6 +449,25 @@ fn cmd_verify(argv: &[String]) {
     }
 }
 
+fn cmd_js(argv: &[String]) {
+    let run = argv.iter().any(|a| a == "-r");
+    let a = parse_args(&argv.iter().filter(|x| *x != "-r").cloned().collect::<Vec<_>>());
+    let doc = open(&a);
+    if run {
+        for line in mucraft::pdf::javascript::run_document_scripts(&doc) {
+            println!("{line}");
+        }
+        return;
+    }
+    let s = mucraft::pdf::javascript::scripts(&doc);
+    if s.is_empty() {
+        println!("no JavaScript");
+    }
+    for sc in s {
+        println!("// {}\n{}\n", sc.location, sc.code.trim_end());
+    }
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
@@ -461,6 +480,7 @@ fn main() {
         "form" => return cmd_form(&argv[1..]),
         "fill" => return cmd_fill(&argv[1..]),
         "verify" => return cmd_verify(&argv[1..]),
+        "js" => return cmd_js(&argv[1..]),
         _ => {}
     }
     let a = parse_args(&argv[1..]);

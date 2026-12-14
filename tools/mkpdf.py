@@ -293,3 +293,24 @@ def sig_pdf():
     p.save('unsigned.pdf', cat)
 
 sig_pdf()
+
+# 13. Form with calculation and format scripts plus a document-level script
+def calc_pdf():
+    p = PDF()
+    cat = p.reserve(); pages = p.reserve(); page = p.reserve()
+    helv = p.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>')
+    def field(name, y, extra=''):
+        return p.add('<< /Type /Annot /Subtype /Widget /FT /Tx /T (%s) /Rect [100 %d 250 %d] /DA (/Helv 12 Tf 0 g) /F 4 /P %d 0 R %s >>' % (name, y, y + 20, page, extra))
+    qty = field('qty', 240)
+    price = field('price', 200)
+    total = field('total', 160, '/AA << /C << /S /JavaScript /JS (AFSimple_Calculate\\("PRD", ["qty", "price"]\\);) >> /F << /S /JavaScript /JS (AFNumber_Format\\(2, 0, 0, 0, "$", true\\);) >> >>')
+    dbl = field('double', 120, '/AA << /C << /S /JavaScript /JS (event.value = this.getField\\("qty"\\).value * 2 + bonus\\(\\);) >> >>')
+    docjs = p.add('<< /S /JavaScript /JS (function bonus\\(\\) { return 1; } console.println\\("doc script ran"\\);) >>')
+    names = p.add('<< /Names [(init) %d 0 R] >>' % docjs)
+    c = p.add(PDF.stream('', 'BT /F1 12 Tf 20 245 Td (qty) Tj 0 -40 Td (price) Tj 0 -40 Td (total) Tj 0 -40 Td (double) Tj ET'))
+    p.set(page, '<< /Type /Page /Parent %d 0 R /MediaBox [0 0 300 300] /Contents %d 0 R /Resources << /Font << /F1 %d 0 R >> >> /Annots [%d 0 R %d 0 R %d 0 R %d 0 R] >>' % (pages, c, helv, qty, price, total, dbl))
+    p.set(pages, '<< /Type /Pages /Kids [%d 0 R] /Count 1 >>' % page)
+    p.set(cat, '<< /Type /Catalog /Pages %d 0 R /Names << /JavaScript %d 0 R >> /AcroForm << /Fields [%d 0 R %d 0 R %d 0 R %d 0 R] /CO [%d 0 R %d 0 R] /DR << /Font << /Helv %d 0 R >> >> /DA (/Helv 0 Tf 0 g) >> >>' % (pages, names, qty, price, total, dbl, total, dbl, helv))
+    p.save('calc.pdf', cat)
+
+calc_pdf()

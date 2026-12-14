@@ -265,10 +265,30 @@ pub fn fill(doc: &Document, values: &[(String, String)], opts: WriteOptions) -> 
     let af_obj = doc.dict_get(&cat, b"AcroForm");
     let af = af_obj.as_dict().cloned().ok_or_else(|| Error::Other("document has no form".into()))?;
     let mut w = PdfWriter::new(vec![doc.clone()], opts);
-    for (name, value) in values {
-        let Some(f) = list.iter().find(|f| &f.name == name) else {
+    for (name, _) in values {
+        if !list.iter().any(|f| &f.name == name) {
             return Err(Error::Other(format!("no such field: {name}")));
-        };
+        }
+    }
+    // Current values + user input, then run calculation/format scripts.
+    let mut current: std::collections::HashMap<String, String> = list.iter().map(|f| (f.name.clone(), f.value.clone())).collect();
+    for (k, v) in values {
+        current.insert(k.clone(), v.clone());
+    }
+    let before = current.clone();
+    let (after, display, _log) = super::javascript::calculate(doc, current);
+    let mut updates: Vec<(String, String)> = values.to_vec();
+    for f in &list {
+        if let Some(v) = after.get(&f.name) {
+            if before.get(&f.name) != Some(v) && !updates.iter().any(|(n, _)| n == &f.name) {
+                updates.push((f.name.clone(), v.clone()));
+            }
+        }
+    }
+    for (name, value) in &updates {
+        let value = after.get(name).unwrap_or(value);
+        let shown = display.get(name).cloned().unwrap_or_else(|| value.clone());
+        let Some(f) = list.iter().find(|f| &f.name == name) else { continue };
         let Some(fid) = f.id else { continue };
         let fobj = doc.get(fid);
         let Some(fd) = fobj.as_dict() else { continue };
@@ -307,7 +327,7 @@ pub fn fill(doc: &Document, values: &[(String, String)], opts: WriteOptions) -> 
                     let wo = if *wid == fid { Object::from(nf.clone()) } else { doc.get(*wid) };
                     let Some(wd) = wo.as_dict() else { continue };
                     let mut nw = wd.clone();
-                    if let Some(ap) = text_appearance(doc, wd, &nf, &af, value) {
+                    if let Some(ap) = text_appearance(doc, wd, &nf, &af, &shown) {
                         let mut apd = Dict::new();
                         apd.set(b"N", ap);
                         nw.set(b"AP", Object::from(apd));

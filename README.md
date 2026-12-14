@@ -55,6 +55,10 @@ The library has **no dependencies** beyond `std`.
 **Digital signatures**
 - `verify`: finds signature fields and checks each one: byte-range coverage (and whether later incremental updates exist), the CMS/PKCS#7 message digest (adbe.pkcs7.detached, adbe.pkcs7.sha1, ETSI.CAdES.detached; SHA-1/256/384/512), and the RSA PKCS#1 v1.5 signature over the signed attributes; adbe.x509.rsa_sha1 is supported too. Signer/issuer names and signing time are reported. Own DER parser, SHA-1 and big-integer code; no external crypto.
 
+**JavaScript**
+- A compact JavaScript interpreter (ES5 subset: functions/closures, objects, arrays, exceptions, `switch`, `for-in`, string/number/array/Math built-ins) with a step limit. No regular expressions.
+- PDF integration: lists all scripts (document-level name tree, open action, page/annotation/field actions); runs form calculation scripts in `/CO` order and format scripts with the Acrobat API subset that forms use (`this.getField`, `event`, `app.alert`, `util.printf`, `AFSimple_Calculate`, `AFNumber_Format`, `AFPercent_Format`, `AFMakeNumber`, …). `fill` recalculates dependent fields and shows formatted values in the appearances.
+
 **Text extraction**
 - A device that collects characters with their positions and Unicode values.
 - Layout into lines and blocks, with space insertion.
@@ -80,6 +84,7 @@ mucraft merge -o all.pdf a.pdf b.pdf 2-5 c.pdf N
 mucraft form  form.pdf                      # list fields
 mucraft fill  form.pdf filled.pdf name=Ali agree=Yes city=Samarkand
 mucraft verify signed.pdf                   # check digital signatures (exit code 3 if invalid)
+mucraft js    -r form.pdf                   # list (or with -r run) the document's JavaScript
 ```
 
 ## Library
@@ -140,7 +145,7 @@ A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousand
 
 - Other document formats MuPDF supports: XPS, EPUB/FB2/HTML, CBZ, SVG, and image-as-document.
 - Incremental saving (needed to keep existing signatures valid), linearization and object-stream output.
-- JavaScript; creating signatures, ECDSA verification and certificate-chain trust validation; redaction.
+- Full JavaScript (regular expressions, Date, the complete Acrobat API); creating signatures, ECDSA verification and certificate-chain trust validation; redaction.
 - Overprint simulation, output intents, and exact non-isolated/knockout group semantics.
 - A CJK fallback for non-embedded CID fonts that have no ToUnicode map.
 - SIMD-optimised JPEG and JPEG 2000 decoding. The JPEG decoder is about 2× slower than libjpeg-turbo, and the JPEG 2000 decoder about 2–3× slower than OpenJPEG.
