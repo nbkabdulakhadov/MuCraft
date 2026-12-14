@@ -1,7 +1,7 @@
 //! Content stream interpreter (ISO 32000-1 §8–9, Annex A operators).
 
 use super::colorspace::ColorSpace;
-use super::device::{Device, GlyphPos, Paint, PaintState, TextRun};
+use super::device::{Device, GlyphPos, Ink, Paint, PaintState, TextRun};
 use super::font::PdfFont;
 use super::function::Function;
 use super::image::Image;
@@ -41,6 +41,10 @@ struct GState {
     rise: f32,
     mode: u8,
     clip_depth: u32,
+    /// Overprint for strokes (/OP) and fills (/op), and /OPM.
+    op_stroke: bool,
+    op_fill: bool,
+    opm: u8,
 }
 
 impl GState {
@@ -69,7 +73,84 @@ impl GState {
             rise: 0.0,
             mode: 0,
             clip_depth: 0,
+            op_stroke: false,
+            op_fill: false,
+            opm: 0,
         }
+    }
+}
+
+fn to8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+fn process_index(name: &str) -> Option<usize> {
+    match name {
+        "Cyan" => Some(0),
+        "Magenta" => Some(1),
+        "Yellow" => Some(2),
+        "Black" => Some(3),
+        _ => None,
+    }
+}
+
+/// The inks an element in colour space `cs` paints (ISO 32000-1 §8.6.7):
+/// with overprint, only its own colorants (for DeviceCMYK with OPM 1 only
+/// the nonzero ones); spot colours print over the process inks.
+fn ink_for(cs: &ColorSpace, c: &[f32], op: bool, opm: u8) -> Option<Ink> {
+    let eq = |cs: &ColorSpace, c: &[f32]| {
+        let e = cs.cmyk_equiv(c);
+        [to8(e[0]), to8(e[1]), to8(e[2]), to8(e[3])]
+    };
+    match cs {
+        ColorSpace::Cmyk | ColorSpace::Icc { n: 4, .. } => {
+            let v = eq(cs, c);
+            let mask = if op && opm == 1 { (0..4).filter(|&i| v[i] != 0).fold(0u8, |m, i| m | 1 << i) } else { 0xF };
+            Some(Ink { replace: v, mask, mix: None })
+        }
+        ColorSpace::Gray => Some(Ink { replace: eq(cs, c), mask: if op { 0b1000 } else { 0xF }, mix: None }),
+        ColorSpace::Separation { colorant, none, .. } => {
+            if *none {
+                return Some(Ink { replace: [0; 4], mask: 0, mix: None });
+            }
+            let t = to8(c.first().copied().unwrap_or(0.0));
+            if &**colorant == "All" {
+                return Some(Ink { replace: [t; 4], mask: 0xF, mix: None });
+            }
+            if let Some(i) = process_index(colorant) {
+                let mut v = [0u8; 4];
+                v[i] = t;
+                return Some(Ink { replace: v, mask: if op { 1 << i } else { 0xF }, mix: None });
+            }
+            let e = eq(cs, c);
+            Some(if op { Ink { replace: [0; 4], mask: 0, mix: Some(e) } } else { Ink { replace: e, mask: 0xF, mix: None } })
+        }
+        ColorSpace::DeviceN { colorants, .. } => {
+            if !op {
+                return Some(Ink { replace: eq(cs, c), mask: 0xF, mix: None });
+            }
+            let mut v = [0u8; 4];
+            let mut mask = 0u8;
+            let mut spots = c.to_vec();
+            let mut any_spot = false;
+            for (k, name) in colorants.iter().enumerate() {
+                let t = c.get(k).copied().unwrap_or(0.0);
+                match process_index(name) {
+                    Some(i) => {
+                        v[i] = to8(t);
+                        mask |= 1 << i;
+                        if let Some(x) = spots.get_mut(k) {
+                            *x = 0.0;
+                        }
+                    }
+                    None if name != "None" => any_spot = true,
+                    None => {}
+                }
+            }
+            let mix = any_spot.then(|| eq(cs, &spots));
+            Some(Ink { replace: v, mask, mix })
+        }
+        _ => None,
     }
 }
 
@@ -153,6 +234,8 @@ pub struct Interp<'a> {
     oc: Arc<OcConfig>,
     forms: Vec<ObjRef>,
     in_text: bool,
+    /// The device simulates overprint: paints carry their inks.
+    sim: bool,
 }
 
 const MAX_DEPTH: u32 = 32;
@@ -188,6 +271,7 @@ fn parse_array(lex: &mut Lexer<'_>, depth: u32) -> Object {
 
 impl<'a> Interp<'a> {
     pub fn new(doc: &'a Document, dev: &'a mut dyn Device, ctm: Matrix, oc: Arc<OcConfig>) -> Self {
+        let sim = dev.simulates_overprint();
         Interp {
             doc,
             dev,
@@ -206,6 +290,7 @@ impl<'a> Interp<'a> {
             oc,
             forms: Vec::new(),
             in_text: false,
+            sim,
         }
     }
 
@@ -364,11 +449,23 @@ impl<'a> Interp<'a> {
         }
     }
 
-    fn set_device(&mut self, stroke: bool, cs: ColorSpace, ops: &[Object]) {
+    /// The inks of the current fill or stroke colour (overprint simulation).
+    fn ink(&self, stroke: bool) -> Option<Ink> {
+        if !self.sim {
+            return None;
+        }
+        if stroke {
+            ink_for(&self.gs.stroke_cs, &self.gs.stroke_c, self.gs.op_stroke, self.gs.opm)
+        } else {
+            ink_for(&self.gs.fill_cs, &self.gs.fill, self.gs.op_fill, self.gs.opm)
+        }
+    }
+
+    fn set_device(&mut self, stroke: bool, n: usize, ops: &[Object], res: Option<&Arc<Dict>>) {
         if self.forced_color {
             return;
         }
-        let cs = Arc::new(cs);
+        let cs = ColorSpace::device(self.doc, n, res.map(|r| &**r), 0);
         let comps: Vec<f32> = ops.iter().filter_map(|o| o.as_f32()).collect();
         let rgb = Some(cs.to_rgb8(&comps));
         if stroke {
@@ -390,6 +487,7 @@ impl<'a> Interp<'a> {
             paint: Paint::Solid(rgb),
             alpha: if stroke { self.gs.stroke_alpha } else { self.gs.fill_alpha },
             blend: self.gs.blend,
+            ink: self.ink(stroke),
         })
     }
 
@@ -606,12 +704,12 @@ impl<'a> Interp<'a> {
             }
             b"SC" | b"SCN" => self.set_color(true, ops, res),
             b"sc" | b"scn" => self.set_color(false, ops, res),
-            b"G" => self.set_device(true, ColorSpace::Gray, ops),
-            b"g" => self.set_device(false, ColorSpace::Gray, ops),
-            b"RG" => self.set_device(true, ColorSpace::Rgb, ops),
-            b"rg" => self.set_device(false, ColorSpace::Rgb, ops),
-            b"K" => self.set_device(true, ColorSpace::Cmyk, ops),
-            b"k" => self.set_device(false, ColorSpace::Cmyk, ops),
+            b"G" => self.set_device(true, 1, ops, res),
+            b"g" => self.set_device(false, 1, ops, res),
+            b"RG" => self.set_device(true, 3, ops, res),
+            b"rg" => self.set_device(false, 3, ops, res),
+            b"K" => self.set_device(true, 4, ops, res),
+            b"k" => self.set_device(false, 4, ops, res),
             // Text
             b"BT" => {
                 self.tm = Matrix::IDENTITY;
@@ -785,6 +883,16 @@ impl<'a> Interp<'a> {
                 }
                 b"CA" => self.gs.stroke_alpha = v.as_f32().unwrap_or(1.0).clamp(0.0, 1.0),
                 b"ca" => self.gs.fill_alpha = v.as_f32().unwrap_or(1.0).clamp(0.0, 1.0),
+                b"OP" => {
+                    let on = v.as_bool().unwrap_or(false);
+                    self.gs.op_stroke = on;
+                    // /op defaults to /OP.
+                    if !d.contains(b"op") {
+                        self.gs.op_fill = on;
+                    }
+                }
+                b"op" => self.gs.op_fill = v.as_bool().unwrap_or(false),
+                b"OPM" => self.gs.opm = v.as_int().unwrap_or(0).clamp(0, 1) as u8,
                 b"BM" => {
                     let n = match &v {
                         Object::Array(a) => a.first().and_then(|x| x.as_name()).map(|n| n.to_vec()),
@@ -989,7 +1097,12 @@ impl<'a> Interp<'a> {
         // Transparency group?
         let group = self.doc.dict_get(d, b"Group");
         let is_group = group.as_dict().map(|g| self.doc.dict_get(g, b"S").is_name(b"Transparency")).unwrap_or(false);
-        let need_group = is_group && (self.gs.fill_alpha < 1.0 || self.gs.blend != BlendMode::Normal) && self.dev.wants_graphics();
+        // A group changes the result when it has opacity or a blend mode, is
+        // a knockout group, or isolates blend modes used inside it.
+        let (g_isolated, g_knockout) = group.as_dict().map(|g| (self.doc.dict_get(g, b"I").as_bool().unwrap_or(false), self.doc.dict_get(g, b"K").as_bool().unwrap_or(false))).unwrap_or((false, false));
+        let need_group = is_group
+            && (self.gs.fill_alpha < 1.0 || self.gs.blend != BlendMode::Normal || g_knockout || (g_isolated && res.as_ref().is_some_and(|r| uses_blend_modes(self.doc, r))))
+            && self.dev.wants_graphics();
         if need_group {
             let g = group.as_dict().unwrap();
             let isolated = self.doc.dict_get(g, b"I").as_bool().unwrap_or(false);
@@ -1298,4 +1411,88 @@ fn find_ei(d: &[u8], from: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// Whether resources set a blend mode other than Normal.
+fn uses_blend_modes(doc: &Document, res: &Dict) -> bool {
+    let gs = doc.dict_get(res, b"ExtGState");
+    let Some(gd) = gs.as_dict() else { return false };
+    let found = gd.iter().any(|(_, v)| {
+        let d = doc.resolve(v);
+        let Some(d) = d.as_dict() else { return false };
+        match doc.dict_get(d, b"BM") {
+            Object::Name(n) => !matches!(n.as_bytes(), b"Normal" | b"Compatible"),
+            Object::Array(a) => a.first().and_then(|x| x.as_name()).is_some_and(|n| !matches!(n, b"Normal" | b"Compatible")),
+            _ => false,
+        }
+    });
+    found
+}
+
+/// Whether a page (or a form XObject or annotation appearance it uses)
+/// turns overprinting on.
+pub fn page_uses_overprint(page: &crate::pdf::page::Page) -> bool {
+    let doc = &page.doc;
+    let mut seen: HashSet<ObjRef> = HashSet::new();
+    fn scan(doc: &Document, res: &Dict, seen: &mut HashSet<ObjRef>, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        if let Some(gd) = doc.dict_get(res, b"ExtGState").as_dict() {
+            for (_, v) in gd.iter() {
+                let d = doc.resolve(v);
+                if let Some(d) = d.as_dict() {
+                    if doc.dict_get(d, b"OP").as_bool() == Some(true) || doc.dict_get(d, b"op").as_bool() == Some(true) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for cat in [&b"XObject"[..], b"Pattern"] {
+            if let Some(xd) = doc.dict_get(res, cat).as_dict() {
+                for (_, v) in xd.iter() {
+                    if let Some(r) = v.as_ref() {
+                        if !seen.insert(r) {
+                            continue;
+                        }
+                    }
+                    let o = doc.resolve(v);
+                    let dict = match &o {
+                        Object::Stream(s) => Some(&s.dict),
+                        Object::Dict(d) => Some(&**d),
+                        _ => None,
+                    };
+                    if let Some(sub) = dict.and_then(|d| doc.dict_get(d, b"Resources").as_dict_arc()) {
+                        if scan(doc, &sub, seen, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+    if let Some(res) = page.resources() {
+        if scan(doc, &res, &mut seen, 0) {
+            return true;
+        }
+    }
+    for a in page.annotations() {
+        let ap = doc.dict_get(&a, b"AP");
+        let Some(apd) = ap.as_dict() else { continue };
+        let n = doc.dict_get(apd, b"N");
+        let streams: Vec<Object> = match &n {
+            Object::Stream(_) => vec![n.clone()],
+            Object::Dict(d) => d.iter().map(|(_, v)| doc.resolve(v)).collect(),
+            _ => vec![],
+        };
+        for st in streams {
+            if let Some(res) = st.as_stream().and_then(|s| doc.dict_get(&s.dict, b"Resources").as_dict_arc()) {
+                if scan(doc, &res, &mut seen, 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }

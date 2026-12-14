@@ -13,8 +13,8 @@ pub enum ColorSpace {
     Cmyk,
     Lab { wp: [f32; 3], range: [f32; 4] },
     Indexed { base: Arc<ColorSpace>, hival: usize, lookup: Arc<Vec<u8>> },
-    Separation { alt: Arc<ColorSpace>, func: Option<Arc<Function>>, none: bool },
-    DeviceN { n: usize, alt: Arc<ColorSpace>, func: Option<Arc<Function>>, none: bool },
+    Separation { alt: Arc<ColorSpace>, func: Option<Arc<Function>>, none: bool, colorant: Arc<str> },
+    DeviceN { n: usize, alt: Arc<ColorSpace>, func: Option<Arc<Function>>, none: bool, colorants: Arc<Vec<String>> },
     Pattern(Option<Arc<ColorSpace>>),
     /// ICC-based colour space with a usable profile.
     Icc { n: usize, t: Arc<IccTransform> },
@@ -121,6 +121,59 @@ impl ColorSpace {
         Self::load_depth(doc, o, res, 0)
     }
 
+    /// A device colour space with `n` components as the page sees it: the
+    /// resources' /DefaultGray, /DefaultRGB or /DefaultCMYK (ISO 32000-1
+    /// §8.6.5.6), else for CMYK the document's output intent profile.
+    pub fn device(doc: &Document, n: usize, res: Option<&Dict>, depth: u32) -> Arc<ColorSpace> {
+        let key: &[u8] = match n {
+            1 => b"DefaultGray",
+            3 => b"DefaultRGB",
+            _ => b"DefaultCMYK",
+        };
+        if depth < 4 {
+            if let Some(r) = res {
+                let csd = doc.dict_get(r, b"ColorSpace");
+                if let Some(def) = csd.as_dict().and_then(|d| d.get(key)).cloned() {
+                    // A default space must not name a device space again.
+                    if !doc.resolve(&def).is_name(b"DeviceCMYK") {
+                        if let Some(cs) = Self::load_depth(doc, &def, None, depth + 4) {
+                            if cs.n() == n && !cs.is_pattern() {
+                                return cs;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match n {
+            1 => Arc::new(ColorSpace::Gray),
+            3 => Arc::new(ColorSpace::Rgb),
+            _ => match output_intent(doc) {
+                Some(oi) if oi.cmyk.is_some() => Arc::new(ColorSpace::Icc { n: 4, t: oi.cmyk.clone().unwrap() }),
+                _ => Arc::new(ColorSpace::Cmyk),
+            },
+        }
+    }
+
+    /// The process (CMYK) equivalent of a colour, 0..=1.
+    pub fn cmyk_equiv(&self, c: &[f32]) -> [f32; 4] {
+        let g = |i: usize| c.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        match self {
+            ColorSpace::Cmyk | ColorSpace::Icc { n: 4, .. } => [g(0), g(1), g(2), g(3)],
+            ColorSpace::Gray => [0.0, 0.0, 0.0, 1.0 - g(0)],
+            ColorSpace::Separation { alt, func: Some(f), .. } | ColorSpace::DeviceN { alt, func: Some(f), .. } => {
+                let mut out = [0f32; 32];
+                let n = alt.n().min(32);
+                f.eval(c, &mut out[..n.max(f.outputs()).min(32)]);
+                alt.cmyk_equiv(&out[..n])
+            }
+            other => {
+                let v = other.to_rgb(c);
+                rgb_to_cmyk(v)
+            }
+        }
+    }
+
     fn load_depth(doc: &Document, o: &Object, res: Option<&Dict>, depth: u32) -> Option<Arc<ColorSpace>> {
         if depth > 8 {
             return None;
@@ -128,9 +181,9 @@ impl ColorSpace {
         let o = doc.resolve(o);
         match &o {
             Object::Name(n) => match n.as_bytes() {
-                b"DeviceGray" | b"G" | b"CalGray" => Some(Arc::new(ColorSpace::Gray)),
-                b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(Arc::new(ColorSpace::Rgb)),
-                b"DeviceCMYK" | b"CMYK" => Some(Arc::new(ColorSpace::Cmyk)),
+                b"DeviceGray" | b"G" | b"CalGray" => Some(Self::device(doc, 1, res, depth)),
+                b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(Self::device(doc, 3, res, depth)),
+                b"DeviceCMYK" | b"CMYK" => Some(Self::device(doc, 4, res, depth)),
                 b"Pattern" => Some(Arc::new(ColorSpace::Pattern(None))),
                 b"Indexed" | b"I" => None,
                 name => {
@@ -144,9 +197,9 @@ impl ColorSpace {
                 let fam = doc.resolve(a.first()?);
                 let fam = fam.as_name()?;
                 match fam {
-                    b"DeviceGray" | b"G" | b"CalGray" => Some(Arc::new(ColorSpace::Gray)),
-                    b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(Arc::new(ColorSpace::Rgb)),
-                    b"DeviceCMYK" | b"CMYK" => Some(Arc::new(ColorSpace::Cmyk)),
+                    b"DeviceGray" | b"G" | b"CalGray" => Some(Self::device(doc, 1, res, depth)),
+                    b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(Self::device(doc, 3, res, depth)),
+                    b"DeviceCMYK" | b"CMYK" => Some(Self::device(doc, 4, res, depth)),
                     b"Lab" => {
                         let d = a.get(1).map(|x| doc.resolve(x));
                         let d = d.as_ref().and_then(|x| x.as_dict());
@@ -213,10 +266,11 @@ impl ColorSpace {
                         let alt = Self::load_depth(doc, a.get(2)?, res, depth + 1).unwrap_or(Arc::new(ColorSpace::Gray));
                         if name.is_name(b"All") {
                             // Registration colour: tint applies to all inks; render as gray.
-                            return Some(Arc::new(ColorSpace::Separation { alt: Arc::new(ColorSpace::Gray), func: Some(Arc::new(Function::Exponential { domain: (0.0, 1.0), c0: vec![1.0], c1: vec![0.0], n: 1.0, range: None })), none: false }));
+                            return Some(Arc::new(ColorSpace::Separation { alt: Arc::new(ColorSpace::Gray), func: Some(Arc::new(Function::Exponential { domain: (0.0, 1.0), c0: vec![1.0], c1: vec![0.0], n: 1.0, range: None })), none: false, colorant: Arc::from("All") }));
                         }
                         let func = a.get(3).and_then(|f| Function::load(doc, f));
-                        Some(Arc::new(ColorSpace::Separation { alt, func, none }))
+                        let colorant: Arc<str> = Arc::from(name.as_name().map(|n| String::from_utf8_lossy(n).to_string()).unwrap_or_default().as_str());
+                        Some(Arc::new(ColorSpace::Separation { alt, func, none, colorant }))
                     }
                     b"DeviceN" => {
                         let names = doc.resolve(a.get(1)?);
@@ -225,7 +279,8 @@ impl ColorSpace {
                         let none = names.iter().all(|x| doc.resolve(x).is_name(b"None"));
                         let alt = Self::load_depth(doc, a.get(2)?, res, depth + 1).unwrap_or(Arc::new(ColorSpace::Gray));
                         let func = a.get(3).and_then(|f| Function::load(doc, f));
-                        Some(Arc::new(ColorSpace::DeviceN { n, alt, func, none }))
+                        let colorants = Arc::new(names.iter().map(|x| doc.resolve(x).as_name().map(|n| String::from_utf8_lossy(n).to_string()).unwrap_or_default()).collect());
+                        Some(Arc::new(ColorSpace::DeviceN { n, alt, func, none, colorants }))
                     }
                     b"Pattern" => {
                         let under = a.get(1).and_then(|u| Self::load_depth(doc, u, res, depth + 1));
@@ -327,4 +382,58 @@ fn lab_to_rgb(l: f32, a: f32, b: f32, wp: &[f32; 3]) -> [f32; 3] {
         }
     };
     [gamma(r), gamma(gg), gamma(bb)]
+}
+
+/// Naive RGB to CMYK (full black generation), 0..=1.
+pub fn rgb_to_cmyk(v: [f32; 3]) -> [f32; 4] {
+    let k = 1.0 - v[0].max(v[1]).max(v[2]);
+    if k >= 1.0 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let d = 1.0 - k;
+    [(1.0 - v[0] - k) / d, (1.0 - v[1] - k) / d, (1.0 - v[2] - k) / d, k]
+}
+
+/// A document's output intent (ISO 32000-1 §14.11.5).
+#[derive(Debug)]
+pub struct OutputIntent {
+    /// /S: GTS_PDFX, GTS_PDFA1, ISO_PDFE1, …
+    pub subtype: String,
+    /// The destination profile, when it is a usable CMYK profile.
+    pub cmyk: Option<Arc<IccTransform>>,
+}
+
+/// The first output intent of the catalog with a destination profile.
+pub fn output_intent(doc: &Document) -> Option<&OutputIntent> {
+    doc.caches()
+        .output_intent
+        .get_or_init(|| {
+            let cat = doc.catalog();
+            let arr = doc.dict_get(&cat, b"OutputIntents");
+            let list = arr.as_array()?;
+            let mut first = None;
+            for oi in list.iter().map(|o| doc.resolve(o)) {
+                let Some(d) = oi.as_dict() else { continue };
+                let subtype = d.get_name(b"S").map(|n| String::from_utf8_lossy(n).to_string()).unwrap_or_default();
+                let prof = doc.dict_get(d, b"DestOutputProfile");
+                let t = prof.as_stream().and_then(|s| doc.decode_stream(s).ok()).and_then(|b| IccTransform::from_bytes(&b));
+                let cmyk = t.filter(|t| t.n == 4);
+                let it = OutputIntent { subtype, cmyk };
+                if it.cmyk.is_some() {
+                    return Some(it);
+                }
+                first.get_or_insert(it);
+            }
+            first
+        })
+        .as_ref()
+}
+
+/// CMYK inks to RGB for a document: through its output intent profile,
+/// else the default conversion.
+pub fn doc_cmyk_conv(doc: &Document) -> Arc<super::device::CmykConv> {
+    match output_intent(doc).and_then(|o| o.cmyk.clone()) {
+        Some(t) => Arc::new(move |c: [u8; 4]| t.to_rgb8(&c)),
+        None => Arc::new(|c: [u8; 4]| cmyk8_to_rgb8(c[0], c[1], c[2], c[3])),
+    }
 }

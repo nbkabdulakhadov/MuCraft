@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! mucraft info  FILE [-p PASSWORD]
-//! mucraft draw  [-r DPI] [-o OUT] [-F png|ppm|pam|txt] [-A] [-T THREADS] [-p PASSWORD] FILE [PAGES]
+//! mucraft draw  [-r DPI] [-o OUT] [-F png|ppm|pam|txt] [-A] [--[no-]overprint] [-T THREADS] [-p PASSWORD] FILE [PAGES]
 //! mucraft text  [-p PASSWORD] FILE [PAGES]
 //! mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]
 //! ```
@@ -16,7 +16,7 @@ use std::time::Instant;
 fn usage() -> ! {
     eprintln!(
         "MuCraft {} — fast MIT-licensed PDF/XPS/EPUB/SVG/CBZ toolkit\n\n\
-usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft draw  [-r DPI] [-o OUT] [-F png|ppm|pam|txt] [-A] [-T THREADS] [-p PASSWORD] FILE [PAGES]\n  \
+usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft draw  [-r DPI] [-o OUT] [-F png|ppm|pam|txt] [-A] [--[no-]overprint] [-T THREADS] [-p PASSWORD] FILE [PAGES]\n  \
 mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n  \
 mucraft clean [-d] [-z] [-O] [-L] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -d decompress, -z compress, -O object streams,\n                -L linearize; drops encryption)\n  \
 mucraft merge [-z] [-O] [-L] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft form  FILE                 (list form fields)\n  \
@@ -73,6 +73,7 @@ fn parse_args(v: &[String]) -> Args {
             "-n" => a.rounds = val().parse().unwrap_or_else(|_| usage()),
             "-A" => a.annots = false,
             "-a" => a.alpha = true,
+            "--overprint" | "--no-overprint" => {}
             "-h" | "--help" => usage(),
             _ => pos.push(s.to_string()),
         }
@@ -310,7 +311,14 @@ fn cmd_draw(a: &Args) {
         return;
     }
     let pattern = a.out.clone().unwrap_or_else(|| format!("out%d.{fmt}"));
-    let opts = RenderOptions { zoom: a.dpi / 72.0, annotations: a.annots, alpha: a.alpha, ..Default::default() };
+    let overprint = if std::env::args().any(|x| x == "--overprint") {
+        Some(true)
+    } else if std::env::args().any(|x| x == "--no-overprint") {
+        Some(false)
+    } else {
+        None
+    };
+    let opts = RenderOptions { zoom: a.dpi / 72.0, annotations: a.annots, alpha: a.alpha, overprint, ..Default::default() };
     let multi = pages.len() > 1;
     let t = Instant::now();
     render_pages(&doc, &pages, opts, a.threads, &|p, pix| {

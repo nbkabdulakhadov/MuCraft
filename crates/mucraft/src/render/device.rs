@@ -24,13 +24,55 @@ pub struct PaintState {
     pub paint: Paint,
     pub alpha: f32,
     pub blend: BlendMode,
+    /// The process inks painted, for overprint simulation (None: derived
+    /// from the RGB colour, painting all inks).
+    pub ink: Option<Ink>,
 }
 
 impl PaintState {
     pub fn solid(rgb: [u8; 3]) -> Self {
-        PaintState { paint: Paint::Solid(rgb), alpha: 1.0, blend: BlendMode::Normal }
+        PaintState { paint: Paint::Solid(rgb), alpha: 1.0, blend: BlendMode::Normal, ink: None }
     }
 }
+
+/// What an element does to the CMYK inks of the page: the channels in
+/// `mask` (bit 0 = cyan … bit 3 = black) are set to `replace`; then `mix`
+/// (a spot colour's process equivalent) is printed over all channels.
+/// With overprint off every channel is replaced (knocked out).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ink {
+    pub replace: [u8; 4],
+    pub mask: u8,
+    pub mix: Option<[u8; 4]>,
+}
+
+impl Ink {
+    /// Whether underlying inks show through (overprint).
+    pub fn overprints(&self) -> bool {
+        self.mask != 0xF || self.mix.is_some()
+    }
+
+    /// The inks of a pixel after painting with coverage `a` (0..=255).
+    pub fn apply(&self, old: [u8; 4], a: u32) -> [u8; 4] {
+        let mut out = old;
+        for c in 0..4 {
+            if self.mask & (1 << c) != 0 {
+                let (o, v) = (old[c] as u32, self.replace[c] as u32);
+                out[c] = ((v * a + o * (255 - a) + 127) / 255) as u8;
+            }
+        }
+        if let Some(m) = self.mix {
+            // Inks printed over each other add up (to full coverage).
+            for c in 0..4 {
+                out[c] = (out[c] as u32 + (m[c] as u32 * a + 127) / 255).min(255) as u8;
+            }
+        }
+        out
+    }
+}
+
+/// Converts CMYK inks (0..=255) to the RGB they look like.
+pub type CmykConv = dyn Fn([u8; 4]) -> [u8; 3] + Send + Sync;
 
 /// One positioned glyph.
 #[derive(Clone, Debug)]
@@ -84,6 +126,11 @@ pub trait Device {
 
     fn begin_group(&mut self, _area: Rect, _isolated: bool, _knockout: bool, _blend: BlendMode, _alpha: f32) {}
     fn end_group(&mut self) {}
+
+    /// Whether the device simulates overprinting (and wants `PaintState::ink`).
+    fn simulates_overprint(&self) -> bool {
+        false
+    }
 
     /// Device-space bounds of the current clip (used to skip invisible work).
     fn clip_bounds(&self) -> Rect {

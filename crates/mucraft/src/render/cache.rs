@@ -32,6 +32,7 @@ pub struct DocCaches {
     pub images: Mutex<HashMap<(ObjRef, u32), Option<Arc<Image>>>>,
     pub image_bytes: Mutex<usize>,
     pub icc: Mutex<HashMap<ObjRef, Option<Arc<super::icc::IccTransform>>>>,
+    pub output_intent: std::sync::OnceLock<Option<super::colorspace::OutputIntent>>,
     pub glyphs: [Mutex<GlyphCache>; GLYPH_SHARDS],
 }
 

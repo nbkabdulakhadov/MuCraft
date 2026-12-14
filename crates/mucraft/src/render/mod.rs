@@ -31,11 +31,14 @@ pub struct RenderOptions {
     pub alpha: bool,
     /// Render annotation appearances.
     pub annotations: bool,
+    /// Simulate overprinting (overprint preview). None: when the page
+    /// turns overprint on.
+    pub overprint: Option<bool>,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        RenderOptions { zoom: 1.0, rotate: 0, alpha: false, annotations: true }
+        RenderOptions { zoom: 1.0, rotate: 0, alpha: false, annotations: true, overprint: None }
     }
 }
 
@@ -123,6 +126,11 @@ pub fn render_page(page: &Page, opts: &RenderOptions) -> Result<Pixmap> {
     let pix = if opts.alpha { Pixmap::new(ir, 4, true) } else { Pixmap::filled(ir, 3, false, 255) };
     let caches = &page.doc.inner.resources;
     let mut dev = draw::DrawDevice::new(pix, Some(caches));
+    let doc = &page.doc;
+    let overprint = opts.overprint.unwrap_or_else(|| interp::page_uses_overprint(page));
+    if overprint {
+        dev.set_overprint(colorspace::doc_cmyk_conv(doc));
+    }
     run_page(page, &mut dev, ctm, opts.annotations);
     Ok(dev.finish())
 }
@@ -130,4 +138,128 @@ pub fn render_page(page: &Page, opts: &RenderOptions) -> Result<Pixmap> {
 /// Bounds helper for callers.
 pub fn page_device_bounds(page: &Page, zoom: f32) -> Rect {
     page_transform(page, zoom, 0).1.to_rect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pdf::document::Document;
+
+    fn pdf(page_res: &str, content: &str, extra: &[String]) -> Document {
+        let mut objs: Vec<String> = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>".into(),
+            format!("<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources {page_res} >>"),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        ];
+        objs.extend(extra.iter().cloned());
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offs = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offs.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let x = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for o in offs {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+        Document::from_bytes(out).unwrap()
+    }
+
+    fn px(doc: &Document, opts: RenderOptions, x: i32, y: i32) -> [u8; 3] {
+        let pix = render_page(&doc.page(0).unwrap(), &opts).unwrap();
+        let r = pix.row(y, x);
+        [r[0], r[1], r[2]]
+    }
+
+    fn form(group: &str, body: &str) -> String {
+        format!("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency {group} >> /Resources << /ExtGState << /M << /BM /Multiply >> /H << /ca 0.5 >> >> >> /Length {} >>\nstream\n{body}\nendstream", body.len())
+    }
+
+    #[test]
+    fn non_isolated_and_knockout_groups() {
+        let o = RenderOptions::default();
+        // Multiply against the backdrop (non-isolated) or nothing (isolated).
+        let res = "<< /XObject << /G 5 0 R >> >>";
+        let blue = "/M gs 0 0 1 rg 10 10 80 80 re f";
+        let d = pdf(res, "1 1 0 rg 0 0 100 100 re f /G Do", &[form("", blue)]);
+        assert_eq!(px(&d, o, 50, 50), [0, 0, 0]);
+        let d = pdf(res, "1 1 0 rg 0 0 100 100 re f /G Do", &[form("/I true", blue)]);
+        assert_eq!(px(&d, o, 50, 50), [0, 0, 255]);
+        // Overlapping half-transparent squares: compounded, or knocked out.
+        let sq = "/H gs 0 0 1 rg 10 10 50 50 re f 40 40 50 50 re f";
+        let plain = px(&pdf(res, "/G Do", &[form("/I true", sq)]), o, 50, 50);
+        let ko = px(&pdf(res, "/G Do", &[form("/I true /K true", sq)]), o, 50, 50);
+        let single = px(&pdf(res, "/G Do", &[form("/I true /K true", sq)]), o, 20, 80);
+        assert!(plain[0] < ko[0], "{plain:?} {ko:?}");
+        assert!((ko[0] as i32 - single[0] as i32).abs() <= 2, "{ko:?} {single:?}");
+    }
+
+    #[test]
+    fn overprint_simulation() {
+        let res = "<< /ExtGState << /OP << /OP true /op true /OPM 1 >> >> /ColorSpace << /S [/Separation /Spot /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0 1 0] /N 1 >>] >> >>";
+        let content = "1 0 0 0 k 0 0 100 100 re f /OP gs 0 1 0 0 k 0 0 50 100 re f 0 0 0 0 k 50 0 25 100 re f /S cs 1 scn 75 0 25 100 re f";
+        let d = pdf(res, content, &[]);
+        let on = RenderOptions { overprint: Some(true), ..Default::default() };
+        let off = RenderOptions { overprint: Some(false), ..Default::default() };
+        let auto = RenderOptions::default();
+        let conv = |c: [f32; 4]| colorspace::cmyk8_to_rgb8((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, (c[3] * 255.0) as u8);
+        let near = |a: [u8; 3], b: [u8; 3]| (0..3).all(|i| (a[i] as i32 - b[i] as i32).abs() <= 3);
+        // Cyan + overprinted magenta = blue; knocked out: magenta.
+        assert!(near(px(&d, on, 25, 50), conv([1.0, 1.0, 0.0, 0.0])));
+        assert!(near(px(&d, off, 25, 50), conv([0.0, 1.0, 0.0, 0.0])));
+        // White overprinted with OPM 1 paints nothing.
+        assert!(near(px(&d, on, 60, 50), conv([1.0, 0.0, 0.0, 0.0])));
+        assert!(near(px(&d, off, 60, 50), [255, 255, 255]));
+        // A spot colour prints over the cyan.
+        assert!(near(px(&d, on, 90, 50), conv([1.0, 0.0, 1.0, 0.0])));
+        // The page uses overprint, so it is simulated by default.
+        assert_eq!(px(&d, auto, 25, 50), px(&d, on, 25, 50));
+    }
+
+    #[test]
+    fn output_intent_profile() {
+        let Ok(icc) = std::fs::read("/usr/share/color/icc/ghostscript/ps_cmyk.icc") else { return };
+        let t = icc::IccTransform::from_bytes(&icc).unwrap();
+        let expect = t.to_rgb8(&[0, 255, 255, 0]);
+        let mut objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R /OutputIntents [<< /Type /OutputIntent /S /GTS_PDFX /DestOutputProfile 5 0 R >>] >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".into(),
+            "<< /Length 23 >>\nstream\n0 1 1 0 k 0 0 99 99 re f\nendstream".into(),
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offs = Vec::new();
+        for (i, o) in objs.drain(..).enumerate() {
+            offs.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        offs.push(out.len());
+        out.extend_from_slice(format!("5 0 obj\n<< /N 4 /Length {} >>\nstream\n", icc.len()).as_bytes());
+        out.extend_from_slice(&icc);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        let x = out.len();
+        out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for o in offs {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n").as_bytes());
+        let d = Document::from_bytes(out).unwrap();
+        assert_eq!(colorspace::output_intent(&d).unwrap().subtype, "GTS_PDFX");
+        let p = px(&d, RenderOptions::default(), 50, 50);
+        assert!((0..3).all(|i| (p[i] as i32 - expect[i] as i32).abs() <= 2), "{p:?} {expect:?}");
+    }
+
+    #[test]
+    fn default_colour_spaces() {
+        // /DefaultGray maps DeviceGray colours (here through a separation
+        // to RGB); a default space with the wrong component count is ignored.
+        let res = "<< /ColorSpace << /DefaultGray [/Separation /X /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [0 0 0] /C1 [0 1 0] /N 1 >>] /DefaultCMYK [/Separation /Y /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [0 0 0] /C1 [1 0 0] /N 1 >>] >> >>";
+        let d = pdf(res, "1 g 0 0 50 100 re f 1 0 0 0 k 50 0 50 100 re f", &[]);
+        assert_eq!(px(&d, RenderOptions::default(), 25, 50), [0, 255, 0]);
+        let p = px(&d, RenderOptions::default(), 75, 50);
+        assert!(p[0] < 100 && p[2] > 150, "{p:?}");
+    }
 }

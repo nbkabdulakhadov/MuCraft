@@ -276,7 +276,7 @@ impl XpsDocument {
         match brush {
             PropVal::Str(s) => {
                 if let Some((rgb, a)) = parse_color(s) {
-                    ctx.dev.fill_path(path, eo, ctm, &PaintState { paint: Paint::Solid(rgb), alpha: a * opacity, blend: BlendMode::Normal });
+                    ctx.dev.fill_path(path, eo, ctm, &PaintState { paint: Paint::Solid(rgb), alpha: a * opacity, blend: BlendMode::Normal, ink: None });
                 }
             }
             PropVal::Elem(b) => {
@@ -284,7 +284,7 @@ impl XpsDocument {
                 match b.tag() {
                     "SolidColorBrush" => {
                         if let Some((rgb, a)) = b.attr("Color").and_then(parse_color) {
-                            ctx.dev.fill_path(path, eo, ctm, &PaintState { paint: Paint::Solid(rgb), alpha: a * bo, blend: BlendMode::Normal });
+                            ctx.dev.fill_path(path, eo, ctm, &PaintState { paint: Paint::Solid(rgb), alpha: a * bo, blend: BlendMode::Normal, ink: None });
                         }
                     }
                     "LinearGradientBrush" | "RadialGradientBrush" => {
@@ -465,12 +465,12 @@ impl XpsDocument {
                         match &stroke {
                             PropVal::Str(s) => {
                                 if let Some((rgb, a)) = parse_color(s) {
-                                    ctx.dev.stroke_path(&path, &st, &m, &PaintState { paint: Paint::Solid(rgb), alpha: a * op, blend: BlendMode::Normal });
+                                    ctx.dev.stroke_path(&path, &st, &m, &PaintState { paint: Paint::Solid(rgb), alpha: a * op, blend: BlendMode::Normal, ink: None });
                                 }
                             }
                             PropVal::Elem(b) if b.tag() == "SolidColorBrush" => {
                                 if let Some((rgb, a)) = b.attr("Color").and_then(parse_color) {
-                                    ctx.dev.stroke_path(&path, &st, &m, &PaintState { paint: Paint::Solid(rgb), alpha: a * op, blend: BlendMode::Normal });
+                                    ctx.dev.stroke_path(&path, &st, &m, &PaintState { paint: Paint::Solid(rgb), alpha: a * op, blend: BlendMode::Normal, ink: None });
                                 }
                             }
                             PropVal::Elem(_) => {
@@ -513,7 +513,7 @@ impl XpsDocument {
             Some(PropVal::Elem(b)) => b.attr("Color").and_then(parse_color).unwrap_or(([0, 0, 0], 1.0)),
             None => return,
         };
-        let ps = PaintState { paint: Paint::Solid(rgb), alpha: alpha * op, blend: BlendMode::Normal };
+        let ps = PaintState { paint: Paint::Solid(rgb), alpha: alpha * op, blend: BlendMode::Normal, ink: None };
         let sim_italic = e.attr("StyleSimulations").map(|s| s.contains("Italic")).unwrap_or(false);
         let n = text.len().max(indices.len());
         let mut ci = 0usize;

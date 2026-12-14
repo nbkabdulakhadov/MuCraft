@@ -938,7 +938,7 @@ impl SvgDocument {
     fn paint<'d>(&'d self, ctx: &mut Ctx<'_, 'd>, path: &Path, s: &Style, ctm: &Matrix, opacity: f32) {
         let bb = path.bounds();
         match &s.fill {
-            Fill::Color(c) => ctx.dev.fill_path(path, s.even_odd, ctm, &PaintState { paint: DPaint::Solid(*c), alpha: s.fill_opacity * opacity, blend: BlendMode::Normal }),
+            Fill::Color(c) => ctx.dev.fill_path(path, s.even_odd, ctm, &PaintState { paint: DPaint::Solid(*c), alpha: s.fill_opacity * opacity, blend: BlendMode::Normal, ink: None }),
             Fill::Url(id) => {
                 if let Some(pe) = self.ids.get(id).filter(|p| p.tag() == "pattern") {
                     ctx.dev.clip_path(path, s.even_odd, ctm);
@@ -955,7 +955,7 @@ impl SvgDocument {
         if s.stroke.width > 0.0 {
             let st = s.stroke.clone();
             match &s.stroke_paint() {
-                Fill::Color(c) => ctx.dev.stroke_path(path, &st, ctm, &PaintState { paint: DPaint::Solid(*c), alpha: s.stroke_opacity * opacity, blend: BlendMode::Normal }),
+                Fill::Color(c) => ctx.dev.stroke_path(path, &st, ctm, &PaintState { paint: DPaint::Solid(*c), alpha: s.stroke_opacity * opacity, blend: BlendMode::Normal, ink: None }),
                 Fill::Url(id) => {
                     if let Some(pe) = self.ids.get(id).filter(|p| p.tag() == "pattern") {
                         ctx.dev.clip_stroke_path(path, &st, ctm);
@@ -1074,7 +1074,7 @@ impl SvgDocument {
             };
             for r in chunk {
                 if let Fill::Color(col) = r.style.fill {
-                    let ps = PaintState { paint: DPaint::Solid(col), alpha: r.style.fill_opacity * r.opacity, blend: BlendMode::Normal };
+                    let ps = PaintState { paint: DPaint::Solid(col), alpha: r.style.fill_opacity * r.opacity, blend: BlendMode::Normal, ink: None };
                     r.font.draw(ctx.dev, &r.text, r.x + shift, r.y, r.style.font_size, ctm, &ps);
                 }
                 out_text.push_str(&r.text);

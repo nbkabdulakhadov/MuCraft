@@ -1483,7 +1483,7 @@ impl PagedDocument for EpubDocument {
         for it in &p.items {
             match it {
                 Item::Text { x, y, size, font, color, text } => {
-                    let ps = PaintState { paint: Paint::Solid(*color), alpha: 1.0, blend: BlendMode::Normal };
+                    let ps = PaintState { paint: Paint::Solid(*color), alpha: 1.0, blend: BlendMode::Normal, ink: None };
                     let mut pen = *x;
                     for c in text.chars() {
                         if let Some((f, g)) = fonts.glyph(*font, c) {
@@ -1504,7 +1504,7 @@ impl PagedDocument for EpubDocument {
                 Item::Rect { x, y, w, h, color } => {
                     let mut path = Path::new();
                     path.rect(*x, *y, *w, *h);
-                    dev.fill_path(&path, false, ctm, &PaintState { paint: Paint::Solid(*color), alpha: 1.0, blend: BlendMode::Normal });
+                    dev.fill_path(&path, false, ctm, &PaintState { paint: Paint::Solid(*color), alpha: 1.0, blend: BlendMode::Normal, ink: None });
                 }
             }
         }

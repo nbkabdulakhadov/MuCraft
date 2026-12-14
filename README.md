@@ -44,9 +44,10 @@ The library has **no dependencies** beyond `std`.
 - Images: all bit depths, Decode arrays, Indexed/Separation/DeviceN/Lab colour spaces, stencil masks, colour-key masks, SMask, bilinear and box-filter scaling.
 - Shadings: types 1–7. Function, axial and radial shadings are evaluated per pixel; mesh and patch shadings are drawn as Gouraud triangles.
 - Tiling patterns (coloured and uncoloured) and shading patterns.
-- Transparency: constant alpha, all 16 blend modes, transparency groups, and luminosity and alpha soft masks with transfer functions.
+- Transparency: constant alpha, all 16 blend modes, isolated and non-isolated transparency groups (the backdrop is removed again through the group's own alpha) and knockout groups (each element is composited with the initial backdrop and merged by its shape), and luminosity and alpha soft masks with transfer functions.
+- Overprint simulation (`draw --overprint`, on by default for pages that turn overprint on, as mutool does): CMYK inks are tracked per pixel; overprinted DeviceCMYK colours paint only their own channels (only the nonzero ones with OPM 1, so overprinted white vanishes), process separations only their channel, and spot colours print over the process inks through their CMYK equivalents.
 - Optional content (OCGs/OCMDs), annotation appearance streams and inline images.
-- ICC colour management: matrix/TRC, gray TRC and LUT profiles (mft1, mft2, mAB) with XYZ or Lab connection spaces, relative colorimetric intent with black point compensation. Embedded ICCBased profiles are honoured. DeviceCMYK uses `$MUCRAFT_CMYK_ICC` or an installed system CMYK profile (Ghostscript/colord); without one, a SWOP-like approximation is used.
+- ICC colour management: matrix/TRC, gray TRC and LUT profiles (mft1, mft2, mAB) with XYZ or Lab connection spaces, relative colorimetric intent with black point compensation. Embedded ICCBased profiles are honoured. DeviceCMYK uses the document's output intent profile (/OutputIntents /DestOutputProfile, as in PDF/X), else `$MUCRAFT_CMYK_ICC` or an installed system CMYK profile (Ghostscript/colord); without one, a SWOP-like approximation is used. /DefaultGray, /DefaultRGB and /DefaultCMYK resources replace the device spaces.
 
 **Other document formats**
 - `AnyDocument` opens files by content and renders them through the same device model as PDF; the CLI's `info`, `draw`, `text` and `bench` accept them directly.
@@ -164,7 +165,6 @@ A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousand
 ## Not yet implemented
 
 - Other formats MuPDF supports: FB2, plain HTML, GIF/BMP/JPEG XR images; XPS visual brushes; in EPUB, descendant/attribute CSS selectors, floats other than images, and inline-block/flex/grid layout.
-- Overprint simulation, output intents, and exact non-isolated/knockout group semantics.
 - A CJK fallback for non-embedded CID fonts that have no ToUnicode map.
 - SIMD-optimised JPEG and JPEG 2000 decoding. The JPEG decoder is about 2× slower than libjpeg-turbo, and the JPEG 2000 decoder about 2–3× slower than OpenJPEG.
 
