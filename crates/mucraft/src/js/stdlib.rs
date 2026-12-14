@@ -4,8 +4,8 @@
 
 use super::date;
 use super::regex::Regex;
-use super::{native, new_obj, num_to_str, strict_eq, Interp, Kind, ObjRc, Value};
-use std::cell::Cell;
+use super::{native, new_obj, num_to_str, strict_eq, Interp, Kind, Obj, ObjRc, Value, SYM};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 fn arg(a: &[Value], i: usize) -> Value {
@@ -64,8 +64,9 @@ pub fn make_date(t: f64) -> Value {
     new_obj("Date", Kind::Date(t))
 }
 
-/// Expands `$&`, `` $` ``, `$'`, `$$` and `$n` in a replacement string.
-fn expand(rep: &str, s: &[char], caps: &[Option<(usize, usize)>]) -> String {
+/// Expands `$&`, `` $` ``, `$'`, `$$`, `$n` and `$<name>` in a
+/// replacement string.
+fn expand(rep: &str, s: &[char], caps: &[Option<(usize, usize)>], names: &[(String, usize)]) -> String {
     let r: Vec<char> = rep.chars().collect();
     let (ma, mb) = caps[0].unwrap();
     let mut out = String::new();
@@ -92,6 +93,18 @@ fn expand(rep: &str, s: &[char], caps: &[Option<(usize, usize)>]) -> String {
                     out.push_str(&sub(s, mb, s.len()));
                     i += 2;
                     continue;
+                }
+                '<' if !names.is_empty() => {
+                    if let Some(end) = r[i + 2..].iter().position(|&c| c == '>') {
+                        let name: String = r[i + 2..i + 2 + end].iter().collect();
+                        if let Some((_, g)) = names.iter().find(|(n, _)| *n == name) {
+                            if let Some((a, b)) = caps[*g] {
+                                out.push_str(&sub(s, a, b));
+                            }
+                        }
+                        i += end + 3;
+                        continue;
+                    }
                 }
                 d if d.is_ascii_digit() => {
                     let mut n = d.to_digit(10).unwrap() as usize;
@@ -120,11 +133,42 @@ fn expand(rep: &str, s: &[char], caps: &[Option<(usize, usize)>]) -> String {
     out
 }
 
-fn match_array(s: &[char], input: &str, caps: &[Option<(usize, usize)>], it: &mut Interp) -> Value {
+/// The `groups` object of a match (undefined without named groups).
+fn match_groups(s: &[char], caps: &[Option<(usize, usize)>], re: &Regex) -> Value {
+    if re.names.is_empty() {
+        return Value::Undef;
+    }
+    let g = new_obj("Object", Kind::Plain);
+    if let Value::Obj(o) = &g {
+        o.borrow_mut().class = "NullProto";
+        for (n, i) in &re.names {
+            o.borrow_mut().set_own(n, caps[*i].map(|(a, b)| Value::str(&sub(s, a, b))).unwrap_or(Value::Undef));
+        }
+    }
+    g
+}
+
+fn match_array(s: &[char], input: &str, caps: &[Option<(usize, usize)>], re: &Regex, it: &mut Interp) -> Value {
     let items: Vec<Value> = caps.iter().map(|g| g.map(|(a, b)| Value::str(&sub(s, a, b))).unwrap_or(Value::Undef)).collect();
     let arr = new_arr(items);
     it.put(&arr, "index", Value::Num(caps[0].unwrap().0 as f64));
     it.put(&arr, "input", Value::str(input));
+    it.put(&arr, "groups", match_groups(s, caps, re));
+    if re.has_indices {
+        let pair = |g: &Option<(usize, usize)>| g.map(|(a, b)| new_arr(vec![Value::Num(a as f64), Value::Num(b as f64)])).unwrap_or(Value::Undef);
+        let ind = new_arr(caps.iter().map(pair).collect());
+        let groups = if re.names.is_empty() {
+            Value::Undef
+        } else {
+            let o = new_obj("Object", Kind::Plain);
+            for (n, i) in &re.names {
+                it.put(&o, n, pair(&caps[*i]));
+            }
+            o
+        };
+        it.put(&ind, "groups", groups);
+        it.put(&arr, "indices", ind);
+    }
     arr
 }
 
@@ -145,51 +189,121 @@ fn json_quote(s: &str) -> String {
     o
 }
 
-fn json_str(it: &mut Interp, v: &Value, indent: &str, cur: &str, depth: u32) -> Option<String> {
-    if depth > 64 {
-        return Some("null".into());
-    }
-    match v {
-        Value::Undef => None,
-        Value::Null => Some("null".into()),
-        Value::Bool(b) => Some(b.to_string()),
-        Value::Num(n) => Some(if n.is_finite() { num_to_str(*n) } else { "null".into() }),
-        Value::Str(s) => Some(json_quote(s)),
-        Value::Obj(o) => {
-            let (is_fn, date, items, props) = {
-                let b = o.borrow();
-                let items = if let Kind::Array(a) = &b.kind { Some(a.clone()) } else { None };
-                let date = if let Kind::Date(t) = b.kind { Some(t) } else { None };
-                (matches!(b.kind, Kind::Func(..) | Kind::Native(_)), date, items, b.props.clone())
-            };
-            if is_fn {
-                return None;
-            }
-            if let Some(t) = date {
-                return Some(date::to_iso(t).map(|s| json_quote(&s)).unwrap_or_else(|| "null".into()));
-            }
-            let inner = format!("{cur}{indent}");
-            let (open_sep, close_sep, colon) = if indent.is_empty() { (String::new(), String::new(), ":") } else { (format!("\n{inner}"), format!("\n{cur}"), ": ") };
-            let joiner = if indent.is_empty() { ",".to_string() } else { format!(",\n{inner}") };
-            if let Some(items) = items {
-                if items.is_empty() {
-                    return Some("[]".into());
-                }
-                let parts: Vec<String> = items.iter().map(|x| json_str(it, x, indent, &inner, depth + 1).unwrap_or_else(|| "null".into())).collect();
-                return Some(format!("[{open_sep}{}{close_sep}]", parts.join(&joiner)));
-            }
-            let mut parts = Vec::new();
-            for (k, val) in props {
-                if let Some(s) = json_str(it, &val, indent, &inner, depth + 1) {
-                    parts.push(format!("{}{colon}{s}", json_quote(&k)));
-                }
-            }
-            if parts.is_empty() {
-                return Some("{}".into());
-            }
-            Some(format!("{{{open_sep}{}{close_sep}}}", parts.join(&joiner)))
+/// JSON.stringify state: indentation, replacer and the objects being
+/// serialised (for cycle detection).
+struct JsonOut {
+    indent: String,
+    replacer: Option<Value>,
+    allow: Option<Vec<String>>,
+    stack: Vec<*const RefCell<Obj>>,
+}
+
+/// SerializeJSONProperty: the JSON text of `holder[key]`, or None when the
+/// value is skipped (undefined, functions, symbols).
+fn json_prop(it: &mut Interp, out: &mut JsonOut, holder: &Value, key: &str, v: Value, cur: &str) -> Result<Option<String>, Value> {
+    let mut v = v;
+    if matches!(v, Value::Obj(_)) {
+        let tj = it.get_r(&v, "toJSON")?;
+        if tj.is_callable() {
+            v = it.call(&tj, v.clone(), vec![Value::str(key)])?;
         }
     }
+    if let Some(r) = out.replacer.clone() {
+        v = it.call(&r, holder.clone(), vec![Value::str(key), v])?;
+    }
+    // Boxed primitives serialise as their value.
+    if let Value::Obj(o) = &v {
+        let unboxed = if let Kind::Boxed(x) = &o.borrow().kind { Some(x.clone()) } else { None };
+        if let Some(x) = unboxed {
+            v = match x {
+                Value::Num(_) => Value::Num(it.to_prim_hint(&v, "number")?.to_num()),
+                Value::Str(_) => Value::str(&it.to_prim_hint(&v, "string")?.to_str()),
+                x => x,
+            };
+        }
+    }
+    match &v {
+        Value::Undef => Ok(None),
+        Value::Null => Ok(Some("null".into())),
+        Value::Bool(b) => Ok(Some(b.to_string())),
+        Value::Num(n) => Ok(Some(if n.is_finite() { num_to_str(*n) } else { "null".into() })),
+        Value::BigInt(_) => Err(it.type_error("Do not know how to serialize a BigInt")),
+        Value::Str(s) if s.starts_with(SYM) => Ok(None),
+        Value::Str(s) => Ok(Some(json_quote(s))),
+        Value::Obj(o) => {
+            if v.is_callable() {
+                return Ok(None);
+            }
+            if let Kind::Date(t) = o.borrow().kind {
+                // Only reached without toJSON (e.g. deleted from the prototype).
+                return Ok(Some(date::to_iso(t).map(|s| json_quote(&s)).unwrap_or_else(|| "null".into())));
+            }
+            let ptr = Rc::as_ptr(o);
+            if out.stack.contains(&ptr) {
+                return Err(it.type_error("Converting circular structure to JSON"));
+            }
+            if out.stack.len() > 512 {
+                return Err(it.make_error("RangeError", "JSON nesting too deep"));
+            }
+            out.stack.push(ptr);
+            let inner = format!("{cur}{}", out.indent);
+            let (open_sep, close_sep, colon) = if out.indent.is_empty() { (String::new(), String::new(), ":") } else { (format!("\n{inner}"), format!("\n{cur}"), ": ") };
+            let joiner = if out.indent.is_empty() { ",".to_string() } else { format!(",\n{inner}") };
+            let is_array = matches!(o.borrow().kind, Kind::Array(_));
+            let r = if is_array {
+                let n = it.get_r(&v, "length")?.to_num() as usize;
+                let mut parts = Vec::with_capacity(n);
+                for i in 0..n {
+                    let k = i.to_string();
+                    let x = it.get_r(&v, &k)?;
+                    parts.push(json_prop(it, out, &v, &k, x, &inner)?.unwrap_or_else(|| "null".into()));
+                }
+                if parts.is_empty() { "[]".to_string() } else { format!("[{open_sep}{}{close_sep}]", parts.join(&joiner)) }
+            } else {
+                let keys = match &out.allow {
+                    Some(a) => a.clone(),
+                    None => it.own_keys(&v),
+                };
+                let mut parts = Vec::new();
+                for k in keys {
+                    let x = it.get_r(&v, &k)?;
+                    if let Some(s) = json_prop(it, out, &v, &k, x, &inner)? {
+                        parts.push(format!("{}{colon}{s}", json_quote(&k)));
+                    }
+                }
+                if parts.is_empty() { "{}".to_string() } else { format!("{{{open_sep}{}{close_sep}}}", parts.join(&joiner)) }
+            };
+            out.stack.pop();
+            Ok(Some(r))
+        }
+    }
+}
+
+/// InternalizeJSONProperty: applies a JSON.parse reviver bottom-up.
+fn json_revive(it: &mut Interp, reviver: &Value, holder: &Value, key: &str) -> Result<Value, Value> {
+    let v = it.get_r(holder, key)?;
+    if let Value::Obj(o) = &v {
+        let keys = match &o.borrow().kind {
+            Kind::Array(a) => (0..a.len()).map(|i| i.to_string()).collect(),
+            _ => Vec::new(),
+        };
+        let keys = if keys.is_empty() { it.own_keys(&v) } else { keys };
+        for k in keys {
+            let nv = json_revive(it, reviver, &v, &k)?;
+            if matches!(nv, Value::Undef) {
+                let mut b = o.borrow_mut();
+                b.props.retain(|(n, _)| **n != *k);
+                if let (Kind::Array(arr), Ok(i)) = (&mut b.kind, k.parse::<usize>()) {
+                    if i < arr.len() {
+                        arr[i] = Value::Undef;
+                    }
+                }
+            } else {
+                it.put_r(&v, &k, nv)?;
+            }
+        }
+    }
+    it.call(reviver, holder.clone(), vec![Value::str(key), v])
 }
 
 struct JsonParser<'a> {
@@ -364,7 +478,7 @@ fn sort_values(it: &mut Interp, v: Vec<Value>, cmp: &Value) -> Result<Vec<Value>
 }
 
 impl Interp {
-    fn proto_val(p: &ObjRc) -> Value {
+    pub(super) fn proto_val(p: &ObjRc) -> Value {
         Value::Obj(p.clone())
     }
 
@@ -386,28 +500,28 @@ impl Interp {
             }
             match Regex::new(&src, &flags) {
                 Ok(r) => Ok(it.make_regexp(r)),
-                Err(e) => Err(Value::str(&format!("SyntaxError: invalid regular expression: {e}"))),
+                Err(e) => Err(it.make_error("SyntaxError", &format!("invalid regular expression: {e}"))),
             }
         });
         self.put(&regexp, "__class", Value::str("RegExp"));
         g.declare("RegExp", regexp);
         let rp = Self::proto_val(&self.regexp_proto);
         self.put(&rp, "exec", native(|it, t, a| {
-            let Some(re) = regex_of(&t) else { return Err(Value::str("TypeError: not a RegExp")) };
+            let Some(re) = regex_of(&t) else { return Err(it.type_error("not a RegExp")) };
             let input = arg(&a, 0).to_str();
             let s = chars(&input);
-            let start = if re.global { it.get(&t, "lastIndex").to_num().max(0.0) as usize } else { 0 };
+            let start = if re.global || re.sticky { it.get(&t, "lastIndex").to_num().max(0.0) as usize } else { 0 };
             if start > s.len() {
                 it.put(&t, "lastIndex", Value::Num(0.0));
                 return Ok(Value::Null);
             }
             match re.exec_at(&s, start) {
                 Some(caps) => {
-                    if re.global {
+                    if re.global || re.sticky {
                         let end = caps[0].unwrap().1;
                         it.put(&t, "lastIndex", Value::Num(end as f64));
                     }
-                    Ok(match_array(&s, &input, &caps, it))
+                    Ok(match_array(&s, &input, &caps, &re, it))
                 }
                 None => {
                     it.put(&t, "lastIndex", Value::Num(0.0));
@@ -429,12 +543,12 @@ impl Interp {
             let input = t.to_str();
             let re = match regex_of(&arg(&a, 0)) {
                 Some(r) => r,
-                None => Rc::new(Regex::new(&arg(&a, 0).to_str(), "").map_err(|e| Value::str(&format!("SyntaxError: {e}")))?),
+                None => Rc::new(Regex::new(&arg(&a, 0).to_str(), "").map_err(|e| it.make_error("SyntaxError", &e.to_string()))?),
             };
             let s = chars(&input);
             if !re.global {
                 return Ok(match re.exec_at(&s, 0) {
-                    Some(c) => match_array(&s, &input, &c, it),
+                    Some(c) => match_array(&s, &input, &c, &re, it),
                     None => Value::Null,
                 });
             }
@@ -451,10 +565,10 @@ impl Interp {
             }
             Ok(if out.is_empty() { Value::Null } else { new_arr(out) })
         }));
-        self.put(&sp, "search", native(|_, t, a| {
+        self.put(&sp, "search", native(|it, t, a| {
             let re = match regex_of(&arg(&a, 0)) {
                 Some(r) => r,
-                None => Rc::new(Regex::new(&arg(&a, 0).to_str(), "").map_err(|e| Value::str(&format!("SyntaxError: {e}")))?),
+                None => Rc::new(Regex::new(&arg(&a, 0).to_str(), "").map_err(|e| it.make_error("SyntaxError", &e.to_string()))?),
             };
             let s = chars(&t.to_str());
             Ok(Value::Num(re.exec_at(&s, 0).map(|c| c[0].unwrap().0 as f64).unwrap_or(-1.0)))
@@ -464,14 +578,21 @@ impl Interp {
             let s = chars(&input);
             let rep = arg(&a, 1);
             let is_fn = matches!(&rep, Value::Obj(o) if matches!(o.borrow().kind, Kind::Func(..) | Kind::Native(_)));
+            let re0 = regex_of(&arg(&a, 0));
             let replace_one = |it: &mut Interp, caps: &[Option<(usize, usize)>]| -> Result<String, Value> {
+                let names: &[(String, usize)] = re0.as_ref().map(|r| r.names.as_slice()).unwrap_or(&[]);
                 if is_fn {
                     let mut args: Vec<Value> = caps.iter().map(|g| g.map(|(x, y)| Value::str(&sub(&s, x, y))).unwrap_or(Value::Undef)).collect();
                     args.push(Value::Num(caps[0].unwrap().0 as f64));
                     args.push(Value::str(&input));
+                    if let Some(r) = &re0 {
+                        if !r.names.is_empty() {
+                            args.push(match_groups(&s, caps, r));
+                        }
+                    }
                     Ok(it.call(&rep, Value::Undef, args)?.to_str())
                 } else {
-                    Ok(expand(&rep.to_str(), &s, caps))
+                    Ok(expand(&rep.to_str(), &s, caps, names))
                 }
             };
             let mut out = String::new();
@@ -636,7 +757,7 @@ impl Interp {
             let items = arr_items(t).unwrap_or_default();
             let f = arg(a, 0);
             if !matches!(f, Value::Obj(_)) {
-                return Err(Value::str("TypeError: callback is not a function"));
+                return Err(it.type_error("callback is not a function"));
             }
             for (i, v) in items.into_iter().enumerate() {
                 let r = it.call(&f, arg(a, 1), vec![v.clone(), Value::Num(i as f64), t.clone()])?;
@@ -678,7 +799,7 @@ impl Interp {
                 Some(v) => v.clone(),
                 None => match iter.next() {
                     Some((_, v)) => v,
-                    None => return Err(Value::str("TypeError: reduce of empty array with no initial value")),
+                    None => return Err(it.type_error("reduce of empty array with no initial value")),
                 },
             };
             for (i, v) in iter {
@@ -718,16 +839,12 @@ impl Interp {
             _ => Ok(new_obj("Object", Kind::Plain)),
         });
         self.put(&object_ctor, "__class", Value::str("Object"));
-        self.put(&object_ctor, "keys", native(|_, _, a| {
-            let mut keys = Vec::new();
-            if let Value::Obj(o) = arg(&a, 0) {
-                let b = o.borrow();
-                if let Kind::Array(arr) = &b.kind {
-                    keys.extend((0..arr.len()).map(|i| Value::str(&i.to_string())));
-                }
-                keys.extend(b.props.iter().map(|(k, _)| Value::Str(k.clone())));
+        self.put(&object_ctor, "keys", native(|it, _, a| {
+            let o = arg(&a, 0);
+            if o.is_nullish() {
+                return Err(it.type_error("Object.keys called on null or undefined"));
             }
-            Ok(new_arr(keys))
+            Ok(new_arr(it.own_keys(&o).iter().map(|k| Value::str(k)).collect()))
         }));
         self.put(&object_ctor, "create", native(|_, _, a| {
             let o = new_obj("Object", Kind::Plain);
@@ -819,20 +936,59 @@ impl Interp {
         // JSON
         let json = new_obj("JSON", Kind::Plain);
         self.put(&json, "stringify", native(|it, _, a| {
-            let indent = match arg(&a, 2) {
+            let mut space = arg(&a, 2);
+            if let Value::Obj(o) = &space {
+                let boxed = if let Kind::Boxed(x) = &o.borrow().kind { Some(x.clone()) } else { None };
+                if let Some(x) = boxed {
+                    space = x;
+                }
+            }
+            let indent = match space {
                 Value::Num(n) => " ".repeat((n.max(0.0) as usize).min(10)),
                 Value::Str(s) => s.chars().take(10).collect(),
                 _ => String::new(),
             };
-            Ok(json_str(it, &arg(&a, 0), &indent, "", 0).map(|s| Value::str(&s)).unwrap_or(Value::Undef))
+            let rep = arg(&a, 1);
+            let (replacer, allow) = if rep.is_callable() {
+                (Some(rep), None)
+            } else if matches!(&rep, Value::Obj(o) if matches!(o.borrow().kind, Kind::Array(_))) {
+                let mut names: Vec<String> = Vec::new();
+                for x in it.collect(&rep)? {
+                    let n = match &x {
+                        Value::Str(s) => Some(s.to_string()),
+                        Value::Num(_) => Some(x.to_str()),
+                        Value::Obj(o) if matches!(o.borrow().kind, Kind::Boxed(Value::Str(_) | Value::Num(_))) => Some(it.to_prim_hint(&x, "string")?.to_str()),
+                        _ => None,
+                    };
+                    if let Some(n) = n {
+                        if !names.contains(&n) {
+                            names.push(n);
+                        }
+                    }
+                }
+                (None, Some(names))
+            } else {
+                (None, None)
+            };
+            let mut out = JsonOut { indent, replacer, allow, stack: Vec::new() };
+            let holder = new_obj("Object", Kind::Plain);
+            let v = arg(&a, 0);
+            it.put(&holder, "", v.clone());
+            Ok(json_prop(it, &mut out, &holder, "", v, "")?.map(|s| Value::str(&s)).unwrap_or(Value::Undef))
         }));
         self.put(&json, "parse", native(|it, _, a| {
             let text = chars(&arg(&a, 0).to_str());
             let mut p = JsonParser { c: &text, p: 0 };
-            let v = p.value(it, 0).map_err(|e| Value::str(&format!("SyntaxError: {e}")))?;
+            let v = p.value(it, 0).map_err(|e| it.make_error("SyntaxError", &e.to_string()))?;
             p.ws();
             if p.p != text.len() {
-                return Err(Value::str("SyntaxError: unexpected data after JSON"));
+                return Err(it.make_error("SyntaxError", "unexpected data after JSON"));
+            }
+            let reviver = arg(&a, 1);
+            if reviver.is_callable() {
+                let root = new_obj("Object", Kind::Plain);
+                it.put(&root, "", v);
+                return json_revive(it, &reviver, &root, "");
             }
             Ok(v)
         }));
@@ -857,7 +1013,7 @@ impl Interp {
                     if (0.0..=99.0).contains(&y) {
                         y += 1900.0;
                     }
-                    date::make(y, n(1, 0.0), n(2, 1.0), n(3, 0.0), n(4, 0.0), n(5, 0.0), n(6, 0.0))
+                    date::make_local(y, n(1, 0.0), n(2, 1.0), n(3, 0.0), n(4, 0.0), n(5, 0.0), n(6, 0.0))
                 }
             };
             let t = if t.is_finite() { t.trunc() } else { f64::NAN };
@@ -893,23 +1049,26 @@ impl Interp {
                 if prefix == "getUTC" && name == "Year" {
                     continue;
                 }
+                let utc = prefix == "getUTC";
                 self.put(&dp, &format!("{prefix}{name}"), native(move |_, t, _| {
-                    Ok(Value::Num(date_of(&t).and_then(date::parts).map(|p| f(&p) as f64).unwrap_or(f64::NAN)))
+                    let p = date_of(&t).and_then(|t| if utc { date::parts(t) } else { date::local_parts(t) });
+                    Ok(Value::Num(p.map(|p| f(&p) as f64).unwrap_or(f64::NAN)))
                 }));
             }
         }
         self.put(&dp, "getTime", native(|_, t, _| Ok(Value::Num(date_of(&t).unwrap_or(f64::NAN)))));
         self.put(&dp, "valueOf", native(|_, t, _| Ok(Value::Num(date_of(&t).unwrap_or(f64::NAN)))));
-        self.put(&dp, "getTimezoneOffset", native(|_, _, _| Ok(Value::Num(0.0))));
+        self.put(&dp, "getTimezoneOffset", native(|_, t, _| Ok(Value::Num(-date::local_offset(date_of(&t).unwrap_or(f64::NAN)) / 60_000.0))));
         self.put(&dp, "setTime", native(|_, t, a| Ok(set_date(&t, arg(&a, 0).to_num()))));
         // Setters: which broken-down field the first argument sets.
         let setters: [(&str, usize); 7] = [("FullYear", 0), ("Month", 1), ("Date", 2), ("Hours", 3), ("Minutes", 4), ("Seconds", 5), ("Milliseconds", 6)];
         for (name, first) in setters {
             for prefix in ["set", "setUTC"] {
+                let utc = prefix == "setUTC";
                 self.put(&dp, &format!("{prefix}{name}"), native(move |_, t, a| {
                     let cur = date_of(&t).unwrap_or(f64::NAN);
                     let base = if cur.is_nan() && first == 0 { 0.0 } else { cur };
-                    let Some(p) = date::parts(base) else { return Ok(set_date(&t, f64::NAN)) };
+                    let Some(p) = (if utc { date::parts(base) } else { date::local_parts(base) }) else { return Ok(set_date(&t, f64::NAN)) };
                     let mut f = [p.year as f64, p.month as f64, p.day as f64, p.hour as f64, p.min as f64, p.sec as f64, p.ms as f64];
                     let max_args = match first {
                         0 => 3,
@@ -923,7 +1082,7 @@ impl Interp {
                     for (k, v) in a.iter().take(max_args).enumerate() {
                         f[first + k] = v.to_num();
                     }
-                    Ok(set_date(&t, date::make(f[0], f[1], f[2], f[3], f[4], f[5], f[6])))
+                    Ok(set_date(&t, if utc { date::make(f[0], f[1], f[2], f[3], f[4], f[5], f[6]) } else { date::make_local(f[0], f[1], f[2], f[3], f[4], f[5], f[6]) }))
                 }));
             }
         }

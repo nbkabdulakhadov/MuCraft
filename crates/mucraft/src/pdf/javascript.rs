@@ -556,7 +556,7 @@ impl FormScripts {
                 None => String::new(),
             };
             let t = a.get(1).map(|v| v.to_num()).unwrap_or(f64::NAN);
-            Ok(match date::parts(t) {
+            Ok(match date::local_parts(t) {
                 Some(p) => Value::str(&printd(&fmt, &p)),
                 None => Value::Null,
             })
@@ -835,7 +835,7 @@ fn printd(fmt: &str, p: &date::Parts) -> String {
 /// and month names in the order the format gives (like AFParseDateEx).
 fn scand(fmt: &str, src: &str) -> Option<f64> {
     let toks = date_tokens(fmt);
-    let now = date::parts(date::now_ms())?;
+    let now = date::local_parts(date::now_ms())?;
     let (mut y, mut mo, mut d, mut h, mut mi, mut s) = (now.year, 0i64, 1i64, 0i64, 0i64, 0i64);
     let mut pm: Option<bool> = None;
     let c: Vec<char> = src.trim().chars().collect();
@@ -973,9 +973,9 @@ fn scand(fmt: &str, src: &str) -> Option<f64> {
     if !(0..12).contains(&mo) || !(1..=31).contains(&d) || !(0..24).contains(&h) || !(0..60).contains(&mi) || !(0..60).contains(&s) {
         return None;
     }
-    let t = date::make(y as f64, mo as f64, d as f64, h as f64, mi as f64, s as f64, 0.0);
+    let t = date::make_local(y as f64, mo as f64, d as f64, h as f64, mi as f64, s as f64, 0.0);
     // Reject dates that roll over (Feb 30).
-    let back = date::parts(t)?;
+    let back = date::local_parts(t)?;
     (back.day == d && back.month == mo).then_some(t)
 }
 
@@ -1154,11 +1154,11 @@ mod tests {
         let p = date::parts(t).unwrap();
         assert_eq!(printd("dddd, mmmm d, yyyy h:MM tt", &p), "Friday, December 4, 2026 3:07 pm");
         assert_eq!(printd("yyyy-mm-dd HH:MM:ss \\a\\t", &p), "2026-12-04 15:07:09 at");
-        assert_eq!(scand("dd/mm/yyyy", "04/12/2026"), Some(date::make(2026.0, 11.0, 4.0, 0.0, 0.0, 0.0, 0.0)));
-        assert_eq!(scand("mmm d, yyyy", "Dec 4, 2026"), Some(date::make(2026.0, 11.0, 4.0, 0.0, 0.0, 0.0, 0.0)));
+        assert_eq!(scand("dd/mm/yyyy", "04/12/2026"), Some(date::make_local(2026.0, 11.0, 4.0, 0.0, 0.0, 0.0, 0.0)));
+        assert_eq!(scand("mmm d, yyyy", "Dec 4, 2026"), Some(date::make_local(2026.0, 11.0, 4.0, 0.0, 0.0, 0.0, 0.0)));
         // Flexible fallback: other separators, same order.
-        assert_eq!(scand("dd/mm/yyyy", "4.12.2026"), Some(date::make(2026.0, 11.0, 4.0, 0.0, 0.0, 0.0, 0.0)));
-        assert_eq!(scand("h:MM tt", "3:07 pm").map(|t| date::parts(t).unwrap().hour), Some(15));
+        assert_eq!(scand("dd/mm/yyyy", "4.12.2026"), Some(date::make_local(2026.0, 11.0, 4.0, 0.0, 0.0, 0.0, 0.0)));
+        assert_eq!(scand("h:MM tt", "3:07 pm").map(|t| date::local_parts(t).unwrap().hour), Some(15));
         assert_eq!(scand("dd/mm/yyyy", "31/02/2026"), None);
         assert_eq!(printx("(999) 999-9999", "5551234567"), "(555) 123-4567");
         assert_eq!(printx(">AAA-999", "abc123"), "ABC-123");

@@ -1,5 +1,5 @@
-//! Date arithmetic for the JavaScript `Date` object (ES5 §15.9). Local
-//! time is UTC: the interpreter has no time-zone database.
+//! Date arithmetic for the JavaScript `Date` object (ES5 §15.9), in UTC
+//! and in the local time zone (`tz`).
 
 const DAY_MS: f64 = 86_400_000.0;
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -78,27 +78,55 @@ pub fn make(y: f64, m: f64, d: f64, h: f64, mi: f64, s: f64, ms: f64) -> f64 {
     }
 }
 
+/// Local-time offset from UTC (ms) at UTC time `t` (ms).
+pub fn local_offset(t: f64) -> f64 {
+    if !t.is_finite() {
+        return 0.0;
+    }
+    super::tz::local().offset_at((t / 1000.0).floor() as i64).0 as f64 * 1000.0
+}
+
+/// Broken-down local time.
+pub fn local_parts(t: f64) -> Option<Parts> {
+    parts(t + local_offset(t))
+}
+
+/// MakeDate in local time (ES5 §15.9.1.9 UTC(t)).
+pub fn make_local(y: f64, m: f64, d: f64, h: f64, mi: f64, s: f64, ms: f64) -> f64 {
+    let local = make(y, m, d, h, mi, s, ms);
+    if !local.is_finite() {
+        return local;
+    }
+    local - super::tz::local().offset_for_local((local / 1000.0).floor() as i64) as f64 * 1000.0
+}
+
+fn zone_text(t: f64) -> String {
+    let (off, name) = super::tz::local().offset_at((t / 1000.0).floor() as i64);
+    let (sign, a) = if off < 0 { ('-', -off) } else { ('+', off) };
+    format!("GMT{sign}{:02}{:02} ({name})", a / 3600, a / 60 % 60)
+}
+
 pub fn to_string(t: f64) -> String {
-    match parts(t) {
+    match local_parts(t) {
         None => "Invalid Date".into(),
         Some(p) => format!(
-            "{} {} {:02} {} {:02}:{:02}:{:02} GMT+0000 (UTC)",
-            DAYS[p.wday as usize], MONTHS[p.month as usize], p.day, p.year, p.hour, p.min, p.sec
+            "{} {} {:02} {} {:02}:{:02}:{:02} {}",
+            DAYS[p.wday as usize], MONTHS[p.month as usize], p.day, p.year, p.hour, p.min, p.sec, zone_text(t)
         ),
     }
 }
 
 pub fn to_date_string(t: f64) -> String {
-    match parts(t) {
+    match local_parts(t) {
         None => "Invalid Date".into(),
         Some(p) => format!("{} {} {:02} {}", DAYS[p.wday as usize], MONTHS[p.month as usize], p.day, p.year),
     }
 }
 
 pub fn to_time_string(t: f64) -> String {
-    match parts(t) {
+    match local_parts(t) {
         None => "Invalid Date".into(),
-        Some(p) => format!("{:02}:{:02}:{:02} GMT+0000 (UTC)", p.hour, p.min, p.sec),
+        Some(p) => format!("{:02}:{:02}:{:02} {}", p.hour, p.min, p.sec, zone_text(t)),
     }
 }
 
@@ -137,7 +165,7 @@ pub fn parse(s: &str) -> f64 {
     let mut nums: Vec<i64> = Vec::new();
     let mut time = (0i64, 0i64, 0i64);
     let mut pm = None;
-    let mut offset_min = 0i64;
+    let mut offset_min: Option<i64> = None;
     let mut slash_date = None;
     for tok in s.split(|c: char| c.is_whitespace() || c == ',') {
         if tok.is_empty() {
@@ -145,7 +173,7 @@ pub fn parse(s: &str) -> f64 {
         }
         if let Some(rest) = tok.strip_prefix("GMT").or_else(|| tok.strip_prefix("UTC")) {
             if let Some(o) = parse_offset(rest) {
-                offset_min = o;
+                offset_min = Some(o);
             }
             continue;
         }
@@ -167,7 +195,7 @@ pub fn parse(s: &str) -> f64 {
         match tok.to_ascii_lowercase().as_str() {
             "am" | "a.m." => pm = Some(false),
             "pm" | "p.m." => pm = Some(true),
-            "z" => {}
+            "z" => offset_min = Some(0),
             w => {
                 if let Ok(n) = w.parse::<i64>() {
                     nums.push(n);
@@ -197,7 +225,10 @@ pub fn parse(s: &str) -> f64 {
     } else {
         return f64::NAN;
     };
-    make(y as f64, m as f64, d as f64, time.0 as f64, time.1 as f64, time.2 as f64, 0.0) - offset_min as f64 * 60_000.0
+    match offset_min {
+        Some(o) => make(y as f64, m as f64, d as f64, time.0 as f64, time.1 as f64, time.2 as f64, 0.0) - o as f64 * 60_000.0,
+        None => make_local(y as f64, m as f64, d as f64, time.0 as f64, time.1 as f64, time.2 as f64, 0.0),
+    }
 }
 
 fn parse_offset(s: &str) -> Option<i64> {
@@ -246,7 +277,7 @@ fn parse_iso(s: &str) -> Option<f64> {
         return None;
     }
     let (mut h, mut mi, mut sec, mut ms) = (0, 0, 0, 0);
-    let mut offset = 0;
+    let mut offset = Some(0);
     if matches!(b.get(p), Some(b'T') | Some(b' ')) {
         h = num(p + 1, 2)?;
         if b.get(p + 3) != Some(&b':') {
@@ -263,14 +294,17 @@ fn parse_iso(s: &str) -> Option<f64> {
                 ms = format!("{:0<3}", &s2[..s2.len().min(3)]).parse().unwrap_or(0);
             }
         }
-        offset = parse_offset(&s[p..])?;
+        offset = if s[p..].trim().is_empty() { None } else { Some(parse_offset(&s[p..])?) };
     } else if p != b.len() {
         return None;
     }
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    Some(make(y as f64, (m - 1) as f64, d as f64, h as f64, mi as f64, sec as f64, ms as f64) - offset as f64 * 60_000.0)
+    Some(match offset {
+        Some(o) => make(y as f64, (m - 1) as f64, d as f64, h as f64, mi as f64, sec as f64, ms as f64) - o as f64 * 60_000.0,
+        None => make_local(y as f64, (m - 1) as f64, d as f64, h as f64, mi as f64, sec as f64, ms as f64),
+    })
 }
 
 #[cfg(test)]
@@ -286,9 +320,12 @@ mod tests {
         assert_eq!(to_iso(t).unwrap(), "2026-12-14T10:09:45.123Z");
         assert_eq!(parse("2026-12-14T10:09:45.123Z"), t);
         assert_eq!(parse(&to_string(t)), t - 123.0);
-        assert_eq!(parse("Dec 14, 2026 10:09:45"), t - 123.0);
-        assert_eq!(parse("14 December 2026"), make(2026.0, 11.0, 14.0, 0.0, 0.0, 0.0, 0.0));
-        assert_eq!(parse("12/14/2026"), make(2026.0, 11.0, 14.0, 0.0, 0.0, 0.0, 0.0));
+        let lt = make_local(2026.0, 11.0, 14.0, 10.0, 9.0, 45.0, 0.0);
+        assert_eq!(parse("Dec 14, 2026 10:09:45"), lt);
+        assert_eq!(local_parts(lt).unwrap().hour, 10);
+        assert_eq!(parse("14 December 2026"), make_local(2026.0, 11.0, 14.0, 0.0, 0.0, 0.0, 0.0));
+        assert_eq!(parse("12/14/2026"), make_local(2026.0, 11.0, 14.0, 0.0, 0.0, 0.0, 0.0));
+        assert_eq!(parse("2026-12-14"), make(2026.0, 11.0, 14.0, 0.0, 0.0, 0.0, 0.0));
         assert_eq!(parse("2026-12-14T12:00+02:00"), make(2026.0, 11.0, 14.0, 10.0, 0.0, 0.0, 0.0));
         assert!(parse("nonsense").is_nan());
         // Month overflow: Jan 31 + 1 month = Mar 3 (2026 is not a leap year).

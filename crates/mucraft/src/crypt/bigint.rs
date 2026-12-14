@@ -24,7 +24,12 @@ impl BigUint {
         b
     }
 
-    fn from_limbs(limbs: Vec<u32>) -> Self {
+    /// The little-endian base-2^32 limbs (no trailing zeros).
+    pub fn limbs(&self) -> &[u32] {
+        &self.limbs
+    }
+
+    pub fn from_limbs(limbs: Vec<u32>) -> Self {
         let mut b = BigUint { limbs };
         b.normalize();
         b
