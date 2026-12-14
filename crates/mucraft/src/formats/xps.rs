@@ -100,6 +100,8 @@ struct Ctx<'a> {
     page_path: String,
     resources: Vec<HashMap<String, Element>>,
     text: &'a mut String,
+    /// Nesting of visual brushes (a visual may use visual brushes).
+    brush_depth: u32,
 }
 
 impl XpsDocument {
@@ -355,31 +357,48 @@ impl XpsDocument {
                         let sx = vp[2] / vbw;
                         let sy = vp[3] / vbh;
                         let img_to_user = Matrix::new(iw * sx, 0.0, 0.0, -ih * sy, vp[0] - vbx * sx, vp[1] - vby * sy + ih * sy);
-                        let tile = b.attr("TileMode").map(|t| t != "None").unwrap_or(false);
                         ctx.dev.clip_path(path, eo, ctm);
-                        if tile {
-                            let area = path.bounds();
-                            let (tw, th) = (vp[2], vp[3]);
-                            if tw > 0.01 && th > 0.01 {
-                                let i0 = ((area.x0 - vp[0]) / tw).floor() as i64;
-                                let i1 = ((area.x1 - vp[0]) / tw).ceil() as i64;
-                                let j0 = ((area.y0 - vp[1]) / th).floor() as i64;
-                                let j1 = ((area.y1 - vp[1]) / th).ceil() as i64;
-                                if (i1 - i0) * (j1 - j0) <= 10_000 {
-                                    for j in j0..j1 {
-                                        for i in i0..i1 {
-                                            let m = img_to_user.concat(&Matrix::translate(i as f32 * tw, j as f32 * th)).concat(&bt).concat(ctm);
-                                            ctx.dev.fill_image(&img, &m, bo, BlendMode::Normal);
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            ctx.dev.fill_image(&img, &img_to_user.concat(&bt).concat(ctm), bo, BlendMode::Normal);
+                        for tm in tiles(b, &vp, path, &bt) {
+                            ctx.dev.fill_image(&img, &img_to_user.concat(&tm).concat(&bt).concat(ctm), bo, BlendMode::Normal);
                         }
                         ctx.dev.pop_clip();
                     }
-                    "VisualBrush" => {}
+                    "VisualBrush" => {
+                        if ctx.brush_depth > 8 {
+                            return;
+                        }
+                        let Some(PropVal::Elem(visual)) = self.prop(ctx, b, "Visual") else { return };
+                        let vb = nums(b.attr("Viewbox").unwrap_or("0,0,1,1"));
+                        let vp = nums(b.attr("Viewport").unwrap_or("0,0,1,1"));
+                        if vb.len() < 4 || vp.len() < 4 || vb[2] <= 0.0 || vb[3] <= 0.0 {
+                            return;
+                        }
+                        let bt = self.brush_transform(b);
+                        // Viewbox (visual coordinates) -> viewport.
+                        let (sx, sy) = (vp[2] / vb[2], vp[3] / vb[3]);
+                        let vis_to_user = Matrix::new(sx, 0.0, 0.0, sy, vp[0] - vb[0] * sx, vp[1] - vb[1] * sy);
+                        ctx.dev.clip_path(path, eo, ctm);
+                        let group = bo < 1.0;
+                        if group {
+                            let area = ctm.transform_rect(&path.bounds());
+                            ctx.dev.begin_group(area, true, false, BlendMode::Normal, bo);
+                        }
+                        ctx.brush_depth += 1;
+                        for tm in tiles(b, &vp, path, &bt) {
+                            // Each tile shows only its viewport.
+                            let tile_ctm = tm.concat(&bt).concat(ctm);
+                            let mut cell = Path::new();
+                            cell.rect(vp[0], vp[1], vp[2], vp[3]);
+                            ctx.dev.clip_path(&cell, false, &tile_ctm);
+                            self.element(ctx, &visual, &vis_to_user.concat(&tile_ctm), 1.0, ctx.brush_depth * 8);
+                            ctx.dev.pop_clip();
+                        }
+                        ctx.brush_depth -= 1;
+                        if group {
+                            ctx.dev.end_group();
+                        }
+                        ctx.dev.pop_clip();
+                    }
                     _ => {}
                 }
             }
@@ -545,6 +564,45 @@ impl XpsDocument {
     }
 }
 
+/// The tile transforms (in brush space) that cover `path` for a tiled
+/// brush with viewport `vp`: the TileMode (None, Tile, FlipX, FlipY,
+/// FlipXY) decides repetition and mirroring.
+fn tiles(b: &Element, vp: &[f32], path: &Path, bt: &Matrix) -> Vec<Matrix> {
+    let mode = b.attr("TileMode").unwrap_or("None");
+    let (tw, th) = (vp[2], vp[3]);
+    if mode == "None" || tw <= 0.01 || th <= 0.01 {
+        return vec![Matrix::IDENTITY];
+    }
+    // The area to cover, in brush space.
+    let area = bt.invert().map(|inv| inv.transform_rect(&path.bounds())).unwrap_or_else(|| path.bounds());
+    let i0 = ((area.x0 - vp[0]) / tw).floor() as i64;
+    let i1 = ((area.x1 - vp[0]) / tw).ceil() as i64;
+    let j0 = ((area.y0 - vp[1]) / th).floor() as i64;
+    let j1 = ((area.y1 - vp[1]) / th).ceil() as i64;
+    if (i1 - i0).saturating_mul(j1 - j0) > 10_000 || i1 < i0 || j1 < j0 {
+        return vec![Matrix::IDENTITY];
+    }
+    let flip_x = matches!(mode, "FlipX" | "FlipXY");
+    let flip_y = matches!(mode, "FlipY" | "FlipXY");
+    let mut out = Vec::new();
+    for j in j0..j1 {
+        for i in i0..i1 {
+            let mut m = Matrix::IDENTITY;
+            // Mirror odd tiles about the viewport's centre.
+            if flip_x && i.rem_euclid(2) == 1 {
+                let cx = vp[0] + tw / 2.0;
+                m = m.concat(&Matrix::new(-1.0, 0.0, 0.0, 1.0, 2.0 * cx, 0.0));
+            }
+            if flip_y && j.rem_euclid(2) == 1 {
+                let cy = vp[1] + th / 2.0;
+                m = m.concat(&Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 2.0 * cy));
+            }
+            out.push(m.concat(&Matrix::translate(i as f32 * tw, j as f32 * th)));
+        }
+    }
+    out
+}
+
 enum PropVal {
     Str(String),
     Elem(Element),
@@ -576,7 +634,7 @@ impl PagedDocument for XpsDocument {
         let Some(p) = self.pages.get(i) else { return };
         let Some(root) = read_xml(&self.zip, &p.path) else { return };
         let mut text = String::new();
-        let mut ctx = Ctx { dev, page_path: p.path.clone(), resources: Vec::new(), text: &mut text };
+        let mut ctx = Ctx { dev, page_path: p.path.clone(), resources: Vec::new(), text: &mut text, brush_depth: 0 };
         let m = Matrix::scale(UNIT, UNIT).concat(ctm);
         self.element(&mut ctx, &root, &m, 1.0, 0);
     }
@@ -597,5 +655,99 @@ impl PagedDocument for XpsDocument {
         }
         walk(&root, &mut out);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::IRect;
+    use crate::raster::pixmap::Pixmap;
+    use crate::render::draw::DrawDevice;
+
+    /// A stored ZIP of `files`.
+    fn zip(files: &[(&str, &str)]) -> Vec<u8> {
+        let crc32 = |d: &[u8]| {
+            let mut c = 0xFFFF_FFFFu32;
+            for &b in d {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+                }
+            }
+            !c
+        };
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in files {
+            let (n, d) = (name.as_bytes(), data.as_bytes());
+            let off = out.len() as u32;
+            let crc = crc32(d);
+            let hdr = |sig: u32, central: bool| {
+                let mut h = sig.to_le_bytes().to_vec();
+                if central {
+                    h.extend(20u16.to_le_bytes());
+                }
+                h.extend(20u16.to_le_bytes());
+                h.extend([0u8; 8]);
+                h.extend(crc.to_le_bytes());
+                h.extend((d.len() as u32).to_le_bytes());
+                h.extend((d.len() as u32).to_le_bytes());
+                h.extend((n.len() as u16).to_le_bytes());
+                h.extend([0u8; 2]);
+                if central {
+                    h.extend([0u8; 10]);
+                    h.extend(off.to_le_bytes());
+                }
+                h.extend(n);
+                h
+            };
+            out.extend(hdr(0x0403_4b50, false));
+            out.extend(d);
+            central.extend(hdr(0x0201_4b50, true));
+        }
+        let cd = out.len() as u32;
+        out.extend(&central);
+        out.extend(0x0605_4b50u32.to_le_bytes());
+        out.extend([0u8; 4]);
+        out.extend((files.len() as u16).to_le_bytes());
+        out.extend((files.len() as u16).to_le_bytes());
+        out.extend((central.len() as u32).to_le_bytes());
+        out.extend(cd.to_le_bytes());
+        out.extend([0u8; 2]);
+        out
+    }
+
+    #[test]
+    fn visual_brush_tiles() {
+        let page = r##"<FixedPage xmlns="http://schemas.microsoft.com/xps/2005/06" Width="100" Height="50">
+            <Path Data="M 0,0 L 100,0 100,50 0,50 Z"><Path.Fill>
+              <VisualBrush Viewbox="0,0,10,10" Viewport="0,0,20,20" TileMode="FlipX">
+                <VisualBrush.Visual><Canvas><Path Data="M 0,0 L 5,0 5,10 0,10 Z" Fill="#FFFF0000"/><Path Data="M 5,0 L 10,0 10,10 5,10 Z" Fill="#FF0000FF"/></Canvas></VisualBrush.Visual>
+              </VisualBrush></Path.Fill></Path></FixedPage>"##;
+        let data = zip(&[
+            ("_rels/.rels", "<Relationships><Relationship Type=\"http://schemas.microsoft.com/xps/2005/06/fixedrepresentation\" Target=\"/FixedDocumentSequence.fdseq\"/></Relationships>"),
+            ("FixedDocumentSequence.fdseq", "<FixedDocumentSequence><DocumentReference Source=\"/Doc/FixedDocument.fdoc\"/></FixedDocumentSequence>"),
+            ("Doc/FixedDocument.fdoc", "<FixedDocument><PageContent Source=\"Pages/1.fpage\"/></FixedDocument>"),
+            ("Doc/Pages/1.fpage", page),
+        ]);
+        let doc = XpsDocument::open(Zip::open(Arc::from(data)).unwrap()).unwrap();
+        let pix = Pixmap::filled(IRect::new(0, 0, 100, 50), 3, false, 255);
+        let mut dev = DrawDevice::new(pix, None);
+        doc.run_page(0, &mut dev, &Matrix::IDENTITY);
+        let pix = dev.finish();
+        let px = |x: i32, y: i32| {
+            let r = pix.row(y, x);
+            [r[0], r[1], r[2]]
+        };
+        // Page units are points (XPS units × 0.75). Tile 0: red then blue;
+        // tile 1 (XPS x 20..40) mirrored: blue then red.
+        let at = |x: f32, y: f32| px((x * 0.75) as i32, (y * 0.75) as i32);
+        assert_eq!(at(5.0, 5.0), [255, 0, 0]);
+        assert_eq!(at(15.0, 5.0), [0, 0, 255]);
+        assert_eq!(at(25.0, 5.0), [0, 0, 255]);
+        assert_eq!(at(35.0, 5.0), [255, 0, 0]);
+        // Tiled down the page too.
+        assert_eq!(at(45.0, 30.0), [255, 0, 0]);
     }
 }
