@@ -7,6 +7,7 @@ pub mod draw;
 pub mod font;
 pub mod fontsub;
 pub mod function;
+pub mod icc;
 pub mod image;
 pub mod interp;
 pub mod shading;

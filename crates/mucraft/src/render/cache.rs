@@ -31,6 +31,7 @@ pub struct DocCaches {
     pub fonts: Mutex<HashMap<ObjRef, Option<Arc<PdfFont>>>>,
     pub images: Mutex<HashMap<(ObjRef, u32), Option<Arc<Image>>>>,
     pub image_bytes: Mutex<usize>,
+    pub icc: Mutex<HashMap<ObjRef, Option<Arc<super::icc::IccTransform>>>>,
     pub glyphs: [Mutex<GlyphCache>; GLYPH_SHARDS],
 }
 

@@ -1,6 +1,7 @@
 //! Colour spaces (ISO 32000-1 §8.6) with conversion to sRGB.
 
 use super::function::Function;
+use super::icc::{default_cmyk, IccTransform};
 use crate::pdf::document::Document;
 use crate::pdf::object::{Dict, Object};
 use std::sync::Arc;
@@ -15,6 +16,8 @@ pub enum ColorSpace {
     Separation { alt: Arc<ColorSpace>, func: Option<Arc<Function>>, none: bool },
     DeviceN { n: usize, alt: Arc<ColorSpace>, func: Option<Arc<Function>>, none: bool },
     Pattern(Option<Arc<ColorSpace>>),
+    /// ICC-based colour space with a usable profile.
+    Icc { n: usize, t: Arc<IccTransform> },
 }
 
 impl ColorSpace {
@@ -28,6 +31,7 @@ impl ColorSpace {
             ColorSpace::Separation { .. } => 1,
             ColorSpace::DeviceN { n, .. } => *n,
             ColorSpace::Pattern(u) => u.as_ref().map(|c| c.n()).unwrap_or(0),
+            ColorSpace::Icc { n, .. } => *n,
         }
     }
 
@@ -104,6 +108,7 @@ impl ColorSpace {
                 alt.to_rgb(&out[..n])
             }
             ColorSpace::Pattern(_) => [0.0, 0.0, 0.0],
+            ColorSpace::Icc { t, .. } => t.to_rgb(c),
         }
     }
 
@@ -150,8 +155,29 @@ impl ColorSpace {
                         Some(Arc::new(ColorSpace::Lab { wp, range }))
                     }
                     b"ICCBased" => {
+                        let sref = a.get(1)?.as_ref();
                         let s = doc.resolve(a.get(1)?);
                         let d = s.as_dict()?;
+                        let n_decl = doc.dict_get_int(d, b"N").unwrap_or(0) as usize;
+                        // Use the embedded profile when it parses.
+                        let lookup = |doc: &Document| -> Option<Arc<IccTransform>> {
+                            let caches = doc.caches();
+                            if let Some(r) = sref {
+                                if let Some(t) = caches.icc.lock().unwrap().get(&r) {
+                                    return t.clone();
+                                }
+                            }
+                            let t = s.as_stream().and_then(|st| doc.decode_stream(st).ok()).and_then(|data| IccTransform::from_bytes(&data));
+                            if let Some(r) = sref {
+                                caches.icc.lock().unwrap().insert(r, t.clone());
+                            }
+                            t
+                        };
+                        if let Some(t) = lookup(doc) {
+                            if n_decl == 0 || t.n == n_decl {
+                                return Some(Arc::new(ColorSpace::Icc { n: t.n, t }));
+                            }
+                        }
                         if let Some(alt) = d.get(b"Alternate") {
                             if let Some(cs) = Self::load_depth(doc, alt, res, depth + 1) {
                                 if !cs.is_pattern() {
@@ -265,11 +291,17 @@ fn cmyk_core(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
 
 #[inline]
 pub fn cmyk_to_rgb(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
-    cmyk_core(c, m, y, k)
+    match default_cmyk() {
+        Some(t) => t.to_rgb(&[c, m, y, k]),
+        None => cmyk_core(c, m, y, k),
+    }
 }
 
 #[inline]
 pub fn cmyk8_to_rgb8(c: u8, m: u8, y: u8, k: u8) -> [u8; 3] {
+    if let Some(t) = default_cmyk() {
+        return t.to_rgb8(&[c, m, y, k]);
+    }
     let v = cmyk_core(c as f32 / 255.0, m as f32 / 255.0, y as f32 / 255.0, k as f32 / 255.0);
     [(v[0] * 255.0 + 0.5) as u8, (v[1] * 255.0 + 0.5) as u8, (v[2] * 255.0 + 0.5) as u8]
 }

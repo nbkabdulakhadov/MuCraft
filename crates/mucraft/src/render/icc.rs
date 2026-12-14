@@ -1,0 +1,617 @@
+//! ICC colour management (ICC.1 v2/v4): profile parsing and device-to-sRGB
+//! transforms for matrix/TRC (RGB), gray TRC and LUT-based (mft1, mft2,
+//! mAB) profiles with XYZ or Lab connection spaces.
+//!
+//! Transforms are sampled into a regular grid once and evaluated with
+//! multilinear interpolation, so image conversion is fast.
+
+use std::sync::{Arc, OnceLock};
+
+#[derive(Debug, Clone)]
+enum Curve {
+    Identity,
+    Gamma(f32),
+    Table(Vec<f32>),
+    Para(u16, [f32; 7]),
+}
+
+impl Curve {
+    fn eval(&self, x: f32) -> f32 {
+        let x = x.clamp(0.0, 1.0);
+        match self {
+            Curve::Identity => x,
+            Curve::Gamma(g) => x.powf(*g),
+            Curve::Table(t) => {
+                let n = t.len();
+                if n == 0 {
+                    return x;
+                }
+                if n == 1 {
+                    return t[0];
+                }
+                let p = x * (n - 1) as f32;
+                let i = (p as usize).min(n - 2);
+                let f = p - i as f32;
+                t[i] + (t[i + 1] - t[i]) * f
+            }
+            Curve::Para(ty, p) => {
+                let (g, a, b, c, d, e, f) = (p[0], p[1], p[2], p[3], p[4], p[5], p[6]);
+                let v = match ty {
+                    0 => x.powf(g),
+                    1 => {
+                        if x >= -b / a {
+                            (a * x + b).max(0.0).powf(g)
+                        } else {
+                            0.0
+                        }
+                    }
+                    2 => {
+                        if x >= -b / a {
+                            (a * x + b).max(0.0).powf(g) + c
+                        } else {
+                            c
+                        }
+                    }
+                    3 => {
+                        if x >= d {
+                            (a * x + b).max(0.0).powf(g)
+                        } else {
+                            c * x
+                        }
+                    }
+                    _ => {
+                        if x >= d {
+                            (a * x + b).max(0.0).powf(g) + e
+                        } else {
+                            c * x + f
+                        }
+                    }
+                };
+                v.clamp(0.0, 1.0)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Lut {
+    a_curves: Vec<Curve>,
+    grid: Vec<usize>,
+    clut: Vec<f32>,
+    out_n: usize,
+    m_curves: Vec<Curve>,
+    matrix: Option<[f32; 12]>,
+    b_curves: Vec<Curve>,
+    /// PCS encoding of the output: 0 XYZ, 1 Lab legacy 16-bit, 2 Lab v4/8-bit.
+    pcs: u8,
+}
+
+#[derive(Debug, Clone)]
+enum Kind {
+    MatrixTrc { trc: [Curve; 3], m: [[f32; 3]; 3] },
+    GrayTrc(Curve),
+    Lut(Lut),
+}
+
+#[derive(Debug, Clone)]
+pub struct IccProfile {
+    pub n: usize,
+    pub space: [u8; 4],
+    kind: Kind,
+    /// Black point (D50 XYZ) for black point compensation.
+    bp: [f32; 3],
+}
+
+fn be16(d: &[u8], p: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([*d.get(p)?, *d.get(p + 1)?]))
+}
+
+fn be32(d: &[u8], p: usize) -> Option<u32> {
+    Some(u32::from_be_bytes([*d.get(p)?, *d.get(p + 1)?, *d.get(p + 2)?, *d.get(p + 3)?]))
+}
+
+fn s15(d: &[u8], p: usize) -> Option<f32> {
+    Some(be32(d, p)? as i32 as f32 / 65536.0)
+}
+
+/// Parses a curv/para element at `p`; returns the curve and its byte size.
+fn parse_curve(d: &[u8], p: usize) -> Option<(Curve, usize)> {
+    let sig = d.get(p..p + 4)?;
+    match sig {
+        b"curv" => {
+            let n = be32(d, p + 8)? as usize;
+            if n > 1 << 16 {
+                return None;
+            }
+            let c = match n {
+                0 => Curve::Identity,
+                1 => Curve::Gamma(be16(d, p + 12)? as f32 / 256.0),
+                _ => Curve::Table((0..n).map(|i| be16(d, p + 12 + 2 * i).map(|v| v as f32 / 65535.0)).collect::<Option<Vec<_>>>()?),
+            };
+            Some((c, 12 + 2 * n))
+        }
+        b"para" => {
+            let ty = be16(d, p + 8)?;
+            let np = match ty {
+                0 => 1,
+                1 => 3,
+                2 => 4,
+                3 => 5,
+                4 => 7,
+                _ => return None,
+            };
+            let mut v = [1f32, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            for i in 0..np {
+                v[i] = s15(d, p + 12 + 4 * i)?;
+            }
+            Some((Curve::Para(ty, v), 12 + 4 * np))
+        }
+        _ => None,
+    }
+}
+
+fn parse_curves(d: &[u8], mut p: usize, n: usize) -> Option<Vec<Curve>> {
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (c, sz) = parse_curve(d, p)?;
+        v.push(c);
+        p += sz.div_ceil(4) * 4;
+    }
+    Some(v)
+}
+
+fn parse_lut(d: &[u8], pcs_lab: bool) -> Option<Lut> {
+    let sig = d.get(0..4)?;
+    let inn = *d.get(8)? as usize;
+    let outn = *d.get(9)? as usize;
+    if inn == 0 || inn > 8 || outn == 0 || outn > 8 {
+        return None;
+    }
+    match sig {
+        b"mft1" | b"mft2" => {
+            let g = *d.get(10)? as usize;
+            if g < 2 {
+                return None;
+            }
+            let wide = sig == b"mft2";
+            let (in_entries, out_entries, mut p) = if wide { (be16(d, 48)? as usize, be16(d, 50)? as usize, 52) } else { (256, 256, 48) };
+            let bytes = if wide { 2 } else { 1 };
+            let maxv = if wide { 65535.0 } else { 255.0 };
+            let read = |p: usize| -> Option<f32> { Some(if wide { be16(d, p)? as f32 } else { *d.get(p)? as f32 } / maxv) };
+            let mut a_curves = Vec::new();
+            for _ in 0..inn {
+                let t = (0..in_entries).map(|i| read(p + i * bytes)).collect::<Option<Vec<_>>>()?;
+                p += in_entries * bytes;
+                a_curves.push(Curve::Table(t));
+            }
+            let cells = g.checked_pow(inn as u32)?;
+            if cells * outn > 1 << 22 {
+                return None;
+            }
+            let clut = (0..cells * outn).map(|i| read(p + i * bytes)).collect::<Option<Vec<_>>>()?;
+            p += cells * outn * bytes;
+            let mut b_curves = Vec::new();
+            for _ in 0..outn {
+                let t = (0..out_entries).map(|i| read(p + i * bytes)).collect::<Option<Vec<_>>>()?;
+                p += out_entries * bytes;
+                b_curves.push(Curve::Table(t));
+            }
+            Some(Lut {
+                a_curves,
+                grid: vec![g; inn],
+                clut,
+                out_n: outn,
+                m_curves: vec![],
+                matrix: None,
+                b_curves,
+                pcs: if !pcs_lab {
+                    0
+                } else if wide {
+                    1
+                } else {
+                    2
+                },
+            })
+        }
+        b"mAB " => {
+            let off_b = be32(d, 12)? as usize;
+            let off_m = be32(d, 16)? as usize;
+            let off_c = be32(d, 24)? as usize;
+            let off_m2 = be32(d, 20)? as usize;
+            let off_a = be32(d, 28)? as usize;
+            let b_curves = if off_b > 0 { parse_curves(d, off_b, outn)? } else { vec![] };
+            let m_curves = if off_m2 > 0 { parse_curves(d, off_m2, outn)? } else { vec![] };
+            let matrix = if off_m > 0 {
+                let mut m = [0f32; 12];
+                for (i, v) in m.iter_mut().enumerate() {
+                    *v = s15(d, off_m + 4 * i)?;
+                }
+                Some(m)
+            } else {
+                None
+            };
+            let a_curves = if off_a > 0 { parse_curves(d, off_a, inn)? } else { vec![] };
+            let (grid, clut) = if off_c > 0 {
+                let grid: Vec<usize> = (0..inn).map(|i| *d.get(off_c + i).unwrap_or(&2) as usize).collect();
+                let prec = *d.get(off_c + 16)? as usize;
+                let cells: usize = grid.iter().product();
+                if cells * outn > 1 << 22 || grid.iter().any(|&g| g < 2) {
+                    return None;
+                }
+                let base = off_c + 20;
+                let clut = (0..cells * outn)
+                    .map(|i| if prec == 2 { be16(d, base + 2 * i).map(|v| v as f32 / 65535.0) } else { d.get(base + i).map(|&v| v as f32 / 255.0) })
+                    .collect::<Option<Vec<_>>>()?;
+                (grid, clut)
+            } else {
+                (vec![], vec![])
+            };
+            Some(Lut { a_curves, grid, clut, out_n: outn, m_curves, matrix, b_curves, pcs: if pcs_lab { 2 } else { 0 } })
+        }
+        _ => None,
+    }
+}
+
+impl Lut {
+    /// Evaluates to D50 XYZ (PCS).
+    fn eval(&self, input: &[f32]) -> [f32; 3] {
+        let n = input.len().min(8);
+        let mut x = [0f32; 8];
+        for i in 0..n {
+            x[i] = match self.a_curves.get(i) {
+                Some(c) => c.eval(input[i]),
+                None => input[i].clamp(0.0, 1.0),
+            };
+        }
+        let mut y = [0f32; 8];
+        if self.clut.is_empty() {
+            y[..n.min(self.out_n)].copy_from_slice(&x[..n.min(self.out_n)]);
+        } else {
+            // Multilinear interpolation over 2^n corners.
+            let mut base = [0usize; 8];
+            let mut frac = [0f32; 8];
+            let mut strides = [0usize; 8];
+            let mut s = self.out_n;
+            for i in (0..n).rev() {
+                strides[i] = s;
+                s *= self.grid[i];
+            }
+            for i in 0..n {
+                let p = x[i] * (self.grid[i] - 1) as f32;
+                let b = (p as usize).min(self.grid[i] - 2);
+                base[i] = b;
+                frac[i] = p - b as f32;
+            }
+            for corner in 0..(1usize << n) {
+                let mut w = 1f32;
+                let mut idx = 0usize;
+                for i in 0..n {
+                    let hi = corner >> i & 1 == 1;
+                    w *= if hi { frac[i] } else { 1.0 - frac[i] };
+                    idx += (base[i] + hi as usize) * strides[i];
+                }
+                if w == 0.0 {
+                    continue;
+                }
+                for o in 0..self.out_n.min(8) {
+                    y[o] += w * self.clut.get(idx + o).copied().unwrap_or(0.0);
+                }
+            }
+        }
+        for (i, c) in self.m_curves.iter().enumerate().take(3) {
+            y[i] = c.eval(y[i]);
+        }
+        if let Some(m) = &self.matrix {
+            let (a, b, c) = (y[0], y[1], y[2]);
+            y[0] = m[0] * a + m[1] * b + m[2] * c + m[9];
+            y[1] = m[3] * a + m[4] * b + m[5] * c + m[10];
+            y[2] = m[6] * a + m[7] * b + m[8] * c + m[11];
+        }
+        for (i, c) in self.b_curves.iter().enumerate().take(3) {
+            y[i] = c.eval(y[i]);
+        }
+        match self.pcs {
+            0 => {
+                let k = 65535.0 / 32768.0;
+                [y[0] * k, y[1] * k, y[2] * k]
+            }
+            1 => {
+                let l = y[0] * 65535.0 / 65280.0 * 100.0;
+                let a = y[1] * 65535.0 / 256.0 - 128.0;
+                let b = y[2] * 65535.0 / 256.0 - 128.0;
+                lab_to_xyz(l, a, b)
+            }
+            _ => lab_to_xyz(y[0] * 100.0, y[1] * 255.0 - 128.0, y[2] * 255.0 - 128.0),
+        }
+    }
+}
+
+/// D50 XYZ (PCS) to gamma-encoded sRGB, Bradford-adapted to D65.
+fn xyz_to_srgb(x: f32, y: f32, z: f32) -> [f32; 3] {
+    let r = 3.133_856 * x - 1.616_866_7 * y - 0.490_614_6 * z;
+    let g = -0.978_768_4 * x + 1.916_141_5 * y + 0.033_454 * z;
+    let b = 0.071_945_3 * x - 0.228_991_4 * y + 1.405_242_7 * z;
+    [gamma(r), gamma(g), gamma(b)]
+}
+
+fn gamma(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.003_130_8 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn lab_to_xyz(l: f32, a: f32, b: f32) -> [f32; 3] {
+    let fy = (l + 16.0) / 116.0;
+    let fx = fy + a / 500.0;
+    let fz = fy - b / 200.0;
+    let f = |t: f32| if t > 6.0 / 29.0 { t * t * t } else { 108.0 / 841.0 * (t - 4.0 / 29.0) };
+    [0.9642 * f(fx), f(fy), 0.8249 * f(fz)]
+}
+
+const D50: [f32; 3] = [0.9642, 1.0, 0.8249];
+
+/// Black point compensation: maps the profile's black point to zero while
+/// keeping the white point (linear scaling in XYZ, per component).
+fn bpc(xyz: [f32; 3], bp: &[f32; 3]) -> [f32; 3] {
+    let mut o = [0f32; 3];
+    for i in 0..3 {
+        let span = D50[i] - bp[i];
+        o[i] = if span > 1e-6 { (xyz[i] - bp[i]) * D50[i] / span } else { xyz[i] };
+    }
+    o
+}
+
+impl IccProfile {
+    pub fn parse(d: &[u8]) -> Option<IccProfile> {
+        if d.len() < 132 || &d[36..40] != b"acsp" {
+            return None;
+        }
+        let mut space = [0u8; 4];
+        space.copy_from_slice(&d[16..20]);
+        let pcs_lab = &d[20..24] == b"Lab ";
+        let n = match &space {
+            b"GRAY" => 1,
+            b"RGB " | b"Lab " | b"XYZ " | b"YCbr" | b"Yxy " | b"HSV " | b"HLS " | b"CMY " | b"Luv " => 3,
+            b"CMYK" => 4,
+            s if s[1..] == *b"CLR" => (s[0] as char).to_digit(16)? as usize,
+            _ => return None,
+        };
+        let count = be32(d, 128)? as usize;
+        if count > 1000 {
+            return None;
+        }
+        let mut tags: Vec<([u8; 4], usize, usize)> = Vec::new();
+        for i in 0..count {
+            let p = 132 + 12 * i;
+            let sig: [u8; 4] = d.get(p..p + 4)?.try_into().ok()?;
+            let off = be32(d, p + 4)? as usize;
+            let sz = be32(d, p + 8)? as usize;
+            if off.checked_add(sz)? <= d.len() {
+                tags.push((sig, off, sz));
+            }
+        }
+        let tag = |s: &[u8; 4]| tags.iter().find(|t| &t.0 == s).map(|t| &d[t.1..t.1 + t.2]);
+        // Prefer LUT-based A2B (perceptual, then relative colorimetric).
+        let order: [&[u8; 4]; 2] = if std::env::var("MUCRAFT_ICC_PERCEPTUAL").is_ok() { [b"A2B0", b"A2B1"] } else { [b"A2B1", b"A2B0"] };
+        for t in order {
+            if let Some(td) = tag(t) {
+                if let Some(l) = parse_lut(td, pcs_lab) {
+                    if l.a_curves.len() == n || l.a_curves.is_empty() {
+                        let mut p = IccProfile { n, space, kind: Kind::Lut(l), bp: [0.0; 3] };
+                        // Output-class profiles (CMYK etc.): darkest colour = full ink.
+                        if n >= 3 && &space != b"RGB " && &space != b"Lab " && &space != b"XYZ " {
+                            let full = [1f32; 8];
+                            let bp = p.eval_xyz(&full[..n]);
+                            if bp[1] > 0.0 && bp[1] < 0.5 {
+                                p.bp = bp;
+                            }
+                        }
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        if n == 1 {
+            let c = parse_curve(tag(b"kTRC")?, 0)?.0;
+            return Some(IccProfile { n, space, kind: Kind::GrayTrc(c), bp: [0.0; 3] });
+        }
+        if &space == b"RGB " {
+            let xyz = |s: &[u8; 4]| -> Option<[f32; 3]> {
+                let t = tag(s)?;
+                Some([s15(t, 8)?, s15(t, 12)?, s15(t, 16)?])
+            };
+            let (r, g, b) = (xyz(b"rXYZ")?, xyz(b"gXYZ")?, xyz(b"bXYZ")?);
+            let trc = [parse_curve(tag(b"rTRC")?, 0)?.0, parse_curve(tag(b"gTRC")?, 0)?.0, parse_curve(tag(b"bTRC")?, 0)?.0];
+            let m = [[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]];
+            return Some(IccProfile { n, space, kind: Kind::MatrixTrc { trc, m }, bp: [0.0; 3] });
+        }
+        None
+    }
+
+    /// Device components (0..1) to D50 XYZ.
+    fn eval_xyz(&self, c: &[f32]) -> [f32; 3] {
+        let g = |i: usize| c.get(i).copied().unwrap_or(0.0);
+        match &self.kind {
+            Kind::GrayTrc(curve) => {
+                let y = curve.eval(g(0));
+                [0.9642 * y, y, 0.8249 * y]
+            }
+            Kind::MatrixTrc { trc, m } => {
+                let lin = [trc[0].eval(g(0)), trc[1].eval(g(1)), trc[2].eval(g(2))];
+                [
+                    m[0][0] * lin[0] + m[0][1] * lin[1] + m[0][2] * lin[2],
+                    m[1][0] * lin[0] + m[1][1] * lin[1] + m[1][2] * lin[2],
+                    m[2][0] * lin[0] + m[2][1] * lin[1] + m[2][2] * lin[2],
+                ]
+            }
+            Kind::Lut(l) => {
+                let mut v = [0f32; 8];
+                for i in 0..self.n.min(8) {
+                    v[i] = g(i).clamp(0.0, 1.0);
+                }
+                l.eval(&v[..self.n.min(8)])
+            }
+        }
+    }
+
+    /// Exact (unsampled) device-to-sRGB evaluation; inputs in 0..1.
+    /// Uses relative colorimetric intent with black point compensation.
+    pub fn eval(&self, c: &[f32]) -> [f32; 3] {
+        let xyz = self.eval_xyz(c);
+        let xyz = if self.bp[1] > 0.0 { bpc(xyz, &self.bp) } else { xyz };
+        xyz_to_srgb(xyz[0], xyz[1], xyz[2])
+    }
+}
+
+/// A profile sampled on a regular grid for fast conversion.
+#[derive(Debug)]
+pub struct IccTransform {
+    pub n: usize,
+    grid: usize,
+    /// sRGB values (0..1) per grid node.
+    samples: Vec<[f32; 3]>,
+    profile: IccProfile,
+}
+
+impl IccTransform {
+    pub fn new(profile: IccProfile) -> Option<Arc<IccTransform>> {
+        let n = profile.n;
+        let grid = match n {
+            1 => 256usize,
+            2 | 3 => 33,
+            4 => 17,
+            _ => 0,
+        };
+        let mut samples = Vec::new();
+        if grid > 0 {
+            let total = grid.pow(n as u32);
+            samples.reserve(total);
+            let mut c = [0f32; 8];
+            for i in 0..total {
+                let mut r = i;
+                for k in (0..n).rev() {
+                    c[k] = (r % grid) as f32 / (grid - 1) as f32;
+                    r /= grid;
+                }
+                samples.push(profile.eval(&c[..n]));
+            }
+        }
+        Some(Arc::new(IccTransform { n, grid, samples, profile }))
+    }
+
+    pub fn from_bytes(d: &[u8]) -> Option<Arc<IccTransform>> {
+        IccTransform::new(IccProfile::parse(d)?)
+    }
+
+    /// Device components (0..1) to sRGB (0..1).
+    pub fn to_rgb(&self, c: &[f32]) -> [f32; 3] {
+        let n = self.n;
+        if self.samples.is_empty() {
+            return self.profile.eval(c);
+        }
+        let g = self.grid;
+        let mut base = [0usize; 4];
+        let mut frac = [0f32; 4];
+        for i in 0..n {
+            let p = c.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0) * (g - 1) as f32;
+            let b = (p as usize).min(g - 2);
+            base[i] = b;
+            frac[i] = p - b as f32;
+        }
+        let mut out = [0f32; 3];
+        for corner in 0..(1usize << n) {
+            let mut w = 1f32;
+            let mut idx = 0usize;
+            for i in 0..n {
+                let hi = corner >> i & 1 == 1;
+                w *= if hi { frac[i] } else { 1.0 - frac[i] };
+                idx = idx * g + base[i] + hi as usize;
+            }
+            if w == 0.0 {
+                continue;
+            }
+            let s = self.samples[idx];
+            out[0] += w * s[0];
+            out[1] += w * s[1];
+            out[2] += w * s[2];
+        }
+        out
+    }
+
+    pub fn to_rgb8(&self, c: &[u8]) -> [u8; 3] {
+        let mut f = [0f32; 4];
+        for i in 0..self.n.min(4) {
+            f[i] = c[i] as f32 / 255.0;
+        }
+        let v = self.to_rgb(&f[..self.n.min(4)]);
+        [(v[0] * 255.0 + 0.5) as u8, (v[1] * 255.0 + 0.5) as u8, (v[2] * 255.0 + 0.5) as u8]
+    }
+}
+
+/// Default profile for DeviceCMYK: `$MUCRAFT_CMYK_ICC`, else a system
+/// profile (Ghostscript/colord) if installed, else none (approximation).
+pub fn default_cmyk() -> Option<&'static Arc<IccTransform>> {
+    static P: OnceLock<Option<Arc<IccTransform>>> = OnceLock::new();
+    P.get_or_init(|| {
+        let mut paths: Vec<String> = Vec::new();
+        if let Ok(p) = std::env::var("MUCRAFT_CMYK_ICC") {
+            if p.is_empty() || p == "none" {
+                return None;
+            }
+            paths.push(p);
+        }
+        paths.extend(
+            [
+                "/usr/share/color/icc/ghostscript/default_cmyk.icc",
+                "/usr/share/ghostscript/iccprofiles/default_cmyk.icc",
+                "/usr/share/color/icc/colord/FOGRA39L_coated.icc",
+                "/usr/share/color/icc/colord/FOGRA27L_coated.icc",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+        for p in paths {
+            if let Ok(d) = std::fs::read(&p) {
+                if let Some(t) = IccTransform::from_bytes(&d) {
+                    if t.n == 4 {
+                        return Some(t);
+                    }
+                }
+            }
+        }
+        None
+    })
+    .as_ref()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn srgb_profile_is_near_identity() {
+        let Ok(d) = std::fs::read("/usr/share/color/icc/ghostscript/srgb.icc") else { return };
+        let t = IccTransform::from_bytes(&d).unwrap();
+        for c in [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.5, 0.2, 0.9], [1.0, 0.0, 0.0]] {
+            let v = t.to_rgb(&c);
+            for k in 0..3 {
+                assert!((v[k] - c[k]).abs() < 0.02, "{c:?} -> {v:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cmyk_profile_basics() {
+        let Ok(d) = std::fs::read("/usr/share/color/icc/ghostscript/default_cmyk.icc") else { return };
+        let t = IccTransform::from_bytes(&d).unwrap();
+        let white = t.to_rgb8(&[0, 0, 0, 0]);
+        let black = t.to_rgb8(&[0, 0, 0, 255]);
+        let cyan = t.to_rgb8(&[255, 0, 0, 0]);
+        assert!(white.iter().all(|&v| v > 240), "{white:?}");
+        assert!(black.iter().all(|&v| v < 60), "{black:?}");
+        assert!(cyan[0] < 60 && cyan[2] > 180, "{cyan:?}");
+    }
+}

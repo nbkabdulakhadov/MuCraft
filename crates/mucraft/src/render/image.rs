@@ -275,6 +275,12 @@ impl Image {
                     rgb[i * 3..i * 3 + 3].copy_from_slice(&c);
                 }
             }
+            (ColorSpace::Icc { t, .. }, true) => {
+                for i in 0..npix {
+                    let c = t.to_rgb8(&s[i * ncomp..i * ncomp + ncomp]);
+                    rgb[i * 3..i * 3 + 3].copy_from_slice(&c);
+                }
+            }
             _ => {
                 // General: per pixel with memoisation.
                 let mut memo: HashMap<[u8; 8], [u8; 3]> = HashMap::new();

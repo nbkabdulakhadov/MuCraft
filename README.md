@@ -44,7 +44,7 @@ The library has **no dependencies** beyond `std`.
 - Tiling patterns (coloured and uncoloured) and shading patterns.
 - Transparency: constant alpha, all 16 blend modes, transparency groups, and luminosity and alpha soft masks with transfer functions.
 - Optional content (OCGs/OCMDs), annotation appearance streams and inline images.
-- CMYK-to-RGB conversion uses a SWOP-like approximation, since no ICC engine is included.
+- ICC colour management: matrix/TRC, gray TRC and LUT profiles (mft1, mft2, mAB) with XYZ or Lab connection spaces, relative colorimetric intent with black point compensation. Embedded ICCBased profiles are honoured. DeviceCMYK uses `$MUCRAFT_CMYK_ICC` or an installed system CMYK profile (Ghostscript/colord); without one, a SWOP-like approximation is used.
 
 **Text extraction**
 - A device that collects characters with their positions and Unicode values.
@@ -127,7 +127,7 @@ A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousand
 - Other document formats MuPDF supports: XPS, EPUB/FB2/HTML, CBZ, SVG, and image-as-document.
 - PDF writing: clean, merge, linearize, edit, and filling forms.
 - JavaScript, digital signatures and redaction.
-- ICC colour management, overprint simulation, and exact non-isolated/knockout group semantics.
+- Overprint simulation, output intents, and exact non-isolated/knockout group semantics.
 - A CJK fallback for non-embedded CID fonts that have no ToUnicode map.
 - SIMD-optimised JPEG and JPEG 2000 decoding. The JPEG decoder is about 2× slower than libjpeg-turbo, and the JPEG 2000 decoder about 2–3× slower than OpenJPEG.
 
