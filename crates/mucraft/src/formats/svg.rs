@@ -1,16 +1,21 @@
 //! SVG 1.1 static rendering: shapes, paths (with arcs), transforms,
 //! presentation attributes and simple CSS, linear/radial gradients,
-//! `use`/`defs`/`symbol`, clip paths, group opacity, text and embedded
-//! (data URI) images.
+//! patterns, markers, `use`/`defs`/`symbol`, clip paths, masks, filter
+//! effects (see `svg_filter`), group opacity, text and embedded (data URI)
+//! images.
 
 use super::xml::{self, Element, Node};
 use super::{system_font, PagedDocument, TextFont};
 use crate::error::{Error, Result};
 use crate::geom::{Matrix, Point, Rect};
-use crate::raster::path::Path;
+use crate::raster::path::{Path, Verb};
 use crate::raster::pixmap::BlendMode;
 use crate::raster::stroke::{LineCap, LineJoin, StrokeState};
+use crate::geom::IRect;
+use crate::raster::pixmap::Pixmap;
 use crate::render::device::{Device, Paint as DPaint, PaintState};
+use crate::render::draw::DrawDevice;
+use crate::render::image::Image;
 use crate::render::shading::{ShadeKind, Shading};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -527,6 +532,7 @@ struct Style {
     italic: bool,
     anchor: u8,
     visible: bool,
+    markers: [Option<String>; 3],
 }
 
 impl Default for Style {
@@ -545,6 +551,7 @@ impl Default for Style {
             italic: false,
             anchor: 0,
             visible: true,
+            markers: [None, None, None],
         }
     }
 }
@@ -554,6 +561,48 @@ struct Ctx<'a> {
     fonts: HashMap<(String, bool, bool), Option<Arc<TextFont>>>,
     depth: u32,
     vp: (f32, f32),
+    /// Render the next element without its filter (it is being filtered).
+    skip_filter: bool,
+}
+
+/// The id in a `url(#id)` reference.
+fn url_id(v: &str) -> Option<String> {
+    let v = v.trim();
+    let inner = v.strip_prefix("url(")?.trim_end_matches(')').trim().trim_matches(|c| c == '\'' || c == '"');
+    Some(inner.trim_start_matches('#').to_string())
+}
+
+/// The transform mapping a viewBox onto a `w` x `h` viewport.
+fn viewbox_transform(vb: &[f32], par: &str, w: f32, h: f32) -> Matrix {
+    if vb.len() != 4 || vb[2] <= 0.0 || vb[3] <= 0.0 {
+        return Matrix::IDENTITY;
+    }
+    let (sx, sy) = (w / vb[2], h / vb[3]);
+    let par = par.trim();
+    if par.starts_with("none") {
+        return Matrix::translate(-vb[0], -vb[1]).concat(&Matrix::scale(sx, sy));
+    }
+    let s = if par.contains("slice") { sx.max(sy) } else { sx.min(sy) };
+    let ax = if par.contains("xMin") { 0.0 } else if par.contains("xMax") { 1.0 } else { 0.5 };
+    let ay = if par.contains("YMin") { 0.0 } else if par.contains("YMax") { 1.0 } else { 0.5 };
+    let tx = (w - vb[2] * s) * ax;
+    let ty = (h - vb[3] * s) * ay;
+    Matrix::translate(-vb[0], -vb[1]).concat(&Matrix::scale(s, s)).concat(&Matrix::translate(tx, ty))
+}
+
+/// A region attribute: a fraction/percentage of `of` from `origin` in
+/// bounding-box units, else a user-space length.
+fn region_val(v: Option<&str>, bbox_units: bool, default: f32, of: f32, origin: f32, vp: f32) -> f32 {
+    let Some(v) = v.map(|v| v.trim()) else { return if bbox_units { origin + default * of } else { default * vp } };
+    if let Some(p) = v.strip_suffix('%') {
+        let f = p.trim().parse::<f32>().unwrap_or(default * 100.0) / 100.0;
+        return if bbox_units { origin + f * of } else { f * vp };
+    }
+    if bbox_units {
+        origin + v.parse::<f32>().unwrap_or(default) * of
+    } else {
+        parse_len(v, 16.0, vp).unwrap_or(default * vp)
+    }
 }
 
 impl SvgDocument {
@@ -697,6 +746,13 @@ impl SvgDocument {
                         _ => 0,
                     }
                 }
+                "marker" => {
+                    let id = url_id(v);
+                    s.markers = [id.clone(), id.clone(), id];
+                }
+                "marker-start" => s.markers[0] = url_id(v),
+                "marker-mid" => s.markers[1] = url_id(v),
+                "marker-end" => s.markers[2] = url_id(v),
                 "display" if v == "none" => s.visible = false,
                 "visibility" => s.visible = v != "hidden" && v != "collapse",
                 _ => {}
@@ -862,7 +918,11 @@ impl SvgDocument {
         match &s.fill {
             Fill::Color(c) => ctx.dev.fill_path(path, s.even_odd, ctm, &PaintState { paint: DPaint::Solid(*c), alpha: s.fill_opacity * opacity, blend: BlendMode::Normal }),
             Fill::Url(id) => {
-                if let Some((sh, gm)) = self.gradient(id, bb, opacity) {
+                if let Some(pe) = self.ids.get(id).filter(|p| p.tag() == "pattern") {
+                    ctx.dev.clip_path(path, s.even_odd, ctm);
+                    self.pattern(ctx, pe, bb, ctm, s.fill_opacity * opacity);
+                    ctx.dev.pop_clip();
+                } else if let Some((sh, gm)) = self.gradient(id, bb, opacity) {
                     ctx.dev.clip_path(path, s.even_odd, ctm);
                     ctx.dev.fill_shade(&sh, &gm.concat(ctm), s.fill_opacity * opacity, BlendMode::Normal);
                     ctx.dev.pop_clip();
@@ -875,7 +935,11 @@ impl SvgDocument {
             match &s.stroke_paint() {
                 Fill::Color(c) => ctx.dev.stroke_path(path, &st, ctm, &PaintState { paint: DPaint::Solid(*c), alpha: s.stroke_opacity * opacity, blend: BlendMode::Normal }),
                 Fill::Url(id) => {
-                    if let Some((sh, gm)) = self.gradient(id, bb, opacity) {
+                    if let Some(pe) = self.ids.get(id).filter(|p| p.tag() == "pattern") {
+                        ctx.dev.clip_stroke_path(path, &st, ctm);
+                        self.pattern(ctx, pe, bb, ctm, s.stroke_opacity * opacity);
+                        ctx.dev.pop_clip();
+                    } else if let Some((sh, gm)) = self.gradient(id, bb, opacity) {
                         ctx.dev.clip_stroke_path(path, &st, ctm);
                         ctx.dev.fill_shade(&sh, &gm.concat(ctm), s.stroke_opacity * opacity, BlendMode::Normal);
                         ctx.dev.pop_clip();
@@ -953,6 +1017,12 @@ impl SvgDocument {
         if !s.visible {
             return;
         }
+        if std::mem::take(&mut ctx.skip_filter) {
+            // Being rendered into a filter's source image.
+        } else if let Some(fe) = self.prop(e, "filter").and_then(|v| url_id(&v)).and_then(|id| self.ids.get(&id)).filter(|f| f.tag() == "filter") {
+            self.filtered(ctx, e, parent, ctm, fe);
+            return;
+        }
         let mut m = e.attr("transform").map(parse_transform).unwrap_or_default().concat(ctm);
         // Clip path.
         let mut clipped = false;
@@ -971,6 +1041,33 @@ impl SvgDocument {
                 ctx.dev.clip_path(&clip, false, &cm);
                 clipped = true;
             }
+        }
+        // Mask: its luminance (or alpha) becomes a soft clip.
+        let mut masked = false;
+        if let Some(me) = self.prop(e, "mask").and_then(|v| url_id(&v)).and_then(|id| self.ids.get(&id)).filter(|x| x.tag() == "mask") {
+            let bb = self.bbox(ctx, e, &s).unwrap_or(Rect::EMPTY);
+            let units_bbox = me.attr("maskUnits") != Some("userSpaceOnUse");
+            let x = region_val(me.attr("x"), units_bbox, -0.1, bb.width(), bb.x0, ctx.vp.0);
+            let y = region_val(me.attr("y"), units_bbox, -0.1, bb.height(), bb.y0, ctx.vp.1);
+            let w = region_val(me.attr("width"), units_bbox, 1.2, bb.width(), 0.0, ctx.vp.0);
+            let h = region_val(me.attr("height"), units_bbox, 1.2, bb.height(), 0.0, ctx.vp.1);
+            let area = m.transform_rect(&Rect::new(x, y, x + w, y + h)).intersect(&ctx.dev.clip_bounds());
+            let luminosity = self.prop(me, "mask-type").as_deref() != Some("alpha");
+            ctx.dev.begin_softmask(area, luminosity, [0.0, 0.0, 0.0]);
+            let mut r = Path::new();
+            r.rect(x, y, w, h);
+            ctx.dev.clip_path(&r, false, &m);
+            let cm = if me.attr("maskContentUnits") == Some("objectBoundingBox") { Matrix::new(bb.width(), 0.0, 0.0, bb.height(), bb.x0, bb.y0).concat(&m) } else { m };
+            let (ms, _) = self.style(me, &Style::default());
+            let mut sink = String::new();
+            ctx.depth += 1;
+            for c in me.elements() {
+                self.element(ctx, c, &ms, &cm, &mut sink);
+            }
+            ctx.depth -= 1;
+            ctx.dev.pop_clip();
+            ctx.dev.end_softmask(None);
+            masked = true;
         }
         let group = opacity < 0.999 && matches!(tag, "g" | "svg" | "use") && !e.children.is_empty();
         if group {
@@ -1026,6 +1123,9 @@ impl SvgDocument {
             _ => {
                 if let Some(p) = self.shape(e, &s, ctx.vp) {
                     self.paint(ctx, &p, &s, &m, child_opacity);
+                    if matches!(tag, "path" | "line" | "polyline" | "polygon") && s.markers.iter().any(|m| m.is_some()) {
+                        self.markers(ctx, &p, &s, &m);
+                    }
                 }
             }
         }
@@ -1033,9 +1133,349 @@ impl SvgDocument {
         if group {
             ctx.dev.end_group();
         }
+        if masked {
+            ctx.dev.pop_clip();
+        }
         if clipped {
             ctx.dev.pop_clip();
         }
+    }
+}
+
+impl SvgDocument {
+    /// A property from CSS, `style` or the attribute (non-inherited ones).
+    fn prop(&self, e: &Element, name: &str) -> Option<String> {
+        if let Some(st) = e.attr("style") {
+            if let Some((_, v)) = parse_decls(st).into_iter().rev().find(|(k, _)| k == name) {
+                return Some(v);
+            }
+        }
+        for (sel, d) in self.css.iter().rev() {
+            if self.matches(sel, e) {
+                if let Some((_, v)) = d.iter().rev().find(|(k, _)| k == name) {
+                    return Some(v.clone());
+                }
+            }
+        }
+        e.attr(name).map(|v| v.to_string())
+    }
+
+    /// Bounding box of an element's geometry in its own user space (after
+    /// its `transform`), without stroke.
+    fn bbox(&self, ctx: &mut Ctx<'_>, e: &Element, s: &Style) -> Option<Rect> {
+        if ctx.depth > 64 {
+            return None;
+        }
+        let local = match e.tag() {
+            "g" | "svg" | "a" | "switch" => {
+                let mut r: Option<Rect> = None;
+                ctx.depth += 1;
+                for c in e.elements() {
+                    let (cs, _) = self.style(c, s);
+                    if !cs.visible {
+                        continue;
+                    }
+                    if let Some(b) = self.bbox(ctx, c, &cs) {
+                        let t = c.attr("transform").map(parse_transform).unwrap_or_default();
+                        let b = t.transform_rect(&b);
+                        r = Some(r.map(|x| x.union(&b)).unwrap_or(b));
+                    }
+                }
+                ctx.depth -= 1;
+                r
+            }
+            "use" => {
+                let href = e.attr("href").unwrap_or("").trim_start_matches('#');
+                let t = self.ids.get(href)?;
+                ctx.depth += 1;
+                let b = self.bbox(ctx, t, s);
+                ctx.depth -= 1;
+                let (x, y) = (self.len(e, "x", s, ctx.vp.0), self.len(e, "y", s, ctx.vp.1));
+                b.map(|b| Matrix::translate(x, y).transform_rect(&b))
+            }
+            "text" => {
+                let font = self.font(ctx, s)?;
+                let x = e.attr("x").and_then(|v| numbers(v).first().copied()).unwrap_or(0.0);
+                let y = e.attr("y").and_then(|v| numbers(v).first().copied()).unwrap_or(0.0);
+                let t = e.text();
+                let w = font.measure(t.split_whitespace().collect::<Vec<_>>().join(" ").as_str(), s.font_size);
+                let x0 = match s.anchor {
+                    1 => x - w / 2.0,
+                    2 => x - w,
+                    _ => x,
+                };
+                Some(Rect::new(x0, y - s.font_size * 0.8, x0 + w, y + s.font_size * 0.2))
+            }
+            "image" => {
+                let (x, y) = (self.len(e, "x", s, ctx.vp.0), self.len(e, "y", s, ctx.vp.1));
+                let (w, h) = (self.len(e, "width", s, ctx.vp.0), self.len(e, "height", s, ctx.vp.1));
+                Some(Rect::new(x, y, x + w, y + h))
+            }
+            _ => self.shape(e, s, ctx.vp).map(|p| p.bounds()),
+        }?;
+        if local.is_empty() && local.width() == 0.0 && local.height() == 0.0 {
+            return None;
+        }
+        Some(local)
+    }
+
+    /// An attribute of a pattern, following `href` inheritance.
+    fn pattern_attr<'e>(&'e self, pe: &'e Element, name: &str) -> Option<&'e str> {
+        let mut cur = pe;
+        for _ in 0..8 {
+            if let Some(v) = cur.attr(name) {
+                return Some(v);
+            }
+            cur = self.ids.get(cur.attr("href")?.trim_start_matches('#'))?;
+        }
+        None
+    }
+
+    /// Tiles a pattern over the current clip (`bb`: the painted shape's
+    /// bounds in user space, `ctm`: user space to device).
+    fn pattern(&self, ctx: &mut Ctx<'_>, pe: &Element, bb: Rect, ctm: &Matrix, alpha: f32) {
+        if ctx.depth > 16 || alpha <= 0.0 {
+            return;
+        }
+        let units_bbox = self.pattern_attr(pe, "patternUnits") != Some("userSpaceOnUse");
+        let content_bbox = self.pattern_attr(pe, "patternContentUnits") == Some("objectBoundingBox");
+        let x = region_val(self.pattern_attr(pe, "x"), units_bbox, 0.0, bb.width(), bb.x0, ctx.vp.0);
+        let y = region_val(self.pattern_attr(pe, "y"), units_bbox, 0.0, bb.height(), bb.y0, ctx.vp.1);
+        let w = region_val(self.pattern_attr(pe, "width"), units_bbox, 0.0, bb.width(), 0.0, ctx.vp.0);
+        let h = region_val(self.pattern_attr(pe, "height"), units_bbox, 0.0, bb.height(), 0.0, ctx.vp.1);
+        if w <= 0.0 || h <= 0.0 || !w.is_finite() || !h.is_finite() {
+            return;
+        }
+        let pt = self.pattern_attr(pe, "patternTransform").map(parse_transform).unwrap_or_default();
+        let pm = pt.concat(ctm);
+        let content = match self.pattern_attr(pe, "viewBox").map(numbers) {
+            Some(vb) if vb.len() == 4 => viewbox_transform(&vb, self.pattern_attr(pe, "preserveAspectRatio").unwrap_or("xMidYMid meet"), w, h),
+            _ if content_bbox => Matrix::scale(bb.width(), bb.height()),
+            _ => Matrix::IDENTITY,
+        };
+        // Tiles covering the clipped area, in pattern space.
+        let Some(inv) = pm.invert() else { return };
+        let area = ctx.dev.clip_bounds().intersect(&ctm.transform_rect(&bb));
+        if area.is_empty() {
+            return;
+        }
+        let r = inv.transform_rect(&area);
+        let (i0, i1) = (((r.x0 - x) / w).floor() as i64, ((r.x1 - x) / w).ceil() as i64);
+        let (j0, j1) = (((r.y0 - y) / h).floor() as i64, ((r.y1 - y) / h).ceil() as i64);
+        if (i1 - i0 + 1).saturating_mul(j1 - j0 + 1) > 20_000 {
+            return;
+        }
+        // Children come from the first pattern in the href chain that has any.
+        let mut src = pe;
+        for _ in 0..8 {
+            if src.elements().next().is_some() {
+                break;
+            }
+            match src.attr("href").and_then(|h| self.ids.get(h.trim_start_matches('#'))) {
+                Some(n) => src = n,
+                None => break,
+            }
+        }
+        let (ps, _) = self.style(pe, &Style::default());
+        let group = alpha < 0.999;
+        if group {
+            ctx.dev.begin_group(ctx.dev.clip_bounds(), true, false, BlendMode::Normal, alpha);
+        }
+        let mut sink = String::new();
+        ctx.depth += 1;
+        for j in j0..=j1 {
+            for i in i0..=i1 {
+                let tm = Matrix::translate(x + i as f32 * w, y + j as f32 * h).concat(&pm);
+                let mut tile = Path::new();
+                tile.rect(0.0, 0.0, w, h);
+                ctx.dev.clip_path(&tile, false, &tm);
+                let cm = content.concat(&tm);
+                for c in src.elements() {
+                    self.element(ctx, c, &ps, &cm, &mut sink);
+                }
+                ctx.dev.pop_clip();
+            }
+        }
+        ctx.depth -= 1;
+        if group {
+            ctx.dev.end_group();
+        }
+    }
+
+    /// Draws start/mid/end markers at a path's vertices.
+    fn markers(&self, ctx: &mut Ctx<'_>, p: &Path, s: &Style, ctm: &Matrix) {
+        // (point, incoming angle, outgoing angle) per vertex, degrees.
+        let mut verts: Vec<(Point, Option<f32>, Option<f32>)> = Vec::new();
+        let ang = |a: Point, b: Point| -> Option<f32> {
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            (dx.abs() > 1e-6 || dy.abs() > 1e-6).then(|| dy.atan2(dx).to_degrees())
+        };
+        let mut pi = 0;
+        let mut cur = Point::new(0.0, 0.0);
+        let mut start = (Point::new(0.0, 0.0), 0usize);
+        for v in &p.verbs {
+            match v {
+                Verb::Move => {
+                    cur = p.pts[pi];
+                    pi += 1;
+                    start = (cur, verts.len());
+                    verts.push((cur, None, None));
+                }
+                Verb::Line => {
+                    let q = p.pts[pi];
+                    pi += 1;
+                    let a = ang(cur, q);
+                    if let Some(last) = verts.last_mut() {
+                        last.2 = last.2.or(a);
+                    }
+                    verts.push((q, a, None));
+                    cur = q;
+                }
+                Verb::Quad => {
+                    let (c, q) = (p.pts[pi], p.pts[pi + 1]);
+                    pi += 2;
+                    let out = ang(cur, c).or(ang(cur, q));
+                    if let Some(last) = verts.last_mut() {
+                        last.2 = last.2.or(out);
+                    }
+                    verts.push((q, ang(c, q).or(ang(cur, q)), None));
+                    cur = q;
+                }
+                Verb::Cubic => {
+                    let (c1, c2, q) = (p.pts[pi], p.pts[pi + 1], p.pts[pi + 2]);
+                    pi += 3;
+                    let out = ang(cur, c1).or(ang(cur, c2)).or(ang(cur, q));
+                    if let Some(last) = verts.last_mut() {
+                        last.2 = last.2.or(out);
+                    }
+                    verts.push((q, ang(c2, q).or(ang(c1, q)).or(ang(cur, q)), None));
+                    cur = q;
+                }
+                Verb::Close => {
+                    let a = ang(cur, start.0);
+                    if a.is_some() {
+                        if let Some(last) = verts.last_mut() {
+                            last.2 = last.2.or(a);
+                        }
+                        verts.push((start.0, a, None));
+                    }
+                    // The start vertex of a closed subpath is entered by its closing
+                    // segment; the end vertex continues into the first segment.
+                    let first_out = verts.get(start.1).and_then(|v| v.2);
+                    let closing_in = verts.last().and_then(|v| v.1);
+                    if let Some(sv) = verts.get_mut(start.1) {
+                        sv.1 = closing_in;
+                    }
+                    if let Some(last) = verts.last_mut() {
+                        last.2 = last.2.or(first_out);
+                    }
+                    cur = start.0;
+                }
+            }
+        }
+        if verts.is_empty() {
+            return;
+        }
+        let n = verts.len();
+        for (i, (pt, a_in, a_out)) in verts.iter().enumerate() {
+            let which = if i == 0 { 0 } else if i == n - 1 { 2 } else { 1 };
+            let Some(id) = &s.markers[which] else { continue };
+            let Some(me) = self.ids.get(id).filter(|m| m.tag() == "marker") else { continue };
+            let auto = match (a_in, a_out) {
+                (Some(a), Some(b)) => {
+                    let d = ((b - a + 540.0) % 360.0) - 180.0;
+                    a + d / 2.0
+                }
+                (Some(a), None) => *a,
+                (None, Some(b)) => *b,
+                (None, None) => 0.0,
+            };
+            let orient = me.attr("orient").unwrap_or("0");
+            let angle = match orient {
+                "auto" => auto,
+                "auto-start-reverse" => auto + if which == 0 { 180.0 } else { 0.0 },
+                o => o.trim_end_matches("deg").trim().parse().unwrap_or(0.0),
+            };
+            self.marker(ctx, me, *pt, angle, s.stroke.width, ctm);
+        }
+    }
+
+    fn marker(&self, ctx: &mut Ctx<'_>, me: &Element, at: Point, angle: f32, stroke_width: f32, ctm: &Matrix) {
+        if ctx.depth > 32 {
+            return;
+        }
+        let (ms, _) = self.style(me, &Style::default());
+        let mw = me.attr("markerWidth").and_then(|v| parse_len(v, 16.0, ctx.vp.0)).unwrap_or(3.0);
+        let mh = me.attr("markerHeight").and_then(|v| parse_len(v, 16.0, ctx.vp.1)).unwrap_or(3.0);
+        if mw <= 0.0 || mh <= 0.0 {
+            return;
+        }
+        let scale = if me.attr("markerUnits") == Some("userSpaceOnUse") { 1.0 } else { stroke_width };
+        let v = match me.attr("viewBox").map(numbers) {
+            Some(vb) if vb.len() == 4 => viewbox_transform(&vb, me.attr("preserveAspectRatio").unwrap_or("xMidYMid meet"), mw, mh),
+            _ => Matrix::IDENTITY,
+        };
+        let rx = me.attr("refX").and_then(|v| parse_len(v, 16.0, mw)).unwrap_or(0.0);
+        let ry = me.attr("refY").and_then(|v| parse_len(v, 16.0, mh)).unwrap_or(0.0);
+        let (vrx, vry) = v.transform_xy(rx, ry);
+        let base = Matrix::scale(scale, scale).concat(&Matrix::rotate(angle)).concat(&Matrix::translate(at.x, at.y)).concat(ctm);
+        let vp_m = Matrix::translate(-vrx, -vry).concat(&base);
+        let clip = !matches!(self.prop(me, "overflow").as_deref(), Some("visible") | Some("auto"));
+        if clip {
+            let mut r = Path::new();
+            r.rect(0.0, 0.0, mw, mh);
+            ctx.dev.clip_path(&r, false, &vp_m);
+        }
+        let cm = v.concat(&vp_m);
+        let mut sink = String::new();
+        ctx.depth += 1;
+        for c in me.elements() {
+            self.element(ctx, c, &ms, &cm, &mut sink);
+        }
+        ctx.depth -= 1;
+        if clip {
+            ctx.dev.pop_clip();
+        }
+    }
+
+    /// Renders `e` into an offscreen image, runs filter `fe` on it and draws
+    /// the result.
+    fn filtered(&self, ctx: &mut Ctx<'_>, e: &Element, parent: &Style, ctm: &Matrix, fe: &Element) {
+        let (s, _) = self.style(e, parent);
+        let m = e.attr("transform").map(parse_transform).unwrap_or_default().concat(ctm);
+        let bb = self.bbox(ctx, e, &s).unwrap_or(Rect::EMPTY);
+        let units_bbox = fe.attr("filterUnits") != Some("userSpaceOnUse");
+        if units_bbox && (bb.width() <= 0.0 || bb.height() <= 0.0) {
+            return;
+        }
+        let x = region_val(fe.attr("x"), units_bbox, -0.1, bb.width(), bb.x0, ctx.vp.0);
+        let y = region_val(fe.attr("y"), units_bbox, -0.1, bb.height(), bb.y0, ctx.vp.1);
+        let w = region_val(fe.attr("width"), units_bbox, 1.2, bb.width(), 0.0, ctx.vp.0);
+        let h = region_val(fe.attr("height"), units_bbox, 1.2, bb.height(), 0.0, ctx.vp.1);
+        let region = Rect::new(x, y, x + w, y + h);
+        let dev_r = m.transform_rect(&region).intersect(&ctx.dev.clip_bounds());
+        if dev_r.is_empty() || !dev_r.x0.is_finite() || !dev_r.x1.is_finite() {
+            return;
+        }
+        let ir = dev_r.round_out();
+        let (dw, dh) = (ir.width().max(1) as f32, ir.height().max(1) as f32);
+        // Limit the offscreen image to 16 megapixels.
+        let sc = (16_000_000.0 / (dw * dh)).sqrt().min(1.0);
+        let (pw, ph) = ((dw * sc).ceil().max(1.0) as i32, (dh * sc).ceil().max(1.0) as i32);
+        let to_off = Matrix::translate(-ir.x0 as f32, -ir.y0 as f32).concat(&Matrix::scale(sc, sc));
+        let mut dd = DrawDevice::new(Pixmap::new(IRect::new(0, 0, pw, ph), 4, true), None);
+        {
+            let mut c2 = Ctx { dev: &mut dd, fonts: HashMap::new(), depth: ctx.depth + 1, vp: ctx.vp, skip_filter: true };
+            let mut sink = String::new();
+            self.element(&mut c2, e, parent, &ctm.concat(&to_off), &mut sink);
+        }
+        let pix = dd.finish();
+        let src = super::svg_filter::Buf::from_rgba8(pw as usize, ph as usize, &pix.data);
+        let geom = super::svg_filter::FilterGeom { to_px: m.concat(&to_off), bbox: bb, region, primitive_bbox_units: fe.attr("primitiveUnits") == Some("objectBoundingBox") };
+        let out = super::svg_filter::apply(fe, src, &geom);
+        let img = Image { w: pw as u32, h: ph as u32, n: 4, data: Arc::new(out.to_rgba8()), interpolate: true };
+        let im = Matrix::new(dw, 0.0, 0.0, -dh, ir.x0 as f32, ir.y0 as f32 + dh);
+        ctx.dev.fill_image(&img, &im, 1.0, BlendMode::Normal);
     }
 }
 
@@ -1056,7 +1496,7 @@ impl PagedDocument for SvgDocument {
         (self.width, self.height)
     }
     fn run_page(&self, _: usize, dev: &mut dyn Device, ctm: &Matrix) {
-        let mut ctx = Ctx { dev, fonts: HashMap::new(), depth: 0, vp: (self.width, self.height) };
+        let mut ctx = Ctx { dev, fonts: HashMap::new(), depth: 0, vp: (self.width, self.height), skip_filter: false };
         let m = self.view.concat(ctm);
         let mut text = String::new();
         self.element(&mut ctx, &self.root, &Style::default(), &m, &mut text);
@@ -1081,6 +1521,38 @@ impl PagedDocument for SvgDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render(svg: &str) -> crate::raster::pixmap::Pixmap {
+        let d = SvgDocument::parse(svg.as_bytes()).unwrap();
+        let (w, h) = d.page_size(0);
+        let mut dd = DrawDevice::new(Pixmap::filled(IRect::new(0, 0, w as i32, h as i32), 4, true, 255), None);
+        d.run_page(0, &mut dd, &Matrix::IDENTITY);
+        dd.finish()
+    }
+
+    fn px(p: &crate::raster::pixmap::Pixmap, x: i32, y: i32) -> [u8; 3] {
+        let i = ((y * p.w + x) * 4) as usize;
+        [p.data[i], p.data[i + 1], p.data[i + 2]]
+    }
+
+    #[test]
+    fn patterns_markers_masks_filters() {
+        // Pattern: 10x10 tiles, a red 5x5 square in each.
+        let p = render(r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><defs><pattern id="p" width="10" height="10" patternUnits="userSpaceOnUse"><rect width="5" height="5" fill="#f00"/></pattern></defs><rect width="40" height="40" fill="url(#p)"/></svg>"##);
+        assert_eq!(px(&p, 22, 32), [255, 0, 0]);
+        assert_eq!(px(&p, 27, 37), [255, 255, 255]);
+        // Marker: a blue square at the end of a line.
+        let p = render(r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><defs><marker id="m" markerWidth="10" markerHeight="10" refX="5" refY="5" markerUnits="userSpaceOnUse"><rect width="10" height="10" fill="#00f"/></marker></defs><line x1="5" y1="5" x2="30" y2="30" stroke="#000" marker-end="url(#m)"/></svg>"##);
+        assert_eq!(px(&p, 33, 27), [0, 0, 255]);
+        // Mask: black hides, white shows.
+        let p = render(r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><defs><mask id="k"><rect width="20" height="40" fill="#fff"/></mask></defs><rect width="40" height="40" fill="#0f0" mask="url(#k)"/></svg>"##);
+        assert_eq!(px(&p, 10, 20), [0, 255, 0]);
+        assert_eq!(px(&p, 30, 20), [255, 255, 255]);
+        // Filter: an offset copy of the source.
+        let p = render(r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><defs><filter id="f" x="0" y="0" width="2" height="2"><feOffset dx="10" dy="0"/></filter></defs><rect x="5" y="5" width="10" height="10" fill="#f0f" filter="url(#f)"/></svg>"##);
+        assert_eq!(px(&p, 20, 10), [255, 0, 255]);
+        assert_eq!(px(&p, 8, 10), [255, 255, 255]);
+    }
 
     #[test]
     fn path_data() {

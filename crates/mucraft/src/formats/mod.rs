@@ -5,6 +5,7 @@
 pub mod epub;
 pub mod image_doc;
 pub mod svg;
+pub mod svg_filter;
 pub mod xml;
 pub mod xps;
 pub mod zip;
