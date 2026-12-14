@@ -262,4 +262,39 @@ mod tests {
         let p = px(&d, RenderOptions::default(), 75, 50);
         assert!(p[0] < 100 && p[2] > 150, "{p:?}");
     }
+
+    #[test]
+    fn cjk_fallback_without_embedded_font() {
+        assert_eq!(fontsub::Cjk::from_ordering("Japan1"), Some(fontsub::Cjk::Japan));
+        assert_eq!(fontsub::Cjk::from_ordering("GBK-EUC-H"), Some(fontsub::Cjk::Gb));
+        assert_eq!(fontsub::Cjk::from_ordering("ETen-B5-H"), Some(fontsub::Cjk::Cns));
+        assert_eq!(fontsub::Cjk::from_ordering("KSCms-UHC-H"), Some(fontsub::Cjk::Korea));
+        for c in ['「', '、', '（', 'ー'] {
+            assert_eq!(fontsub::vertical_form(c).and_then(fontsub::horizontal_form), Some(c));
+        }
+        // End to end, when the system has the CMaps and a CJK font.
+        let Some(table) = crate::font::cmap::cid_to_unicode("Adobe-Japan1") else { return };
+        if fontsub::load_cjk(fontsub::Cjk::Japan, true).is_none() || crate::font::cmap::load_system_cmap("90ms-RKSJ-H").is_none() {
+            return;
+        }
+        let cid_of = |c: char| table.iter().position(|&u| u == c as u32).unwrap();
+        let ident: String = "漢字".chars().map(|c| format!("{:04x}", cid_of(c))).collect();
+        let sjis = "93fa967b8cea"; // 日本語 in Shift-JIS
+        let content = format!("BT /F1 20 Tf 10 60 Td <{sjis}> Tj ET BT /F2 20 Tf 10 20 Td <{ident}> Tj ET");
+        let font = |enc: &str, n: usize| {
+            vec![
+                format!("<< /Type /Font /Subtype /Type0 /BaseFont /MS-Mincho /Encoding /{enc} /DescendantFonts [{} 0 R] >>", n + 1),
+                format!("<< /Type /Font /Subtype /CIDFontType0 /BaseFont /MS-Mincho /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 2 >> /FontDescriptor {} 0 R >>", n + 2),
+                "<< /Type /FontDescriptor /FontName /MS-Mincho /Flags 6 /FontBBox [0 -141 1000 859] /ItalicAngle 0 /Ascent 859 /Descent -141 /CapHeight 700 /StemV 80 >>".to_string(),
+            ]
+        };
+        let mut extra = font("90ms-RKSJ-H", 5);
+        extra.extend(font("Identity-H", 8));
+        let d = pdf("<< /Font << /F1 5 0 R /F2 8 0 R >> >>", &content, &extra);
+        let text = crate::text::extract_text(&d.page(0).unwrap());
+        assert!(text.contains("日本語") && text.contains("漢字"), "{text}");
+        // The glyphs are drawn.
+        let pix = render_page(&d.page(0).unwrap(), &RenderOptions::default()).unwrap();
+        assert!(pix.data.iter().any(|&v| v < 128));
+    }
 }

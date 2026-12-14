@@ -48,7 +48,12 @@ impl std::fmt::Debug for FontProgram {
 
 impl FontProgram {
     fn from_sfnt(data: Arc<[u8]>) -> Option<FontProgram> {
-        let s = SfntFont::parse(data, 0).ok()?;
+        Self::from_sfnt_index(data, 0)
+    }
+
+    /// One face of an sfnt file (a TrueType/OpenType collection has several).
+    pub fn from_sfnt_index(data: Arc<[u8]>, index: u32) -> Option<FontProgram> {
+        let s = SfntFont::parse(data, index).ok()?;
         if !s.has_glyf() {
             if let Some(cff) = s.cff_table() {
                 let c = CffFont::parse(Arc::from(cff)).ok()?;
@@ -63,6 +68,14 @@ impl FontProgram {
         let names = font.glyph_names();
         let index = names.iter().enumerate().map(|(i, n)| (n.clone(), i as u32)).collect();
         Some(FontProgram::Type1(Type1Program { font, names, index }))
+    }
+
+    /// The family name of an sfnt font.
+    pub fn family_name(&self) -> Option<String> {
+        match self {
+            FontProgram::Sfnt(s) | FontProgram::OpenTypeCff(s, _) => s.family_name(),
+            _ => None,
+        }
     }
 
     /// Detects the format of a font file.
@@ -208,6 +221,9 @@ struct CidInfo {
     widths: CidWidths,
     /// Substituted (non-embedded) CID font: map via Unicode.
     via_unicode: bool,
+    /// CID to Unicode of the font's character collection (text without a
+    /// ToUnicode map, and substituted fonts).
+    cid_unicode: Option<Arc<Vec<u32>>>,
 }
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -585,11 +601,23 @@ impl PdfFont {
         let flags = fd.as_ref().and_then(|f| doc.dict_get_int(f, b"Flags")).unwrap_or(0) as u32;
         let embedded_prog = load_embedded(doc, fd.as_deref());
         let embedded = embedded_prog.is_some();
+        // The character collection (Adobe-Japan1, …).
+        let csi = doc.dict_get(&df, b"CIDSystemInfo");
+        let csi_str = |k: &[u8]| csi.as_dict().and_then(|c| doc.dict_get(c, k).as_string().map(|b| String::from_utf8_lossy(b).to_string())).unwrap_or_default();
+        let (registry, ordering) = (csi_str(b"Registry"), csi_str(b"Ordering"));
+        let cid_unicode = if !registry.is_empty() && !ordering.is_empty() && ordering != "Identity" { crate::font::cmap::cid_to_unicode(&format!("{registry}-{ordering}")) } else { None };
         let (program, via_unicode) = match embedded_prog {
             Some(p) => (Some(Arc::new(p)), false),
             None => {
-                // Latin-ish CID fonts often map well to the standard substitutes.
-                (fontsub::load_unicode_fallback(), true)
+                // CJK collections get a system CJK font; others a broad
+                // Unicode font.
+                let cjk = fontsub::Cjk::from_ordering(&ordering).or_else(|| fontsub::Cjk::from_ordering(cmap.name()));
+                let lower = base.to_ascii_lowercase();
+                let serif_name = ["mincho", "song", "ming", "batang", "serif", "myeongjo", "kai"].iter().any(|k| lower.contains(k));
+                let sans_name = ["gothic", "hei", "gulim", "dotum", "sans"].iter().any(|k| lower.contains(k));
+                let serif = serif_name || (!sans_name && flags & 2 != 0);
+                let prog = cjk.and_then(|c| fontsub::load_cjk(c, serif)).or_else(fontsub::load_unicode_fallback);
+                (prog, true)
             }
         };
         let cid_to_gid = match doc.dict_get(&df, b"CIDToGIDMap") {
@@ -668,7 +696,7 @@ impl PdfFont {
             code_to_gid: Vec::new(),
             widths: Vec::new(),
             names: Vec::new(),
-            cid: Some(CidInfo { cmap, cid_to_gid, widths: CidWidths { dw, ranges, dw2, vranges }, via_unicode }),
+            cid: Some(CidInfo { cmap, cid_to_gid, widths: CidWidths { dw, ranges, dw2, vranges }, via_unicode, cid_unicode }),
             to_unicode,
             type3: None,
             outlines: Mutex::new(Default::default()),
@@ -711,6 +739,12 @@ impl PdfFont {
                 if c.via_unicode {
                     if let (Some(p), Some(u)) = (&self.program, self.unicode(code, len)) {
                         if let Some(ch) = u.chars().next() {
+                            // Vertical writing uses the vertical forms of punctuation.
+                            if self.wmode == 1 {
+                                if let Some(g) = fontsub::vertical_form(ch).and_then(|v| p.lookup_unicode(v as u32)) {
+                                    return g;
+                                }
+                            }
                             return p.lookup_unicode(ch as u32).unwrap_or(0);
                         }
                     }
@@ -807,7 +841,12 @@ impl PdfFont {
                 if n.contains("UCS2") || n.contains("UTF16") {
                     return char::from_u32(code).map(|c| c.to_string());
                 }
-                None
+                // The collection's CID to Unicode table.
+                let t = c.cid_unicode.as_ref()?;
+                let cid = c.cmap.code_to_cid(code, len)?;
+                let ch = t.get(cid as usize).copied().filter(|&u| u != 0).and_then(char::from_u32)?;
+                // Vertical variants read as the ordinary characters.
+                Some(fontsub::horizontal_form(ch).unwrap_or(ch).to_string())
             }
         }
     }

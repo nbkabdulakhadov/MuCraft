@@ -34,7 +34,7 @@ The library has **no dependencies** beyond `std`.
 - Simple fonts: encodings, Differences, symbolic TrueType cmap rules and `/Widths`.
 - Composite fonts (Type 0): embedded and predefined CMaps, CIDToGIDMap, W/W2/DW, vertical writing.
 - ToUnicode, and the Adobe Glyph List for name-to-Unicode mapping.
-- Non-embedded fonts fall back to system substitutes (URW base35, Liberation, DejaVu), with glyphs stretched to match the PDF widths.
+- Non-embedded fonts fall back to system substitutes (URW base35, Liberation, DejaVu), with glyphs stretched to match the PDF widths. Non-embedded CJK CID fonts get a system CJK font for their collection (Adobe-Japan1/GB1/CNS1/Korea1: Noto CJK faces, Droid Sans Fallback, WenQuanYi, IPA, Un, Windows and macOS fonts; serif or sans by name and flags; `$MUCRAFT_CJK_FONT` overrides), reached through the collection's CID-to-Unicode table (poppler-data `cidToUnicode` or the `-UCS2` CMaps), with vertical forms for vertical writing; text without a ToUnicode map is extracted through the same tables.
 
 **Rendering**
 - Anti-aliased rasterizer that accumulates exact signed area, with non-zero and even-odd fill rules.
@@ -165,7 +165,6 @@ A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousand
 ## Not yet implemented
 
 - Other formats MuPDF supports: FB2, plain HTML, GIF/BMP/JPEG XR images; XPS visual brushes; in EPUB, descendant/attribute CSS selectors, floats other than images, and inline-block/flex/grid layout.
-- A CJK fallback for non-embedded CID fonts that have no ToUnicode map.
 - SIMD-optimised JPEG and JPEG 2000 decoding. The JPEG decoder is about 2× slower than libjpeg-turbo, and the JPEG 2000 decoder about 2–3× slower than OpenJPEG.
 
 ## License

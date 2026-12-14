@@ -823,6 +823,46 @@ pub fn load_system_cmap(name: &str) -> Option<Arc<CMap>> {
     loaded
 }
 
+/// CID to Unicode for a character collection (`Adobe-Japan1`, …): from a
+/// poppler-data style `cidToUnicode/<Registry>-<Ordering>` file (one hex
+/// code point per CID), else the `<Registry>-<Ordering>-UCS2` CMap.
+pub fn cid_to_unicode(collection: &str) -> Option<Arc<Vec<u32>>> {
+    if !valid_resource_name(collection) {
+        return None;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<Vec<u32>>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(collection) {
+        return hit.clone();
+    }
+    let roots = ["/usr/share/poppler/cidToUnicode", "/usr/local/share/poppler/cidToUnicode", "/opt/homebrew/share/poppler/cidToUnicode", "/usr/share/fonts/cidToUnicode"];
+    let mut table: Option<Vec<u32>> = None;
+    for r in roots {
+        if let Ok(text) = std::fs::read_to_string(Path::new(r).join(collection)) {
+            table = Some(text.lines().map(|l| u32::from_str_radix(l.split_whitespace().next().unwrap_or("0"), 16).unwrap_or(0)).collect());
+            break;
+        }
+    }
+    if table.is_none() {
+        if let Some(cm) = load_system_cmap(&format!("{collection}-UCS2")) {
+            let mut v = Vec::new();
+            for cid in 0..65536u32 {
+                let u = cm.code_to_unicode(cid, 2).and_then(|s| s.chars().next()).map(|c| c as u32).unwrap_or(0);
+                v.push(u);
+            }
+            while v.last() == Some(&0) {
+                v.pop();
+            }
+            if !v.is_empty() {
+                table = Some(v);
+            }
+        }
+    }
+    let table = table.map(Arc::new);
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(collection.to_string(), table.clone());
+    table
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

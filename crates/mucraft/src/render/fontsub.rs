@@ -172,3 +172,198 @@ pub fn load_unicode_fallback() -> Option<Arc<FontProgram>> {
     })
     .clone()
 }
+
+/// A CJK character collection (CIDSystemInfo /Ordering).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Cjk {
+    Japan,
+    /// Simplified Chinese (Adobe-GB1).
+    Gb,
+    /// Traditional Chinese (Adobe-CNS1).
+    Cns,
+    Korea,
+}
+
+impl Cjk {
+    /// From an /Ordering, or a predefined CMap's name.
+    pub fn from_ordering(o: &str) -> Option<Cjk> {
+        let l = o.to_ascii_lowercase();
+        Some(if l.contains("japan") || l.contains("jis") || l.contains("rksj") || l.starts_with("78") || l.starts_with("83pv") || l.starts_with("90") || l.contains("ext-") || l.contains("hojo") {
+            Cjk::Japan
+        } else if l.contains("gb") {
+            Cjk::Gb
+        } else if l.contains("cns") || l.contains("b5") || l.contains("eten") || l.contains("hkscs") || l.contains("hk") {
+            Cjk::Cns
+        } else if l.contains("korea") || l.contains("ksc") || l.contains("uhc") || l.contains("ks-") || l.starts_with("uniks") {
+            Cjk::Korea
+        } else {
+            return None;
+        })
+    }
+
+    /// The tag of the region in font family names ("Noto Sans CJK JP").
+    fn tags(self) -> &'static [&'static str] {
+        match self {
+            Cjk::Japan => &[" JP", "Japanese", "Gothic", "Mincho", "IPA"],
+            Cjk::Gb => &[" SC", "Simplified", "GB", "Hei", "Song"],
+            Cjk::Cns => &[" TC", "Traditional", "Ming", " HK"],
+            Cjk::Korea => &[" KR", "Korean", "Batang", "Dotum", "Gulim"],
+        }
+    }
+
+    fn files(self, serif: bool) -> Vec<&'static str> {
+        let mut v: Vec<&'static str> = Vec::new();
+        let (noto_sans, noto_serif): (&[&str], &[&str]) = match self {
+            Cjk::Japan => (&["NotoSansCJKjp-Regular.otf", "NotoSansJP-Regular.otf"], &["NotoSerifCJKjp-Regular.otf", "NotoSerifJP-Regular.otf"]),
+            Cjk::Gb => (&["NotoSansCJKsc-Regular.otf", "NotoSansSC-Regular.otf"], &["NotoSerifCJKsc-Regular.otf", "NotoSerifSC-Regular.otf"]),
+            Cjk::Cns => (&["NotoSansCJKtc-Regular.otf", "NotoSansTC-Regular.otf"], &["NotoSerifCJKtc-Regular.otf", "NotoSerifTC-Regular.otf"]),
+            Cjk::Korea => (&["NotoSansCJKkr-Regular.otf", "NotoSansKR-Regular.otf"], &["NotoSerifCJKkr-Regular.otf", "NotoSerifKR-Regular.otf"]),
+        };
+        let native_serif: &[&str] = match self {
+            Cjk::Japan => &["ipam.ttf", "ipamp.ttf", "ipaexm.ttf", "TakaoMincho.ttf", "msmincho.ttc", "Hiragino Mincho ProN W3.otf", "ヒラギノ明朝 ProN W3.ttc"],
+            Cjk::Gb => &["uming.ttc", "simsun.ttc", "Songti.ttc", "STSong.ttf"],
+            Cjk::Cns => &["uming.ttc", "mingliu.ttc", "Songti.ttc"],
+            Cjk::Korea => &["UnBatang.ttf", "batang.ttc", "AppleMyungjo.ttf", "NanumMyeongjo.ttf"],
+        };
+        let native_sans: &[&str] = match self {
+            Cjk::Japan => &["ipag.ttf", "ipagp.ttf", "ipaexg.ttf", "TakaoGothic.ttf", "msgothic.ttc", "YuGothR.ttc", "Hiragino Sans GB.ttc", "ヒラギノ角ゴシック W3.ttc"],
+            Cjk::Gb => &["wqy-microhei.ttc", "wqy-zenhei.ttc", "msyh.ttc", "simhei.ttf", "PingFang.ttc", "Hiragino Sans GB.ttc"],
+            Cjk::Cns => &["wqy-microhei.ttc", "wqy-zenhei.ttc", "msjh.ttc", "PingFang.ttc", "ukai.ttc"],
+            Cjk::Korea => &["UnDotum.ttf", "NanumGothic.ttf", "malgun.ttf", "gulim.ttc", "AppleGothic.ttf", "AppleSDGothicNeo.ttc"],
+        };
+        let (first_noto, first_native, other_noto, other_native) = if serif { (noto_serif, native_serif, noto_sans, native_sans) } else { (noto_sans, native_sans, noto_serif, native_serif) };
+        v.extend(first_noto);
+        v.push(if serif { "NotoSerifCJK-Regular.ttc" } else { "NotoSansCJK-Regular.ttc" });
+        v.extend(first_native);
+        v.extend(other_noto);
+        v.push(if serif { "NotoSansCJK-Regular.ttc" } else { "NotoSerifCJK-Regular.ttc" });
+        v.extend(other_native);
+        v.extend(["DroidSansFallbackFull.ttf", "DroidSansFallback.ttf", "NotoSansCJK.ttc", "ArialUnicode.ttf", "Arial Unicode.ttf", "ARIALUNI.TTF"]);
+        v
+    }
+}
+
+/// Lower-case file name -> path of every font file under the system font
+/// directories (scanned once).
+fn font_index() -> &'static HashMap<String, PathBuf> {
+    static I: OnceLock<HashMap<String, PathBuf>> = OnceLock::new();
+    I.get_or_init(|| {
+        let mut roots: Vec<PathBuf> = ["/usr/share/fonts", "/usr/local/share/fonts", "/Library/Fonts", "/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "C:\\Windows\\Fonts"].iter().map(PathBuf::from).collect();
+        if let Some(h) = std::env::var_os("HOME") {
+            let h = PathBuf::from(h);
+            roots.push(h.join(".fonts"));
+            roots.push(h.join(".local/share/fonts"));
+            roots.push(h.join("Library/Fonts"));
+        }
+        let mut map = HashMap::new();
+        fn walk(d: &Path, depth: u32, map: &mut HashMap<String, PathBuf>) {
+            if depth > 5 {
+                return;
+            }
+            let Ok(entries) = std::fs::read_dir(d) else { return };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, depth + 1, map);
+                } else if let Some(n) = p.file_name().and_then(|n| n.to_str()) {
+                    let l = n.to_lowercase();
+                    if l.ends_with(".ttf") || l.ends_with(".otf") || l.ends_with(".ttc") || l.ends_with(".otc") {
+                        map.entry(l).or_insert(p);
+                    }
+                }
+            }
+        }
+        for r in roots {
+            walk(&r, 0, &mut map);
+        }
+        map
+    })
+}
+
+/// A system font covering a CJK collection (serif or sans), picking the
+/// matching face of a collection.
+pub fn load_cjk(cjk: Cjk, serif: bool) -> Option<Arc<FontProgram>> {
+    type CjkCache = Mutex<HashMap<(Cjk, bool), Option<Arc<FontProgram>>>>;
+    static C: OnceLock<CjkCache> = OnceLock::new();
+    let cache = C.get_or_init(Default::default);
+    if let Some(v) = cache.lock().unwrap().get(&(cjk, serif)) {
+        return v.clone();
+    }
+    let mut found = None;
+    if let Ok(p) = std::env::var("MUCRAFT_CJK_FONT") {
+        if let Ok(d) = std::fs::read(&p) {
+            found = FontProgram::from_file_bytes(d).map(Arc::new);
+        }
+    }
+    let index = font_index();
+    for name in cjk.files(serif) {
+        if found.is_some() {
+            break;
+        }
+        let Some(path) = index.get(&name.to_lowercase()) else { continue };
+        let Ok(data) = std::fs::read(path) else { continue };
+        let data: Arc<[u8]> = Arc::from(data);
+        let faces = if data.get(0..4) == Some(b"ttcf") { u32::from_be_bytes(data[8..12].try_into().unwrap()).min(64) } else { 1 };
+        let mut first = None;
+        for i in 0..faces {
+            let Some(p) = FontProgram::from_sfnt_index(data.clone(), i) else { continue };
+            let fam = p.family_name().unwrap_or_default();
+            if faces == 1 || cjk.tags().iter().any(|t| fam.contains(t)) {
+                found = Some(Arc::new(p));
+                break;
+            }
+            first.get_or_insert(p);
+        }
+        if found.is_none() {
+            found = first.map(Arc::new);
+        }
+    }
+    cache.lock().unwrap().insert((cjk, serif), found.clone());
+    found
+}
+
+/// Vertical presentation forms of punctuation for vertical writing.
+pub fn vertical_form(c: char) -> Option<char> {
+    Some(match c {
+        '、' => '︑',
+        '。' => '︒',
+        '，' => '︐',
+        '：' => '︓',
+        '；' => '︔',
+        '！' => '︕',
+        '？' => '︖',
+        '…' => '︙',
+        '‥' => '︰',
+        'ー' | '－' | '—' | '―' => '︱',
+        '（' => '︵',
+        '）' => '︶',
+        '｛' => '︷',
+        '｝' => '︸',
+        '〔' => '︹',
+        '〕' => '︺',
+        '【' => '︻',
+        '】' => '︼',
+        '《' => '︽',
+        '》' => '︾',
+        '〈' => '︿',
+        '〉' => '﹀',
+        '「' => '﹁',
+        '」' => '﹂',
+        '『' => '﹃',
+        '』' => '﹄',
+        '［' => '﹇',
+        '］' => '﹈',
+        '～' | '〜' => '⌇',
+        _ => return None,
+    })
+}
+
+/// The ordinary form of a vertical presentation form (for text).
+pub fn horizontal_form(c: char) -> Option<char> {
+    const PAIRS: &[(char, char)] = &[
+        ('︑', '、'), ('︒', '。'), ('︐', '，'), ('︓', '：'), ('︔', '；'), ('︕', '！'), ('︖', '？'), ('︙', '…'), ('︰', '‥'), ('︱', 'ー'), ('︲', '–'),
+        ('︵', '（'), ('︶', '）'), ('︷', '｛'), ('︸', '｝'), ('︹', '〔'), ('︺', '〕'), ('︻', '【'), ('︼', '】'), ('︽', '《'), ('︾', '》'),
+        ('︿', '〈'), ('﹀', '〉'), ('﹁', '「'), ('﹂', '」'), ('﹃', '『'), ('﹄', '』'), ('﹇', '［'), ('﹈', '］'), ('︳', '＿'), ('︴', '＿'),
+    ];
+    PAIRS.iter().find(|p| p.0 == c).map(|p| p.1)
+}
