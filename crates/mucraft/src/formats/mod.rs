@@ -186,6 +186,12 @@ impl TextFont {
         self.prog.lookup_unicode(c as u32).unwrap_or(0)
     }
 
+    /// The glyph for a character, `None` when the font lacks it (in Type 1
+    /// and CFF fonts glyph 0 can be a real glyph).
+    pub fn lookup(&self, c: char) -> Option<u32> {
+        self.prog.lookup_unicode(c as u32)
+    }
+
     /// Advance of a glyph in em units.
     pub fn advance(&self, gid: u32) -> f32 {
         self.prog.advance(gid).map(|a| a * self.m.a).unwrap_or(0.5)
