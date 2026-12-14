@@ -7,6 +7,7 @@
 //! printd, scand, printx), `color`, and the AF* format/keystroke/validate
 //! functions for numbers, percentages, dates, times and special formats.
 
+use super::acrobat;
 use super::document::Document;
 use super::forms;
 use super::object::{Dict, Object};
@@ -302,6 +303,8 @@ pub struct DocFacts {
     /// Document information dictionary entries (Title, Author, …).
     pub info: Vec<(String, String)>,
     pub fields: Vec<forms::Field>,
+    /// The document itself, for the API outside forms.
+    pub doc: Option<Document>,
 }
 
 impl DocFacts {
@@ -312,7 +315,7 @@ impl DocFacts {
                 info.push((k.to_string(), v));
             }
         }
-        DocFacts { page_count: doc.page_count(), file_name: String::new(), info, fields: forms::fields(doc) }
+        DocFacts { page_count: doc.page_count(), file_name: String::new(), info, fields: forms::fields(doc), doc: Some(doc.clone()) }
     }
 }
 
@@ -322,6 +325,8 @@ pub struct FormScripts {
     values: Rc<RefCell<HashMap<String, String>>>,
     doc_obj: Value,
     event: Value,
+    /// What scripts did to the document (annotations, pages, …).
+    pub model: Option<Rc<acrobat::Model>>,
 }
 
 fn field_value_js(s: &str) -> Value {
@@ -605,10 +610,14 @@ impl FormScripts {
         interp.set_global("color", color);
         interp.set_global("event", event.clone());
         interp.set_global("__doc", doc_obj.clone());
+        let model = facts.doc.as_ref().map(acrobat::Model::new);
+        if let Some(m) = &model {
+            acrobat::install(&mut interp, &doc_obj, m.clone());
+        }
         if let Err(e) = interp.eval(PRELUDE, Value::Undef) {
             interp.output.push(format!("prelude: {e}"));
         }
-        FormScripts { interp, values, doc_obj, event }
+        FormScripts { interp, values, doc_obj, event, model }
     }
 
     pub fn values(&self) -> HashMap<String, String> {
@@ -1125,6 +1134,104 @@ pub fn calculate(doc: &Document, values: HashMap<String, String>) -> (HashMap<St
     }
     log.extend(rt.interp.output.drain(..));
     (values, display, log)
+}
+
+/// The result of running a document's scripts while filling fields.
+pub struct FillRun {
+    /// The typed values after keystroke and validation scripts.
+    pub validated: HashMap<String, String>,
+    /// All values after calculation scripts.
+    pub values: HashMap<String, String>,
+    /// Formatted display text per field.
+    pub display: HashMap<String, String>,
+    pub log: Vec<String>,
+    /// What the scripts changed outside the fields.
+    pub model: Option<Rc<acrobat::Model>>,
+}
+
+/// Runs, on one runtime, the document-level scripts, the keystroke and
+/// validation scripts of the `changed` fields, then the calculation and
+/// format scripts.
+pub fn fill_scripts(doc: &Document, values: HashMap<String, String>, changed: &[String]) -> Result<FillRun, String> {
+    let facts = DocFacts::of(doc);
+    let fields = facts.fields.clone();
+    let mut rt = FormScripts::new(facts, values);
+    let mut log = Vec::new();
+    run_document_level(doc, &mut rt, &mut log);
+    for name in changed {
+        let Some(f) = fields.iter().find(|f| &f.name == name) else { continue };
+        for (key, ev) in [(&b"K"[..], "Keystroke"), (&b"V"[..], "Validate")] {
+            let Some(code) = field_script(doc, f, key) else { continue };
+            let cur = rt.values().get(name).cloned().unwrap_or_default();
+            match rt.run_event_named(&code, name, &cur, "Field", ev) {
+                Ok(Some(v)) => {
+                    rt.values.borrow_mut().insert(name.clone(), v);
+                }
+                Ok(None) => {
+                    let why = rt.interp.output.iter().rev().find_map(|l| l.strip_prefix("alert: ")).map(|m| format!(": {m}")).unwrap_or_default();
+                    return Err(format!("value of field {name} rejected by its {} script{why}", ev.to_ascii_lowercase()));
+                }
+                Err(e) => return Err(format!("field {name} {} script: {e}", ev.to_ascii_lowercase())),
+            }
+        }
+    }
+    let validated = rt.values();
+    let cat = doc.catalog();
+    let co: Vec<_> = doc
+        .dict_get(&cat, b"AcroForm")
+        .as_dict()
+        .and_then(|af| doc.dict_get(af, b"CO").as_array().map(|a| a.iter().filter_map(|x| x.as_ref()).collect()))
+        .unwrap_or_default();
+    for r in co {
+        let Some(f) = fields.iter().find(|f| f.id == Some(r)) else { continue };
+        let Some(code) = field_script(doc, f, b"C") else { continue };
+        let cur = rt.values().get(&f.name).cloned().unwrap_or_default();
+        match rt.run_event(&code, &f.name, &cur) {
+            Ok(Some(v)) => {
+                rt.values.borrow_mut().insert(f.name.clone(), v);
+            }
+            Ok(None) => {}
+            Err(e) => log.push(format!("field {} calculate: {e}", f.name)),
+        }
+    }
+    let values = rt.values();
+    let mut display = HashMap::new();
+    for f in &fields {
+        if let Some(code) = field_script(doc, f, b"F") {
+            let v = values.get(&f.name).cloned().unwrap_or_default();
+            match rt.run_event_named(&code, &f.name, &v, "Field", "Format") {
+                Ok(Some(t)) => {
+                    display.insert(f.name.clone(), t);
+                }
+                Ok(None) => {}
+                Err(e) => log.push(format!("field {} format: {e}", f.name)),
+            }
+        }
+    }
+    log.extend(rt.interp.output.drain(..));
+    Ok(FillRun { validated, values, display, log, model: rt.model.clone() })
+}
+
+/// Runs the document-level and open-action scripts and saves what they
+/// changed (None when they changed nothing); returns their output too.
+pub fn run_document_scripts_save(doc: &Document, mode: super::writer::SaveMode) -> (Vec<String>, Option<crate::error::Result<Vec<u8>>>) {
+    let facts = DocFacts::of(doc);
+    let values: HashMap<String, String> = facts.fields.iter().map(|f| (f.name.clone(), f.value.clone())).collect();
+    let mut rt = FormScripts::new(facts, values);
+    let mut log = Vec::new();
+    for s in scripts(doc).iter().filter(|s| s.location.starts_with("document: ")) {
+        if let Err(e) = rt.run(&s.code) {
+            log.push(format!("{}: {e}", s.location));
+        }
+    }
+    log.extend(rt.interp.output.drain(..));
+    let Some(m) = rt.model.clone().filter(|m| m.changed()) else { return (log, None) };
+    let mut changes = HashMap::new();
+    let mut next = super::writer::next_object_number(doc);
+    let info = m.apply(&mut changes, &mut next);
+    let mut list: Vec<_> = changes.into_iter().collect();
+    list.sort_by_key(|(r, _)| r.num);
+    (log, Some(super::writer::save_changes_info(doc, list, info, mode)))
 }
 
 /// Runs document-level and open-action scripts; returns their output.

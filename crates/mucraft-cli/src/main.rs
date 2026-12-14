@@ -21,7 +21,7 @@ mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft bench [-r DPI] [-n ROUNDS] [
 mucraft clean [-d] [-z] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -d decompress, -z compress; drops encryption)\n  \
 mucraft merge [-z] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft form  FILE                 (list form fields)\n  \
 mucraft fill  [-g [-z]] [-p PASSWORD] IN OUT NAME=VALUE ...  (incremental update; -g rewrites the file)\n  mucraft verify [-t CA.pem]... [-T] [-o] FILE   (signatures, time stamps, trust, revocation; -T: no system CAs, -o: online revocation)\n  \
-mucraft sign  -c CERT.p12|CERT.pem [-k KEY.pem] [-P PASS] [-f FIELD | -g PAGE:x0,y0,x1,y1]\n                [-r REASON] [-l LOCATION] [-C CONTACT] [-H sha256|sha384|sha512] [--pss]\n                [--tsa URL] [--certify 1|2|3] [--ltv] IN OUT\n  mucraft timestamp --tsa URL [--ltv] IN OUT   (document time stamp)\n  mucraft ltv   IN OUT               (add certificates and OCSP/CRL data for all signatures)\n  mucraft js    [-r] FILE            (list JavaScript; -r runs document scripts)\n\n\
+mucraft sign  -c CERT.p12|CERT.pem [-k KEY.pem] [-P PASS] [-f FIELD | -g PAGE:x0,y0,x1,y1]\n                [-r REASON] [-l LOCATION] [-C CONTACT] [-H sha256|sha384|sha512] [--pss]\n                [--tsa URL] [--certify 1|2|3] [--ltv] IN OUT\n  mucraft timestamp --tsa URL [--ltv] IN OUT   (document time stamp)\n  mucraft ltv   IN OUT               (add certificates and OCSP/CRL data for all signatures)\n  mucraft js    [-r [-o OUT [-g]]] FILE (list JavaScript; -r runs document scripts, -o saves their changes)\n\n\
 OUT may contain %d for the page number (default: out%d.png).\n\
 PAGES: e.g. 1,3-5,N (N = last page). -A disables annotations.",
         env!("CARGO_PKG_VERSION")
@@ -712,8 +712,27 @@ fn cmd_js(argv: &[String]) {
     let a = parse_args(&argv.iter().filter(|x| *x != "-r").cloned().collect::<Vec<_>>());
     let doc = open(&a);
     if run {
-        for line in mucraft::pdf::javascript::run_document_scripts(&doc) {
+        let Some(out) = a.out.clone() else {
+            for line in mucraft::pdf::javascript::run_document_scripts(&doc) {
+                println!("{line}");
+            }
+            return;
+        };
+        // With -o, what the scripts changed is saved.
+        let mode = if argv.iter().any(|a| a == "-g") {
+            mucraft::pdf::writer::SaveMode::Rewrite(write_opts(argv))
+        } else {
+            mucraft::pdf::writer::SaveMode::Incremental
+        };
+        let (log, saved) = mucraft::pdf::javascript::run_document_scripts_save(&doc, mode);
+        for line in log {
             println!("{line}");
+        }
+        match saved {
+            Some(data) => write_out(&out, data),
+            None => {
+                eprintln!("scripts changed nothing; {out} not written");
+            }
         }
         return;
     }

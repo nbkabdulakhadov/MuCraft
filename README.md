@@ -69,7 +69,7 @@ The library has **no dependencies** beyond `std`.
 
 **JavaScript**
 - A JavaScript interpreter (ES2023 language) with a step limit: `let`/`const` with block scoping and TDZ, arrow functions, classes (`extends`/`super`, fields, static blocks, private `#` members and `#x in o`), getters/setters and property attributes (`defineProperty`), destructuring, default and rest parameters, spread, template and tagged literals, optional chaining, `??` and logical assignment, labels, `for-of`, generators (`yield*`), `async`/`await`, async generators and `for await`, Symbols and the iteration protocol, BigInt; promises with a microtask queue and timers on a virtual clock; `Map`/`Set`/`WeakMap`/`WeakSet`, `Reflect`, `JSON` (replacer, reviver, `toJSON`); regular expressions (own backtracking engine: named groups, lookahead and lookbehind, backreferences, `\p{…}`, flags `dgimsuy`); `Date` with the system time zone (TZif files and POSIX TZ rules); the usual `String`, `Number`, `Array` (generic over array-likes), `Object`, `Function`, `Math` and error built-ins.
-- PDF integration: lists all scripts (document-level name tree, open action, page/annotation/field actions). `fill` runs keystroke (commit) and validation scripts on the typed values (rejecting or normalising them), calculation scripts in `/CO` order and format scripts, and shows the formatted values in the appearances. Acrobat API: `Doc` (`getField`, `numFields`, `getNthFieldName`, `numPages`, `info`, `resetForm`, …), `Field` (`value`, `type`, flags, items, check boxes, `getArray`, …), `event`, `app`, `util` (`printf`, `printd`, `scand`, `printx`), `color`, and the AF functions for numbers, percentages, dates, times, special formats (zip, phone, SSN) and ranges. Actions with outside effects (printing, mail, submitting, URLs) are logged and ignored.
+- PDF integration: lists all scripts (document-level name tree, open action, page/annotation/field actions). `fill` runs keystroke (commit) and validation scripts on the typed values (rejecting or normalising them), calculation scripts in `/CO` order and format scripts, and shows the formatted values in the appearances. Acrobat API: `Doc` (`getField`, `numFields`, `getNthFieldName`, `numPages`, `info`, `resetForm`, …), `Field` (`value`, `type`, flags, items, check boxes, `getArray`, …), `event`, `app`, `util` (`printf`, `printd`, `scand`, `printx`), `color`, and the AF functions for numbers, percentages, dates, times, special formats (zip, phone, SSN) and ranges. Outside forms: annotations (`getAnnots`, `addAnnot`, `setProps`, `destroy`, appearance streams for the common types, `flattenPages`), links, optional content groups (state, initial state, locking, intents, order), bookmarks (`bookmarkRoot`, `createChild`, `insertChild`, `remove`, `execute`), embedded files (`dataObjects`, `getDataObjectContents`, `createDataObject`, …, with `util.streamFromString`/`stringFromStream`), page boxes, rotation and labels, words with their quads (`getPageNthWord`, `getPageNthWordQuads`), new, deleted and moved pages, templates (`spawnPageFromTemplate`), text watermarks, document information and XMP metadata; what scripts change is saved by `fill` and by `js -r -o`. Calls that need a viewer, the network, other files or a media player (printing, mail, submitting, URLs, SOAP, `Net.HTTP`, media, search, menus) are logged and do nothing.
 
 **Text extraction**
 - A device that collects characters with their positions and Unicode values.
@@ -100,6 +100,7 @@ mucraft sign  -c me.p12 -P pass -r "Approved" in.pdf signed.pdf   # sign (or -c 
 mucraft sign  -c me.p12 -P pass --tsa http://tsa.example/ --ltv in.pdf ltv.pdf   # time-stamped, with validation data
 mucraft verify -o signed.pdf                # also check revocation online
 mucraft js    -r form.pdf                   # list (or with -r run) the document's JavaScript
+mucraft js    -r in.pdf -o out.pdf          # run it and save what the scripts changed
 ```
 
 ## Library
@@ -160,7 +161,7 @@ A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousand
 
 - Other formats MuPDF supports: FB2, plain HTML, GIF/BMP/JPEG XR images; XPS visual brushes; in EPUB, descendant/attribute CSS selectors, floats other than images, and inline-block/flex/grid layout.
 - Linearization and object-stream output.
-- JavaScript: the parts of the Acrobat API outside forms (annotations, multimedia, OCGs, SOAP, …); redaction.
+- Redaction.
 - Overprint simulation, output intents, and exact non-isolated/knockout group semantics.
 - A CJK fallback for non-embedded CID fonts that have no ToUnicode map.
 - SIMD-optimised JPEG and JPEG 2000 decoding. The JPEG decoder is about 2× slower than libjpeg-turbo, and the JPEG 2000 decoder about 2–3× slower than OpenJPEG.

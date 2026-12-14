@@ -320,11 +320,25 @@ pub enum SaveMode {
 /// Saves `doc` with objects replaced by `changes` (new objects may be
 /// inlined: nested streams become indirect objects).
 pub fn save_changes(doc: &Document, changes: Vec<(ObjRef, Object)>, mode: SaveMode) -> Result<Vec<u8>> {
+    save_changes_info(doc, changes, None, mode)
+}
+
+/// The first number free for new objects in `doc`.
+pub fn next_object_number(doc: &Document) -> u32 {
+    (doc.trailer().get_int(b"Size").unwrap_or(0).max(0) as usize).max(doc.object_count()).max(1) as u32
+}
+
+/// Like [`save_changes`]; `changes` may also add objects (numbered from
+/// [`next_object_number`]) and `info` replaces the trailer's /Info.
+pub fn save_changes_info(doc: &Document, changes: Vec<(ObjRef, Object)>, info: Option<ObjRef>, mode: SaveMode) -> Result<Vec<u8>> {
     match mode {
         SaveMode::Incremental => {
             let mut iw = super::incremental::IncrementalWriter::new(doc)?;
             for (r, o) in changes {
                 iw.update(r, o);
+            }
+            if let Some(r) = info {
+                iw.set_info(r);
             }
             iw.write()
         }
@@ -335,7 +349,8 @@ pub fn save_changes(doc: &Document, changes: Vec<(ObjRef, Object)>, mode: SaveMo
             }
             let root_src = doc.trailer().get(b"Root").cloned().unwrap_or(Object::Null);
             let root = w.import(0, &root_src);
-            let info = doc.trailer().get(b"Info").cloned().map(|i| w.import(0, &i)).filter(|o| !o.is_null());
+            let info_src = info.map(Object::Ref).or_else(|| doc.trailer().get(b"Info").cloned());
+            let info = info_src.map(|i| w.import(0, &i)).filter(|o| !o.is_null());
             Ok(w.write(root, info))
         }
     }

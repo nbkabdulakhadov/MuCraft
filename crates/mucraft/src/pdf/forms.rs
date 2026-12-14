@@ -4,7 +4,7 @@
 
 use super::document::Document;
 use super::object::{Bytes, Dict, ObjRef, Object, Stream};
-use super::writer::{save_changes, SaveMode};
+use super::writer::{next_object_number, save_changes_info, SaveMode};
 use crate::error::{Error, Result};
 use crate::font::encodings::decode_pdf_text_string;
 use std::collections::HashSet;
@@ -260,12 +260,13 @@ fn text_appearance(doc: &Document, widget: &Dict, field: &Dict, af: &Dict, value
 
 /// Fills fields (`name=value` pairs) and returns the saved file.
 pub fn fill(doc: &Document, values: &[(String, String)], mode: SaveMode) -> Result<Vec<u8>> {
-    let changes = fill_changes(doc, values)?;
-    save_changes(doc, changes, mode)
+    let (changes, info) = fill_changes(doc, values)?;
+    save_changes_info(doc, changes, info, mode)
 }
 
-/// The objects that change when filling fields.
-pub fn fill_changes(doc: &Document, values: &[(String, String)]) -> Result<Vec<(ObjRef, Object)>> {
+/// The objects that change (or are added) when filling fields, and a new
+/// document information dictionary if scripts made one.
+pub fn fill_changes(doc: &Document, values: &[(String, String)]) -> Result<(Vec<(ObjRef, Object)>, Option<ObjRef>)> {
     let list = fields(doc);
     let cat = doc.catalog();
     let af_obj = doc.dict_get(&cat, b"AcroForm");
@@ -283,11 +284,12 @@ pub fn fill_changes(doc: &Document, values: &[(String, String)]) -> Result<Vec<(
     }
     // Keystroke (commit) and validation scripts may normalise or reject input.
     let changed: Vec<String> = values.iter().map(|(k, _)| k.clone()).collect();
-    let current = super::javascript::validate(doc, current, &changed).map_err(Error::Other)?;
+    let run = super::javascript::fill_scripts(doc, current, &changed).map_err(Error::Other)?;
+    let current = run.validated;
     let values: Vec<(String, String)> = values.iter().map(|(k, _)| (k.clone(), current.get(k).cloned().unwrap_or_default())).collect();
     let values = &values[..];
     let before = current.clone();
-    let (after, display, _log) = super::javascript::calculate(doc, current);
+    let (after, display) = (run.values, run.display);
     let mut updates: Vec<(String, String)> = values.to_vec();
     for f in &list {
         if let Some(v) = after.get(&f.name) {
@@ -369,9 +371,15 @@ pub fn fill_changes(doc: &Document, values: &[(String, String)]) -> Result<Vec<(
             changes.insert(r, Object::from(ncat));
         }
     }
+    // Changes scripts made outside the fields (annotations, pages, …).
+    let mut info = None;
+    if let Some(m) = run.model.filter(|m| m.changed()) {
+        let mut next = next_object_number(doc);
+        info = m.apply(&mut changes, &mut next);
+    }
     let mut list: Vec<(ObjRef, Object)> = changes.into_iter().collect();
     list.sort_by_key(|(r, _)| r.num);
-    Ok(list)
+    Ok((list, info))
 }
 
 #[cfg(test)]

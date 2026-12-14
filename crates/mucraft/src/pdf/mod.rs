@@ -1,5 +1,6 @@
 //! PDF file structure: objects, parsing, cross references, documents, pages.
 
+pub mod acrobat;
 pub mod document;
 pub mod forms;
 pub mod incremental;

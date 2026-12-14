@@ -25,6 +25,8 @@ pub struct IncrementalWriter<'a> {
     xref_stream: bool,
     next: u32,
     objs: BTreeMap<u32, (u16, Object)>,
+    /// A new document information dictionary for the trailer.
+    info: Option<ObjRef>,
 }
 
 impl<'a> IncrementalWriter<'a> {
@@ -44,7 +46,7 @@ impl<'a> IncrementalWriter<'a> {
         let xref_stream = !data.get(p..).map(|d| d.starts_with(b"xref")).unwrap_or(false);
         let size = doc.trailer().get_int(b"Size").unwrap_or(0).max(0) as usize;
         let next = size.max(doc.object_count()).max(1) as u32;
-        Ok(IncrementalWriter { doc, prev, xref_stream, next, objs: BTreeMap::new() })
+        Ok(IncrementalWriter { doc, prev, xref_stream, next, objs: BTreeMap::new(), info: None })
     }
 
     pub fn doc(&self) -> &Document {
@@ -55,6 +57,15 @@ impl<'a> IncrementalWriter<'a> {
     pub fn update(&mut self, r: ObjRef, o: Object) {
         let gen = self.doc.generation(r.num);
         self.objs.insert(r.num, (gen, o));
+        // A number past the file's objects is a new object.
+        if r.num >= self.next {
+            self.next = r.num + 1;
+        }
+    }
+
+    /// Points the trailer to a (new) document information dictionary.
+    pub fn set_info(&mut self, r: ObjRef) {
+        self.info = Some(r);
     }
 
     /// Adds a new object, returning its reference.
@@ -139,6 +150,9 @@ impl<'a> IncrementalWriter<'a> {
             if let Some(v) = old.get(key) {
                 trailer.set(key, v.clone());
             }
+        }
+        if let Some(r) = self.info {
+            trailer.set(b"Info", Object::Ref(r));
         }
         // Keep the permanent identifier, change the per-revision one.
         let id0 = old.get(b"ID").and_then(|i| i.as_array().and_then(|a| a.first().cloned()));
