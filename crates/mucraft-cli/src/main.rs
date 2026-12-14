@@ -17,7 +17,10 @@ fn usage() -> ! {
     eprintln!(
         "MuCraft {} — fast MIT-licensed PDF toolkit\n\n\
 usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft draw  [-r DPI] [-o OUT] [-F png|ppm|pam|txt] [-A] [-T THREADS] [-p PASSWORD] FILE [PAGES]\n  \
-mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n\n\
+mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n  \
+mucraft clean [-d] [-z] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -d decompress, -z compress; drops encryption)\n  \
+mucraft merge [-z] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft form  FILE                 (list form fields)\n  \
+mucraft fill  [-z] IN OUT NAME=VALUE ...\n\n\
 OUT may contain %d for the page number (default: out%d.png).\n\
 PAGES: e.g. 1,3-5,N (N = last page). -A disables annotations.",
         env!("CARGO_PKG_VERSION")
@@ -298,12 +301,120 @@ fn cmd_bench(a: &Args) {
     println!("best: {:.1} ms total, {:.2} ms/page", best, best / pages.len().max(1) as f64);
 }
 
+fn write_out(path: &str, data: mucraft::Result<Vec<u8>>) {
+    match data {
+        Ok(d) => {
+            if let Err(e) = std::fs::write(path, d) {
+                eprintln!("error: writing {path}: {e}");
+                exit(1)
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            exit(1)
+        }
+    }
+}
+
+fn write_opts(argv: &[String]) -> mucraft::pdf::writer::WriteOptions {
+    mucraft::pdf::writer::WriteOptions { decompress: argv.iter().any(|a| a == "-d"), compress: argv.iter().any(|a| a == "-z") }
+}
+
+fn cmd_clean(argv: &[String]) {
+    let a = parse_args(&argv.iter().filter(|x| *x != "-d" && *x != "-z").cloned().collect::<Vec<_>>());
+    let Some(out) = a.pages.clone() else { usage() };
+    let rest: Vec<&String> = argv.iter().filter(|x| !x.starts_with('-')).collect();
+    let pages_spec = rest.get(2).map(|s| s.as_str());
+    let doc = open(&a);
+    let pages = pages_spec.map(|p| parse_pages(Some(p), doc.page_count()));
+    write_out(&out, mucraft::pdf::writer::clean(&doc, pages.as_deref(), write_opts(argv)));
+}
+
+fn cmd_merge(argv: &[String]) {
+    let mut out = None;
+    let mut inputs: Vec<(mucraft::Document, Option<String>)> = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        let s = &argv[i];
+        if s == "-o" {
+            i += 1;
+            out = argv.get(i).cloned();
+        } else if s == "-z" || s == "-d" {
+        } else if std::path::Path::new(s).is_file() {
+            match mucraft::Document::open(s) {
+                Ok(d) => {
+                    if d.needs_password() && !d.authenticate("") {
+                        eprintln!("error: {s} is encrypted");
+                        exit(1)
+                    }
+                    inputs.push((d, None))
+                }
+                Err(e) => {
+                    eprintln!("error: cannot open {s}: {e}");
+                    exit(1)
+                }
+            }
+        } else if let Some(last) = inputs.last_mut() {
+            last.1 = Some(s.clone());
+        } else {
+            usage();
+        }
+        i += 1;
+    }
+    let Some(out) = out else { usage() };
+    if inputs.is_empty() {
+        usage();
+    }
+    let list: Vec<(mucraft::Document, Vec<usize>)> = inputs
+        .into_iter()
+        .map(|(d, p)| {
+            let pages = parse_pages(p.as_deref(), d.page_count());
+            (d, pages)
+        })
+        .collect();
+    write_out(&out, mucraft::pdf::writer::merge(&list, write_opts(argv)));
+}
+
+fn cmd_form(argv: &[String]) {
+    let a = parse_args(argv);
+    let doc = open(&a);
+    let fields = mucraft::pdf::forms::fields(&doc);
+    if fields.is_empty() {
+        println!("no form fields");
+    }
+    for f in fields {
+        let opts = if f.options.is_empty() { String::new() } else { format!(" options={:?}", f.options) };
+        println!("{} [{}] = {:?}{}", f.name, f.kind, f.value, opts);
+    }
+}
+
+fn cmd_fill(argv: &[String]) {
+    let pos: Vec<&String> = argv.iter().filter(|x| !x.starts_with('-')).collect();
+    if pos.len() < 3 {
+        usage();
+    }
+    let a = parse_args(&[pos[0].clone()]);
+    let doc = open(&a);
+    let values: Vec<(String, String)> = pos[2..]
+        .iter()
+        .filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+        .collect();
+    write_out(pos[1], mucraft::pdf::forms::fill(&doc, &values, write_opts(argv)));
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
         usage();
     }
     let cmd = argv[0].as_str();
+    match cmd {
+        "clean" => return cmd_clean(&argv[1..]),
+        "merge" => return cmd_merge(&argv[1..]),
+        "form" => return cmd_form(&argv[1..]),
+        "fill" => return cmd_fill(&argv[1..]),
+        _ => {}
+    }
     let a = parse_args(&argv[1..]);
     match cmd {
         "info" => cmd_info(&a),

@@ -46,6 +46,12 @@ The library has **no dependencies** beyond `std`.
 - Optional content (OCGs/OCMDs), annotation appearance streams and inline images.
 - ICC colour management: matrix/TRC, gray TRC and LUT profiles (mft1, mft2, mAB) with XYZ or Lab connection spaces, relative colorimetric intent with black point compensation. Embedded ICCBased profiles are honoured. DeviceCMYK uses `$MUCRAFT_CMYK_ICC` or an installed system CMYK profile (Ghostscript/colord); without one, a SWOP-like approximation is used.
 
+**Writing and editing**
+- PDF writer: copies objects from one or more documents with renumbering and garbage collection, writes a fresh unencrypted file, optionally decompressing (generic filters only; image codecs are kept) or Flate-compressing streams.
+- `clean`: rewrite a file, optionally keeping only some pages; removes encryption.
+- `merge`: build a new document from page ranges of several files (inherited attributes are made explicit; links to dropped pages become null).
+- Forms (AcroForm): list fields with fully qualified names, values and options; fill text, choice, check box and radio fields, regenerating text appearances (DA font/size/colour, quadding, /MK background and border) and switching button appearance states.
+
 **Text extraction**
 - A device that collects characters with their positions and Unicode values.
 - Layout into lines and blocks, with space insertion.
@@ -66,6 +72,10 @@ mucraft draw  -F txt file.pdf               # text to stdout
 mucraft draw  -T 8 -r 300 -o p%d.png big.pdf   # render pages on 8 threads
 mucraft text  -p secret encrypted.pdf
 mucraft bench -r 150 -n 3 file.pdf          # rendering benchmark
+mucraft clean -z in.pdf out.pdf 1-10        # rewrite (compressed), first 10 pages
+mucraft merge -o all.pdf a.pdf b.pdf 2-5 c.pdf N
+mucraft form  form.pdf                      # list fields
+mucraft fill  form.pdf filled.pdf name=Ali agree=Yes city=Samarkand
 ```
 
 ## Library
@@ -125,7 +135,7 @@ A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousand
 ## Not yet implemented
 
 - Other document formats MuPDF supports: XPS, EPUB/FB2/HTML, CBZ, SVG, and image-as-document.
-- PDF writing: clean, merge, linearize, edit, and filling forms.
+- Incremental saving (needed to keep existing signatures valid), linearization and object-stream output.
 - JavaScript, digital signatures and redaction.
 - Overprint simulation, output intents, and exact non-isolated/knockout group semantics.
 - A CJK fallback for non-embedded CID fonts that have no ToUnicode map.

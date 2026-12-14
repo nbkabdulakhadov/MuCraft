@@ -261,3 +261,21 @@ def jpx_res(p, r):
     return '<< /XObject << /J1 %d 0 R /J2 %d 0 R >> >>' % (i1, i2)
 
 simple('jpx.pdf', 'q 192 0 0 128 20 160 cm /J1 Do Q q 192 0 0 128 20 20 cm /J2 Do Q', extra=jpx_res)
+
+# 11. AcroForm: text field, check box with on/off appearances, combo box
+def form_pdf():
+    p = PDF()
+    cat = p.reserve(); pages = p.reserve(); page = p.reserve()
+    helv = p.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>')
+    on = p.add(PDF.stream('/Type /XObject /Subtype /Form /BBox [0 0 20 20]', '0 g 4 4 12 12 re f'))
+    off = p.add(PDF.stream('/Type /XObject /Subtype /Form /BBox [0 0 20 20]', '0 G 1 w 0.5 0.5 19 19 re S'))
+    tx = p.add('<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [50 200 250 225] /DA (/Helv 12 Tf 0 0 1 rg) /F 4 /P %d 0 R /MK << /BG [0.9 0.9 0.9] >> >>' % page)
+    cb = p.add('<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree) /Rect [50 150 70 170] /V /Off /AS /Off /F 4 /P %d 0 R /AP << /N << /Yes %d 0 R /Off %d 0 R >> >> >>' % (page, on, off))
+    ch = p.add('<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (city) /Opt [(Tashkent) (Samarkand) (Bukhara)] /Rect [50 100 250 125] /DA (/Helv 0 Tf 0 g) /F 4 /P %d 0 R >>' % page)
+    c = p.add(PDF.stream('', 'BT /F1 14 Tf 50 250 Td (Form test) Tj ET'))
+    p.set(page, '<< /Type /Page /Parent %d 0 R /MediaBox [0 0 300 300] /Contents %d 0 R /Resources << /Font << /F1 %d 0 R >> >> /Annots [%d 0 R %d 0 R %d 0 R] >>' % (pages, c, helv, tx, cb, ch))
+    p.set(pages, '<< /Type /Pages /Kids [%d 0 R] /Count 1 >>' % page)
+    p.set(cat, '<< /Type /Catalog /Pages %d 0 R /AcroForm << /Fields [%d 0 R %d 0 R %d 0 R] /DR << /Font << /Helv %d 0 R >> >> /DA (/Helv 0 Tf 0 g) >> >>' % (pages, tx, cb, ch, helv))
+    p.save('form.pdf', cat)
+
+form_pdf()
