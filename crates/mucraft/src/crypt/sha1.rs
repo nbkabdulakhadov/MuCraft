@@ -53,11 +53,12 @@ impl Sha1 {
             self.buf[self.len..self.len + n].copy_from_slice(&data[..n]);
             self.len += n;
             data = &data[n..];
-            if self.len == 64 {
-                let b = self.buf;
-                self.block(&b);
-                self.len = 0;
+            if self.len < 64 {
+                return;
             }
+            let b = self.buf;
+            self.block(&b);
+            self.len = 0;
         }
         while data.len() >= 64 {
             self.block(&data[..64]);
@@ -105,5 +106,15 @@ mod tests {
         assert_eq!(hex(&sha1(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
         assert_eq!(hex(&sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
         assert_eq!(hex(&sha1(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")), "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+    }
+
+    #[test]
+    fn small_updates_after_partial_block() {
+        let data: Vec<u8> = (0..300u32).map(|i| (i * 7) as u8).collect();
+        let mut h = Sha1::new();
+        for c in data.chunks(3) {
+            h.update(c);
+        }
+        assert_eq!(h.finalize(), sha1(&data));
     }
 }

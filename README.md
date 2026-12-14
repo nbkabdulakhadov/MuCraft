@@ -63,7 +63,9 @@ The library has **no dependencies** beyond `std`.
 - Incremental saving: changed and new objects are appended after the untouched original bytes with a new cross-reference section (a table or an xref stream, matching the file) linked by `/Prev`; objects of encrypted files (RC4, AES-128, AES-256) are encrypted with the file key. `fill` saves this way by default, so existing signatures stay valid (in signed documents the catalog and form dictionary are left unchanged); `-g` rewrites the whole file instead.
 
 **Digital signatures**
-- `verify`: finds signature fields and checks each one: byte-range coverage (and whether later incremental updates exist), the CMS/PKCS#7 message digest (adbe.pkcs7.detached, adbe.pkcs7.sha1, ETSI.CAdES.detached; SHA-1/256/384/512), and the RSA PKCS#1 v1.5 signature over the signed attributes; adbe.x509.rsa_sha1 is supported too. Signer/issuer names and signing time are reported. Own DER parser, SHA-1 and big-integer code; no external crypto.
+- `verify`: finds signature fields and checks each one: byte-range coverage (and whether later incremental updates exist), the CMS/PKCS#7 message digest (adbe.pkcs7.detached, adbe.pkcs7.sha1, ETSI.CAdES.detached; SHA-1/256/384/512), and the signer's RSA PKCS#1 v1.5 or ECDSA (P-256, P-384, P-521) signature over the signed attributes; adbe.x509.rsa_sha1 is supported too. The signer certificate's path is built through the embedded certificates to a trust anchor (the system CA bundle and `-t` files), checking each certificate's signature, validity period and CA flags.
+- `sign`: signs an existing empty signature field or a new invisible or visible one (`-g PAGE:x0,y0,x1,y1`, with a generated appearance), as an incremental update, so earlier signatures stay valid. The `/Contents` is a detached CMS SignedData (adbe.pkcs7.detached) with content-type, signing-time, message-digest and ESS signing-certificate-v2 attributes and the certificate chain; SHA-256/384/512. Keys: PKCS#12 files (PBES2/AES with the HMAC integrity check), PEM or DER certificates plus PKCS#1, SEC 1 or PKCS#8 keys (also PBES2-encrypted); RSA keys sign with PKCS#1 v1.5 (CRT), EC keys with deterministic ECDSA (RFC 6979). `tools/signtest.sh` checks the output with mutool, poppler's pdfsig and `openssl cms -verify`.
+- Own DER reader/writer, big-integer (Montgomery), elliptic-curve, SHA-1/2, HMAC, PBKDF2 and PKCS#12 key-derivation code; no external crypto.
 
 **JavaScript**
 - A compact JavaScript interpreter (ES5 subset: functions/closures, objects, arrays, exceptions, `switch`, `for-in`, string/number/array/Math built-ins) with a step limit. No regular expressions.
@@ -93,7 +95,8 @@ mucraft clean -z in.pdf out.pdf 1-10        # rewrite (compressed), first 10 pag
 mucraft merge -o all.pdf a.pdf b.pdf 2-5 c.pdf N
 mucraft form  form.pdf                      # list fields
 mucraft fill  form.pdf filled.pdf name=Ali agree=Yes city=Samarkand   # incremental update (-g: rewrite)
-mucraft verify signed.pdf                   # check digital signatures (exit code 3 if invalid)
+mucraft verify -t ca.pem signed.pdf        # check signatures and certificate trust (exit code 3 if invalid)
+mucraft sign  -c me.p12 -P pass -r "Approved" in.pdf signed.pdf   # sign (or -c cert.pem -k key.pem)
 mucraft js    -r form.pdf                   # list (or with -r run) the document's JavaScript
 ```
 
@@ -155,7 +158,8 @@ A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousand
 
 - Other formats MuPDF supports: FB2, plain HTML, GIF/BMP/JPEG XR images; XPS visual brushes; SVG masks, filters, patterns and markers; EPUB tables laid out as grids, floats and CSS box model details.
 - Linearization and object-stream output.
-- Full JavaScript (regular expressions, Date, the complete Acrobat API); creating signatures, ECDSA verification and certificate-chain trust validation; redaction.
+- Full JavaScript (regular expressions, Date, the complete Acrobat API); redaction.
+- Signatures: RSA-PSS and Ed25519, legacy (3DES/RC2) PKCS#12 encryption, RFC 3161 timestamps, revocation checks (CRL/OCSP), long-term validation data, certification (DocMDP) signatures. Private-key arithmetic is not constant-time (fine for signing locally, not for a signing service).
 - Overprint simulation, output intents, and exact non-isolated/knockout group semantics.
 - A CJK fallback for non-embedded CID fonts that have no ToUnicode map.
 - SIMD-optimised JPEG and JPEG 2000 decoding. The JPEG decoder is about 2× slower than libjpeg-turbo, and the JPEG 2000 decoder about 2–3× slower than OpenJPEG.

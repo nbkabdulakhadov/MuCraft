@@ -20,7 +20,8 @@ usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft draw  [-r DPI] [-o OUT] [-
 mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n  \
 mucraft clean [-d] [-z] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -d decompress, -z compress; drops encryption)\n  \
 mucraft merge [-z] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft form  FILE                 (list form fields)\n  \
-mucraft fill  [-g [-z]] [-p PASSWORD] IN OUT NAME=VALUE ...  (incremental update; -g rewrites the file)\n  mucraft verify FILE                (check digital signatures)\n  mucraft js    [-r] FILE            (list JavaScript; -r runs document scripts)\n\n\
+mucraft fill  [-g [-z]] [-p PASSWORD] IN OUT NAME=VALUE ...  (incremental update; -g rewrites the file)\n  mucraft verify [-t CA.pem]... [-T] FILE   (check signatures and certificate trust; -T: no system CAs)\n  \
+mucraft sign  -c CERT.p12|CERT.pem [-k KEY.pem] [-P PASS] [-f FIELD | -g PAGE:x0,y0,x1,y1]\n                [-r REASON] [-l LOCATION] [-C CONTACT] [-H sha256|sha384|sha512] IN OUT\n  mucraft js    [-r] FILE            (list JavaScript; -r runs document scripts)\n\n\
 OUT may contain %d for the page number (default: out%d.png).\n\
 PAGES: e.g. 1,3-5,N (N = last page). -A disables annotations.",
         env!("CARGO_PKG_VERSION")
@@ -491,10 +492,31 @@ fn cmd_fill(argv: &[String]) {
 }
 
 fn cmd_verify(argv: &[String]) {
-    use mucraft::pdf::signature::{verify_all, Status};
-    let a = parse_args(argv);
+    use mucraft::crypt::x509::{load_certificates, system_anchors, Trust};
+    use mucraft::pdf::signature::{verify_with, Status};
+    // -t FILE adds trusted certificates (PEM or DER); -T ignores the system store.
+    let mut anchors = if argv.iter().any(|a| a == "-T") { Vec::new() } else { system_anchors() };
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        if argv[i] == "-t" {
+            i += 1;
+            let Some(f) = argv.get(i) else { usage() };
+            match std::fs::read(f) {
+                Ok(d) => anchors.extend(load_certificates(&d)),
+                Err(e) => {
+                    eprintln!("error: cannot read {f}: {e}");
+                    exit(1)
+                }
+            }
+        } else if argv[i] != "-T" {
+            rest.push(argv[i].clone());
+        }
+        i += 1;
+    }
+    let a = parse_args(&rest);
     let doc = open(&a);
-    let sigs = verify_all(&doc);
+    let sigs = verify_with(&doc, &anchors);
     if sigs.is_empty() {
         println!("no signatures");
         return;
@@ -522,7 +544,11 @@ fn cmd_verify(argv: &[String]) {
         if !s.issuer.is_empty() {
             println!("  issuer: {}", s.issuer);
         }
-        println!("  type: {} ({})", s.sub_filter, s.digest_algorithm);
+        if s.key.is_empty() {
+            println!("  type: {} ({})", s.sub_filter, s.digest_algorithm);
+        } else {
+            println!("  type: {} ({}, {})", s.sub_filter, s.digest_algorithm, s.key);
+        }
         if let Some(t) = &s.signing_time {
             println!("  time: {t}");
         }
@@ -530,11 +556,86 @@ fn cmd_verify(argv: &[String]) {
             println!("  reason: {r}");
         }
         println!("  covers whole document: {}", if s.covers_whole_file { "yes" } else { "no (changed after signing by incremental update)" });
-        println!("  certificate trust: not checked (no trust store)");
+        match &s.trust {
+            Trust::Trusted { anchor } => println!("  certificate: trusted (chain to {anchor})"),
+            Trust::Untrusted(why) => println!("  certificate: not trusted ({why})"),
+        }
     }
     if bad {
         exit(3);
     }
+}
+
+fn cmd_sign(argv: &[String]) {
+    use mucraft::crypt::hash::HashAlg;
+    use mucraft::pdf::sign::{sign, SignOptions};
+    let mut opts = SignOptions::default();
+    let (mut cert, mut key, mut pass, mut doc_pass) = (None, None, None, None);
+    let mut pos = Vec::new();
+    let mut i = 0;
+    let val = |i: &mut usize| -> String {
+        *i += 1;
+        argv.get(*i).cloned().unwrap_or_else(|| usage())
+    };
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "-c" => cert = Some(val(&mut i)),
+            "-k" => key = Some(val(&mut i)),
+            "-P" => pass = Some(val(&mut i)),
+            "-p" => doc_pass = Some(val(&mut i)),
+            "-f" => opts.field = Some(val(&mut i)),
+            "-r" => opts.reason = Some(val(&mut i)),
+            "-l" => opts.location = Some(val(&mut i)),
+            "-C" => opts.contact = Some(val(&mut i)),
+            "-H" => {
+                let h = val(&mut i);
+                opts.digest = HashAlg::from_name(&h).unwrap_or_else(|| {
+                    eprintln!("error: unknown digest {h}");
+                    exit(2)
+                })
+            }
+            "-g" => {
+                // -g PAGE:x0,y0,x1,y1 — visible signature on a new field.
+                let g = val(&mut i);
+                let (pg, r) = g.split_once(':').unwrap_or(("1", &g));
+                let v: Vec<f32> = r.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if v.len() != 4 {
+                    usage();
+                }
+                opts.page = pg.parse::<usize>().unwrap_or(1).max(1) - 1;
+                opts.rect = Some(mucraft::geom::Rect::from_corners(v[0], v[1], v[2], v[3]));
+            }
+            s if s.starts_with('-') => usage(),
+            _ => pos.push(argv[i].clone()),
+        }
+        i += 1;
+    }
+    if pos.len() != 2 {
+        usage();
+    }
+    let Some(cert) = cert else {
+        eprintln!("error: -c CERT (PKCS#12 file or PEM certificate) is required");
+        exit(2)
+    };
+    let read = |f: &str| {
+        std::fs::read(f).unwrap_or_else(|e| {
+            eprintln!("error: cannot read {f}: {e}");
+            exit(1)
+        })
+    };
+    let cert_data = read(&cert);
+    let key_data = key.as_deref().map(read);
+    let id = match mucraft::crypt::keys::load_identity(&cert_data, key_data.as_deref(), pass.as_deref()) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("error: {e}");
+            exit(1)
+        }
+    };
+    let mut a = parse_args(&[pos[0].clone()]);
+    a.password = doc_pass;
+    let doc = open(&a);
+    write_out(&pos[1], sign(&doc, &id, &opts));
 }
 
 fn cmd_js(argv: &[String]) {
@@ -568,6 +669,7 @@ fn main() {
         "form" => return cmd_form(&argv[1..]),
         "fill" => return cmd_fill(&argv[1..]),
         "verify" => return cmd_verify(&argv[1..]),
+        "sign" => return cmd_sign(&argv[1..]),
         "js" => return cmd_js(&argv[1..]),
         _ => {}
     }

@@ -1,16 +1,15 @@
 //! Digital signatures (ISO 32000-1 §12.8): finding signature fields and
-//! verifying them — byte-range coverage, CMS (PKCS#7) message digest and
-//! RSA PKCS#1 v1.5 signature over the signed attributes.
-//!
-//! Certificate chains are not validated against a trust store; the signer
-//! certificate's subject and issuer are reported.
+//! verifying them — byte-range coverage, the CMS (PKCS#7) message digest,
+//! the signer's RSA (PKCS#1 v1.5) or ECDSA signature over the signed
+//! attributes, and the signer certificate's path to a trust anchor (the
+//! system CA bundle plus caller-supplied certificates).
 
 use super::document::Document;
 use super::forms;
 use super::object::Object;
-use crate::crypt::asn1::{children, name_text, oid, read, Tlv};
-use crate::crypt::rsa::{digest_info_prefix, verify_pkcs1};
-use crate::crypt::{Sha1, Sha256, Sha384, Sha512};
+use crate::crypt::asn1::{children, oid, read, Tlv};
+use crate::crypt::hash::HashAlg;
+use crate::crypt::x509::{self, Certificate, Trust};
 use crate::font::encodings::decode_pdf_text_string;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -37,105 +36,13 @@ pub struct SignatureInfo {
     pub reason: Option<String>,
     pub location: Option<String>,
     pub digest_algorithm: String,
+    /// Signer key, e.g. "RSA 2048" or "EC P-256".
+    pub key: String,
     pub status: Status,
     /// True if the byte range covers the whole file (no later changes).
     pub covers_whole_file: bool,
-}
-
-enum Hasher {
-    S1(Sha1),
-    S256(Sha256),
-    S384(Sha384),
-    S512(Sha512),
-}
-
-impl Hasher {
-    fn new(alg: &str) -> Option<Hasher> {
-        Some(match alg {
-            "sha1" => Hasher::S1(Sha1::new()),
-            "sha256" => Hasher::S256(Sha256::new()),
-            "sha384" => Hasher::S384(Sha384::new()),
-            "sha512" => Hasher::S512(Sha512::new()),
-            _ => return None,
-        })
-    }
-    fn update(&mut self, d: &[u8]) {
-        match self {
-            Hasher::S1(h) => h.update(d),
-            Hasher::S256(h) => h.update(d),
-            Hasher::S384(h) => h.update(d),
-            Hasher::S512(h) => h.update(d),
-        }
-    }
-    fn finish(self) -> Vec<u8> {
-        match self {
-            Hasher::S1(h) => h.finalize().to_vec(),
-            Hasher::S256(h) => h.finalize().to_vec(),
-            Hasher::S384(h) => h.finalize().to_vec(),
-            Hasher::S512(h) => h.finalize().to_vec(),
-        }
-    }
-}
-
-fn hash(alg: &str, parts: &[&[u8]]) -> Option<Vec<u8>> {
-    let mut h = Hasher::new(alg)?;
-    for p in parts {
-        h.update(p);
-    }
-    Some(h.finish())
-}
-
-fn digest_name(oid_s: &str) -> Option<&'static str> {
-    Some(match oid_s {
-        "1.3.14.3.2.26" => "sha1",
-        "2.16.840.1.101.3.4.2.1" => "sha256",
-        "2.16.840.1.101.3.4.2.2" => "sha384",
-        "2.16.840.1.101.3.4.2.3" => "sha512",
-        // RSA-with-hash OIDs used in place of a plain digest algorithm.
-        "1.2.840.113549.1.1.5" => "sha1",
-        "1.2.840.113549.1.1.11" => "sha256",
-        "1.2.840.113549.1.1.12" => "sha384",
-        "1.2.840.113549.1.1.13" => "sha512",
-        _ => return None,
-    })
-}
-
-struct Cert<'a> {
-    serial: &'a [u8],
-    issuer_raw: &'a [u8],
-    subject: String,
-    issuer: String,
-    /// (modulus, exponent) for RSA keys.
-    rsa: Option<(&'a [u8], &'a [u8])>,
-    key_alg: String,
-}
-
-fn strip(mut v: &[u8]) -> &[u8] {
-    while v.len() > 1 && v[0] == 0 {
-        v = &v[1..];
-    }
-    v
-}
-
-fn parse_cert(raw: &[u8]) -> Option<Cert<'_>> {
-    let (cert, _) = read(raw)?;
-    let parts = children(cert.value);
-    let tbs = children(parts.first()?.value);
-    // Optional [0] version.
-    let off = if tbs.first()?.tag == 0xA0 { 1 } else { 0 };
-    let serial = tbs.get(off)?.value;
-    let issuer = tbs.get(off + 2)?;
-    let subject = tbs.get(off + 4)?;
-    let spki = children(tbs.get(off + 5)?.value);
-    let alg = oid(children(spki.first()?.value).first()?.value);
-    let mut rsa = None;
-    if alg == "1.2.840.113549.1.1.1" {
-        let bits = spki.get(1)?.value;
-        let (key, _) = read(bits.get(1..)?)?;
-        let k = children(key.value);
-        rsa = Some((strip(k.first()?.value), strip(k.get(1)?.value)));
-    }
-    Some(Cert { serial, issuer_raw: issuer.raw, subject: name_text(subject.value), issuer: name_text(issuer.value), rsa, key_alg: alg })
+    /// Certificate path validation result.
+    pub trust: Trust,
 }
 
 struct CmsResult {
@@ -143,26 +50,26 @@ struct CmsResult {
     signer: String,
     issuer: String,
     alg: String,
+    key: String,
     time: Option<String>,
+    trust: Trust,
 }
 
 fn utc_time(t: &Tlv<'_>) -> String {
-    let s = String::from_utf8_lossy(t.value).into_owned();
-    if s.len() >= 12 {
-        let (yy, rest) = if t.tag == 0x18 { (s[..4].to_string(), &s[4..]) } else {
-            let y: u32 = s[..2].parse().unwrap_or(0);
-            (format!("{}", if y < 50 { 2000 + y } else { 1900 + y }), &s[2..])
-        };
-        if rest.len() >= 10 {
-            return format!("{}-{}-{} {}:{}:{} UTC", yy, &rest[0..2], &rest[2..4], &rest[4..6], &rest[6..8], &rest[8..10]);
-        }
-    }
-    s
+    x509::parse_time(t).map(x509::format_time).unwrap_or_else(|| String::from_utf8_lossy(t.value).into_owned())
 }
 
-/// Verifies a detached CMS SignedData over `content_digest_of`.
-fn verify_cms(der: &[u8], data_parts: &[&[u8]], sha1_inner: bool) -> CmsResult {
-    let mut res = CmsResult { status: Status::Invalid("bad CMS".into()), signer: String::new(), issuer: String::new(), alg: String::new(), time: None };
+/// Verifies a detached CMS SignedData over the byte ranges `data_parts`.
+fn verify_cms(der: &[u8], data_parts: &[&[u8]], sha1_inner: bool, anchors: &[Certificate]) -> CmsResult {
+    let mut res = CmsResult {
+        status: Status::Invalid("bad CMS".into()),
+        signer: String::new(),
+        issuer: String::new(),
+        alg: String::new(),
+        key: String::new(),
+        time: None,
+        trust: Trust::Untrusted("not checked".into()),
+    };
     let Some((ci, _)) = read(der) else { return res };
     let ci = children(ci.value);
     if ci.len() < 2 || oid(ci[0].value) != "1.2.840.113549.1.7.2" {
@@ -173,23 +80,23 @@ fn verify_cms(der: &[u8], data_parts: &[&[u8]], sha1_inner: bool) -> CmsResult {
     let sd = children(sd.value);
     // version, digestAlgorithms, encapContentInfo, [0] certificates?, [1] crls?, signerInfos
     let encap = sd.get(2).map(|t| children(t.value)).unwrap_or_default();
-    let certs: Vec<Cert<'_>> = sd.iter().filter(|t| t.tag == 0xA0).flat_map(|t| children(t.value)).filter_map(|c| parse_cert(c.raw)).collect();
+    let certs: Vec<Certificate> = sd.iter().filter(|t| t.tag == 0xA0).flat_map(|t| children(t.value)).filter_map(|c| Certificate::parse(c.raw)).collect();
     let Some(signer_infos) = sd.last().filter(|t| t.tag == 0x31) else { return res };
     let Some(si) = children(signer_infos.value).into_iter().next() else { return res };
     let si = children(si.value);
     // version, sid, digestAlgorithm, [0] signedAttrs?, signatureAlgorithm, signature
     let sid = si.get(1);
     let dig_alg = si.get(2).and_then(|t| children(t.value).first().map(|o| oid(o.value))).unwrap_or_default();
-    let Some(alg) = digest_name(&dig_alg) else {
+    let Some(h) = HashAlg::from_oid(&dig_alg) else {
         res.status = Status::Unsupported(format!("digest algorithm {dig_alg}"));
         return res;
     };
-    res.alg = alg.to_string();
+    res.alg = h.name().to_string();
     let signed_attrs = si.get(3).filter(|t| t.tag == 0xA0);
     let sig_idx = if signed_attrs.is_some() { 5 } else { 4 };
     let sig_alg = si.get(sig_idx - 1).and_then(|t| children(t.value).first().map(|o| oid(o.value))).unwrap_or_default();
     let Some(signature) = si.get(sig_idx).map(|t| t.value) else { return res };
-    // Find the signer certificate (issuerAndSerialNumber).
+    // The signer certificate (issuerAndSerialNumber).
     let cert = sid.and_then(|s| {
         let p = children(s.value);
         if s.tag == 0x30 && p.len() == 2 {
@@ -201,19 +108,20 @@ fn verify_cms(der: &[u8], data_parts: &[&[u8]], sha1_inner: bool) -> CmsResult {
     if let Some(c) = cert {
         res.signer = c.subject.clone();
         res.issuer = c.issuer.clone();
+        res.key = c.key.describe();
     }
     // Content digest.
     let content_digest = if sha1_inner {
         // adbe.pkcs7.sha1: the signed content is the SHA-1 of the ranges.
-        let inner = hash("sha1", data_parts).unwrap_or_default();
+        let inner = HashAlg::Sha1.digest(data_parts);
         let econtent = encap.get(1).and_then(|t| read(t.value).map(|(o, _)| o.value.to_vec()));
         if econtent.as_deref() != Some(&inner[..]) {
             res.status = Status::DigestMismatch;
             return res;
         }
-        hash(alg, &[&inner]).unwrap_or_default()
+        h.digest(&[&inner])
     } else {
-        hash(alg, data_parts).unwrap_or_default()
+        h.digest(data_parts)
     };
     // What the signature is computed over.
     let to_verify: Vec<u8> = match signed_attrs {
@@ -238,7 +146,7 @@ fn verify_cms(der: &[u8], data_parts: &[&[u8]], sha1_inner: bool) -> CmsResult {
             // DER of the attributes with the SET OF tag (0x31).
             let mut v = sa.raw.to_vec();
             v[0] = 0x31;
-            hash(alg, &[&v]).unwrap_or_default()
+            h.digest(&[&v])
         }
         None => content_digest,
     };
@@ -246,16 +154,16 @@ fn verify_cms(der: &[u8], data_parts: &[&[u8]], sha1_inner: bool) -> CmsResult {
         res.status = Status::Unsupported("signer certificate not embedded".into());
         return res;
     };
-    let Some((n, e)) = cert.rsa else {
-        res.status = Status::Unsupported(format!("public key algorithm {} (only RSA is verified)", cert.key_alg));
-        return res;
-    };
-    if !(sig_alg.starts_with("1.2.840.113549.1.1.")) {
-        res.status = Status::Unsupported(format!("signature algorithm {sig_alg}"));
+    if sig_alg == "1.2.840.113549.1.1.10" {
+        res.status = Status::Unsupported("RSASSA-PSS signatures".into());
         return res;
     }
-    let ok = verify_pkcs1(n, e, signature, &to_verify, digest_info_prefix(alg).unwrap_or(&[]));
-    res.status = if ok { Status::Valid } else { Status::BadSignature };
+    res.status = match cert.key.verify_digest(&sig_alg, h, &to_verify, signature) {
+        Ok(true) => Status::Valid,
+        Ok(false) => Status::BadSignature,
+        Err(m) => Status::Unsupported(m),
+    };
+    res.trust = x509::evaluate(cert, &certs, anchors, x509::now());
     res
 }
 
@@ -263,8 +171,14 @@ fn opt_text(doc: &Document, d: &super::object::Dict, k: &[u8]) -> Option<String>
     doc.dict_get(d, k).as_string().map(decode_pdf_text_string)
 }
 
-/// Finds and verifies all signed signature fields.
+/// Finds and verifies all signed signature fields, checking certificates
+/// against the system trust store.
 pub fn verify_all(doc: &Document) -> Vec<SignatureInfo> {
+    verify_with(doc, &x509::system_anchors())
+}
+
+/// Like [`verify_all`] with an explicit set of trust anchors.
+pub fn verify_with(doc: &Document, anchors: &[Certificate]) -> Vec<SignatureInfo> {
     let data = doc.data();
     let mut out = Vec::new();
     for f in forms::fields(doc) {
@@ -286,8 +200,10 @@ pub fn verify_all(doc: &Document) -> Vec<SignatureInfo> {
             reason: opt_text(doc, sd, b"Reason"),
             location: opt_text(doc, sd, b"Location"),
             digest_algorithm: String::new(),
+            key: String::new(),
             status: Status::Invalid("missing byte range".into()),
             covers_whole_file: false,
+            trust: Trust::Untrusted("not checked".into()),
         };
         let br: Vec<usize> = doc.dict_get(sd, b"ByteRange").as_array().map(|a| a.iter().filter_map(|x| doc.resolve(x).as_int()).map(|v| v.max(0) as usize).collect()).unwrap_or_default();
         if br.len() < 4 || br.len() % 2 != 0 {
@@ -320,8 +236,10 @@ pub fn verify_all(doc: &Document) -> Vec<SignatureInfo> {
         let der = &sig[..der_len.min(sig.len())];
         match sub.as_str() {
             "adbe.pkcs7.detached" | "ETSI.CAdES.detached" | "adbe.pkcs7.sha1" => {
-                let r = verify_cms(der, &parts, sub == "adbe.pkcs7.sha1");
+                let r = verify_cms(der, &parts, sub == "adbe.pkcs7.sha1", anchors);
                 info.status = r.status;
+                info.key = r.key;
+                info.trust = r.trust;
                 if !r.signer.is_empty() {
                     info.signer = r.signer;
                 }
@@ -339,21 +257,18 @@ pub fn verify_all(doc: &Document) -> Vec<SignatureInfo> {
                     _ => None,
                 };
                 info.digest_algorithm = "sha1".into();
-                info.status = match cert_bytes.as_deref().and_then(parse_cert) {
+                info.status = match cert_bytes.as_deref().and_then(Certificate::parse) {
                     Some(c) => {
                         info.signer = c.subject.clone();
                         info.issuer = c.issuer.clone();
-                        let digest = hash("sha1", &parts).unwrap_or_default();
+                        info.key = c.key.describe();
+                        let digest = HashAlg::Sha1.digest(&parts);
                         let sig_val = read(der).map(|(t, _)| t.value).unwrap_or(der);
-                        match c.rsa {
-                            Some((n, e)) => {
-                                if verify_pkcs1(n, e, sig_val, &digest, digest_info_prefix("sha1").unwrap()) {
-                                    Status::Valid
-                                } else {
-                                    Status::BadSignature
-                                }
-                            }
-                            None => Status::Unsupported("non-RSA certificate".into()),
+                        info.trust = x509::evaluate(&c, &[], anchors, x509::now());
+                        match c.key.verify_digest("1.2.840.113549.1.1.5", HashAlg::Sha1, &digest, sig_val) {
+                            Ok(true) => Status::Valid,
+                            Ok(false) => Status::BadSignature,
+                            Err(m) => Status::Unsupported(m),
                         }
                     }
                     None => Status::Invalid("missing /Cert".into()),

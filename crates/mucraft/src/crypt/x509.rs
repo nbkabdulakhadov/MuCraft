@@ -1,0 +1,402 @@
+//! X.509 certificates (RFC 5280): parsing, signature checks with RSA
+//! PKCS#1 v1.5 and ECDSA keys, and certificate-path building to a set of
+//! trust anchors with validity-period and CA checks.
+
+use super::asn1::{children, name_text, oid, read, Tlv};
+use super::bigint::BigUint;
+use super::ec::{curve_by_oid, Curve};
+use super::hash::HashAlg;
+use super::rsa::{digest_info_prefix, verify_pkcs1};
+
+#[derive(Clone)]
+pub enum PublicKey {
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+    Ec { curve: &'static Curve, x: BigUint, y: BigUint },
+    Unsupported(String),
+}
+
+impl std::fmt::Debug for PublicKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PublicKey::Rsa { n, .. } => write!(f, "RSA-{}", BigUint::from_be(n).bits()),
+            PublicKey::Ec { curve, .. } => write!(f, "EC {}", curve.name),
+            PublicKey::Unsupported(o) => write!(f, "unsupported key {o}"),
+        }
+    }
+}
+
+impl PublicKey {
+    /// Parses a SubjectPublicKeyInfo.
+    pub fn from_spki(spki: &[u8]) -> PublicKey {
+        let parts = children(spki);
+        let Some(alg) = parts.first().map(|a| children(a.value)) else { return PublicKey::Unsupported("bad key".into()) };
+        let alg_oid = alg.first().map(|o| oid(o.value)).unwrap_or_default();
+        let bits = parts.get(1).map(|b| b.value.get(1..).unwrap_or(&[])).unwrap_or(&[]);
+        match alg_oid.as_str() {
+            "1.2.840.113549.1.1.1" => {
+                let Some((key, _)) = read(bits) else { return PublicKey::Unsupported("bad RSA key".into()) };
+                let k = children(key.value);
+                match (k.first(), k.get(1)) {
+                    (Some(n), Some(e)) => PublicKey::Rsa { n: strip(n.value).to_vec(), e: strip(e.value).to_vec() },
+                    _ => PublicKey::Unsupported("bad RSA key".into()),
+                }
+            }
+            "1.2.840.10045.2.1" => {
+                let curve_oid = alg.get(1).filter(|t| t.tag == 0x06).map(|o| oid(o.value)).unwrap_or_default();
+                let Some(curve) = curve_by_oid(&curve_oid) else { return PublicKey::Unsupported(format!("EC curve {curve_oid}")) };
+                match curve.decode_point(bits) {
+                    Some((x, y)) => PublicKey::Ec { curve, x, y },
+                    None => PublicKey::Unsupported("invalid EC point".into()),
+                }
+            }
+            o => PublicKey::Unsupported(o.to_string()),
+        }
+    }
+
+    /// Checks `sig` over `data`. `sig_alg` is a signature-algorithm OID; for
+    /// bare key-algorithm OIDs (as some CMS signers write) `hash` is used.
+    pub fn verify(&self, sig_alg: &str, hash: Option<HashAlg>, data: &[u8], sig: &[u8]) -> Result<bool, String> {
+        let h = HashAlg::from_oid(sig_alg).or(match sig_alg {
+            "1.2.840.113549.1.1.1" | "1.2.840.10045.2.1" => hash,
+            _ => None,
+        });
+        let Some(h) = h else { return Err(format!("signature algorithm {}", alg_name(sig_alg))) };
+        let digest = h.digest(&[data]);
+        self.verify_digest(sig_alg, h, &digest, sig)
+    }
+
+    pub fn verify_digest(&self, sig_alg: &str, h: HashAlg, digest: &[u8], sig: &[u8]) -> Result<bool, String> {
+        let is_ec_alg = sig_alg.starts_with("1.2.840.10045.");
+        match self {
+            PublicKey::Rsa { n, e } if !is_ec_alg => Ok(verify_pkcs1(n, e, sig, digest, digest_info_prefix(h.name()).unwrap_or(&[]))),
+            PublicKey::Ec { curve, x, y } if is_ec_alg => {
+                let Some((seq, _)) = read(sig) else { return Ok(false) };
+                let rs = children(seq.value);
+                if rs.len() != 2 {
+                    return Ok(false);
+                }
+                let r = BigUint::from_be(rs[0].value);
+                let s = BigUint::from_be(rs[1].value);
+                Ok(curve.verify(&(x.clone(), y.clone()), digest, &r, &s))
+            }
+            PublicKey::Unsupported(o) => Err(format!("public key algorithm {o}")),
+            _ => Err(format!("signature algorithm {} does not match the key", alg_name(sig_alg))),
+        }
+    }
+
+    /// Short description: "RSA 2048", "EC P-256".
+    pub fn describe(&self) -> String {
+        match self {
+            PublicKey::Rsa { n, .. } => format!("RSA {}", BigUint::from_be(n).bits()),
+            PublicKey::Ec { curve, .. } => format!("EC {}", curve.name),
+            PublicKey::Unsupported(o) => o.clone(),
+        }
+    }
+}
+
+/// Readable name of a signature-algorithm OID.
+pub fn alg_name(o: &str) -> String {
+    match o {
+        "1.2.840.113549.1.1.5" => "sha1WithRSA",
+        "1.2.840.113549.1.1.11" => "sha256WithRSA",
+        "1.2.840.113549.1.1.12" => "sha384WithRSA",
+        "1.2.840.113549.1.1.13" => "sha512WithRSA",
+        "1.2.840.113549.1.1.10" => "RSASSA-PSS",
+        "1.2.840.10045.4.1" => "ecdsa-with-SHA1",
+        "1.2.840.10045.4.3.2" => "ecdsa-with-SHA256",
+        "1.2.840.10045.4.3.3" => "ecdsa-with-SHA384",
+        "1.2.840.10045.4.3.4" => "ecdsa-with-SHA512",
+        "1.3.101.112" => "Ed25519",
+        _ => return o.to_string(),
+    }
+    .to_string()
+}
+
+fn strip(mut v: &[u8]) -> &[u8] {
+    while v.len() > 1 && v[0] == 0 {
+        v = &v[1..];
+    }
+    v
+}
+
+#[derive(Clone, Debug)]
+pub struct Certificate {
+    pub raw: Vec<u8>,
+    pub tbs: Vec<u8>,
+    /// Serial number (INTEGER content bytes).
+    pub serial: Vec<u8>,
+    /// Issuer and subject Name encodings (whole TLVs).
+    pub issuer_raw: Vec<u8>,
+    pub subject_raw: Vec<u8>,
+    pub issuer: String,
+    pub subject: String,
+    /// Validity period (Unix time).
+    pub not_before: i64,
+    pub not_after: i64,
+    pub spki: Vec<u8>,
+    pub key: PublicKey,
+    pub sig_alg: String,
+    pub signature: Vec<u8>,
+    /// basicConstraints cA.
+    pub is_ca: bool,
+    /// keyUsage keyCertSign, when the extension is present.
+    pub key_cert_sign: Option<bool>,
+}
+
+impl Certificate {
+    pub fn parse(raw: &[u8]) -> Option<Certificate> {
+        let (cert, _) = read(raw)?;
+        let parts = children(cert.value);
+        let tbs_tlv = parts.first()?;
+        let sig_alg = oid(children(parts.get(1)?.value).first()?.value);
+        let signature = parts.get(2)?.value.get(1..)?.to_vec();
+        let tbs = children(tbs_tlv.value);
+        let off = if tbs.first()?.tag == 0xA0 { 1 } else { 0 };
+        let serial = tbs.get(off)?.value.to_vec();
+        let issuer = tbs.get(off + 2)?;
+        let validity = children(tbs.get(off + 3)?.value);
+        let subject = tbs.get(off + 4)?;
+        let spki = tbs.get(off + 5)?;
+        let mut c = Certificate {
+            raw: cert.raw.to_vec(),
+            tbs: tbs_tlv.raw.to_vec(),
+            serial,
+            issuer_raw: issuer.raw.to_vec(),
+            subject_raw: subject.raw.to_vec(),
+            issuer: name_text(issuer.value),
+            subject: name_text(subject.value),
+            not_before: validity.first().and_then(parse_time).unwrap_or(i64::MIN),
+            not_after: validity.get(1).and_then(parse_time).unwrap_or(i64::MAX),
+            spki: spki.raw.to_vec(),
+            key: PublicKey::from_spki(spki.value),
+            sig_alg,
+            signature,
+            is_ca: false,
+            key_cert_sign: None,
+        };
+        // Extensions [3].
+        if let Some(ext) = tbs.iter().skip(off + 6).find(|t| t.tag == 0xA3) {
+            let list = read(ext.value).map(|(l, _)| children(l.value)).unwrap_or_default();
+            for e in list {
+                let f = children(e.value);
+                let Some(id) = f.first().map(|o| oid(o.value)) else { continue };
+                let Some(val) = f.last().filter(|t| t.tag == 0x04) else { continue };
+                match id.as_str() {
+                    "2.5.29.19" => {
+                        let bc = read(val.value).map(|(s, _)| children(s.value)).unwrap_or_default();
+                        c.is_ca = bc.first().map(|b| b.tag == 0x01 && b.value.first() == Some(&0xFF)).unwrap_or(false);
+                    }
+                    "2.5.29.15" => {
+                        if let Some((bits, _)) = read(val.value) {
+                            // Bit 5 (keyCertSign) of the first content byte.
+                            c.key_cert_sign = Some(bits.value.get(1).map(|b| b & 0x04 != 0).unwrap_or(false));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(c)
+    }
+
+    /// Checks that `issuer`'s key signed this certificate.
+    pub fn signed_by(&self, issuer: &Certificate) -> bool {
+        issuer.key.verify(&self.sig_alg, None, &self.tbs, &self.signature).unwrap_or(false)
+    }
+
+    pub fn is_self_issued(&self) -> bool {
+        names_match(&self.subject_raw, &self.issuer_raw)
+    }
+
+    fn can_issue(&self) -> bool {
+        self.is_ca && self.key_cert_sign != Some(false)
+    }
+}
+
+fn names_match(a: &[u8], b: &[u8]) -> bool {
+    if a == b {
+        return true;
+    }
+    // Same attributes, different string types.
+    let ta = read(a).map(|(t, _)| name_text(t.value)).unwrap_or_default();
+    let tb = read(b).map(|(t, _)| name_text(t.value)).unwrap_or_default();
+    !ta.is_empty() && ta.eq_ignore_ascii_case(&tb)
+}
+
+/// The result of building a path from a signer certificate to a trust anchor.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Trust {
+    /// A valid path ends at this trust anchor.
+    Trusted { anchor: String },
+    /// No valid path: the reason.
+    Untrusted(String),
+}
+
+/// Builds and checks a certificate path from `leaf` through `pool`
+/// (certificates shipped with the signature) to one of `anchors`, with all
+/// certificates valid at `at` (Unix time).
+pub fn evaluate(leaf: &Certificate, pool: &[Certificate], anchors: &[Certificate], at: i64) -> Trust {
+    let mut cur = leaf.clone();
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..12 {
+        if at < cur.not_before || at > cur.not_after {
+            let when = if at < cur.not_before { "not yet valid" } else { "expired" };
+            return Trust::Untrusted(format!("certificate {when} at signing time: {}", cur.subject));
+        }
+        // The certificate itself is a trust anchor.
+        if anchors.iter().any(|a| a.raw == cur.raw || (a.subject_raw == cur.subject_raw && a.spki == cur.spki)) {
+            return Trust::Trusted { anchor: cur.subject.clone() };
+        }
+        seen.push(cur.raw.clone());
+        let issued_by = |c: &Certificate| names_match(&c.subject_raw, &cur.issuer_raw) && cur.signed_by(c);
+        if let Some(a) = anchors.iter().find(|a| issued_by(a)) {
+            if at > a.not_after {
+                return Trust::Untrusted(format!("trust anchor expired: {}", a.subject));
+            }
+            return Trust::Trusted { anchor: a.subject.clone() };
+        }
+        match pool.iter().find(|c| !seen.contains(&c.raw) && issued_by(c)) {
+            Some(next) => {
+                if !next.can_issue() && !next.is_self_issued() {
+                    return Trust::Untrusted(format!("issuer is not a CA: {}", next.subject));
+                }
+                cur = next.clone();
+            }
+            None => {
+                return Trust::Untrusted(if cur.is_self_issued() && cur.signed_by(&cur) {
+                    format!("self-signed certificate not in the trust store: {}", cur.subject)
+                } else {
+                    format!("issuer certificate not found: {}", cur.issuer)
+                });
+            }
+        }
+    }
+    Trust::Untrusted("certificate path too long".into())
+}
+
+/// Reads certificates from PEM (any number) or DER data.
+pub fn load_certificates(data: &[u8]) -> Vec<Certificate> {
+    let pem = pem_blocks(data, "CERTIFICATE");
+    if !pem.is_empty() {
+        return pem.iter().filter_map(|d| Certificate::parse(d)).collect();
+    }
+    Certificate::parse(data).into_iter().collect()
+}
+
+/// The decoded contents of PEM blocks with the given label.
+pub fn pem_blocks(data: &[u8], label: &str) -> Vec<Vec<u8>> {
+    let text = String::from_utf8_lossy(data);
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let mut out = Vec::new();
+    let mut rest: &str = &text;
+    while let Some(b) = rest.find(&begin) {
+        let after = &rest[b + begin.len()..];
+        let Some(e) = after.find(&end) else { break };
+        let body: String = after[..e].lines().filter(|l| !l.contains(':')).collect::<Vec<_>>().join("");
+        out.push(crate::util::base64_decode(&body));
+        rest = &after[e + end.len()..];
+    }
+    out
+}
+
+/// Trust anchors from the operating system's CA bundle.
+pub fn system_anchors() -> Vec<Certificate> {
+    const BUNDLES: &[&str] = &[
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+        "/usr/local/etc/openssl/cert.pem",
+    ];
+    for b in BUNDLES {
+        if let Ok(d) = std::fs::read(b) {
+            let v = load_certificates(&d);
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
+    Vec::new()
+}
+
+// ---------------------------------------------------------------------------
+// Time
+
+/// Days since 1970-01-01 for a proleptic Gregorian date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// (year, month, day, hour, minute, second) of a Unix time (UTC).
+pub fn civil(t: i64) -> (i64, i64, i64, i64, i64, i64) {
+    let days = t.div_euclid(86400);
+    let secs = t.rem_euclid(86400);
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    (y, m, d, secs / 3600, secs % 3600 / 60, secs % 60)
+}
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// Parses UTCTime / GeneralizedTime (with `Z` or numeric offsets).
+pub fn parse_time(t: &Tlv<'_>) -> Option<i64> {
+    let s = std::str::from_utf8(t.value).ok()?;
+    let (y, rest) = match t.tag {
+        0x17 => {
+            let yy: i64 = s.get(..2)?.parse().ok()?;
+            (if yy < 50 { 2000 + yy } else { 1900 + yy }, s.get(2..)?)
+        }
+        0x18 => (s.get(..4)?.parse().ok()?, s.get(4..)?),
+        _ => return None,
+    };
+    let num = |r: std::ops::Range<usize>| -> Option<i64> { rest.get(r)?.parse().ok() };
+    let (mo, d, h, mi) = (num(0..2)?, num(2..4)?, num(4..6)?, num(6..8)?);
+    let sec = num(8..10).unwrap_or(0);
+    let mut t = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + sec;
+    // Optional offset "+hhmm" / "-hhmm".
+    if let Some(p) = rest.find(['+', '-']) {
+        let sign = if &rest[p..p + 1] == "-" { -1 } else { 1 };
+        let oh: i64 = rest.get(p + 1..p + 3).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let om: i64 = rest.get(p + 3..p + 5).and_then(|v| v.parse().ok()).unwrap_or(0);
+        t -= sign * (oh * 3600 + om * 60);
+    }
+    Some(t)
+}
+
+pub fn format_time(t: i64) -> String {
+    let (y, mo, d, h, mi, s) = civil(t);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn civil_round_trip() {
+        for t in [0i64, 951782400, 1700000000, 4102444800, -86400] {
+            let (y, m, d, h, mi, s) = civil(t);
+            assert_eq!(days_from_civil(y, m, d) * 86400 + h * 3600 + mi * 60 + s, t);
+        }
+        assert_eq!(civil(951782400), (2000, 2, 29, 0, 0, 0));
+        let der = super::super::asn1::time(1700000000);
+        let (tlv, _) = read(&der).unwrap();
+        assert_eq!(parse_time(&tlv), Some(1700000000));
+    }
+}

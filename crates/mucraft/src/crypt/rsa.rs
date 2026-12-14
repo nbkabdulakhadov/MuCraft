@@ -1,155 +1,21 @@
-//! RSA PKCS#1 v1.5 signature verification with a small big-integer
-//! implementation (public-key operations only).
+//! RSA PKCS#1 v1.5 signatures (RFC 8017 §8.2): verification, and signing
+//! with a private key using the Chinese remainder theorem.
 
-/// Little-endian base-2^32 unsigned integer.
-#[derive(Clone, Debug, PartialEq)]
-struct Big(Vec<u32>);
-
-impl Big {
-    fn from_be(b: &[u8]) -> Big {
-        let mut v = Vec::with_capacity(b.len() / 4 + 1);
-        let mut i = b.len();
-        while i > 0 {
-            let s = i.saturating_sub(4);
-            let mut w = 0u32;
-            for &x in &b[s..i] {
-                w = (w << 8) | x as u32;
-            }
-            v.push(w);
-            i = s;
-        }
-        let mut r = Big(v);
-        r.trim();
-        r
-    }
-
-    fn trim(&mut self) {
-        while self.0.len() > 1 && *self.0.last().unwrap() == 0 {
-            self.0.pop();
-        }
-        if self.0.is_empty() {
-            self.0.push(0);
-        }
-    }
-
-    fn bits(&self) -> usize {
-        let top = *self.0.last().unwrap();
-        (self.0.len() - 1) * 32 + (32 - top.leading_zeros() as usize)
-    }
-
-    fn bit(&self, i: usize) -> bool {
-        self.0.get(i / 32).map(|w| (w >> (i % 32)) & 1 == 1).unwrap_or(false)
-    }
-
-    fn mul(&self, o: &Big) -> Big {
-        let mut r = vec![0u32; self.0.len() + o.0.len()];
-        for (i, &a) in self.0.iter().enumerate() {
-            let mut carry = 0u64;
-            for (j, &b) in o.0.iter().enumerate() {
-                let t = r[i + j] as u64 + a as u64 * b as u64 + carry;
-                r[i + j] = t as u32;
-                carry = t >> 32;
-            }
-            let mut k = i + o.0.len();
-            while carry > 0 {
-                let t = r[k] as u64 + carry;
-                r[k] = t as u32;
-                carry = t >> 32;
-                k += 1;
-            }
-        }
-        let mut b = Big(r);
-        b.trim();
-        b
-    }
-
-    fn cmp_shifted(&self, m: &Big, shift_words: usize) -> std::cmp::Ordering {
-        let n = self.0.len().max(m.0.len() + shift_words);
-        for i in (0..n).rev() {
-            let a = *self.0.get(i).unwrap_or(&0);
-            let b = if i >= shift_words { *m.0.get(i - shift_words).unwrap_or(&0) } else { 0 };
-            if a != b {
-                return a.cmp(&b);
-            }
-        }
-        std::cmp::Ordering::Equal
-    }
-
-    /// self mod m (bitwise long division; fine for public exponents).
-    fn rem(&self, m: &Big) -> Big {
-        let mut r = Big(vec![0]);
-        let nb = self.bits();
-        let mut acc = Vec::with_capacity(m.0.len() + 1);
-        acc.push(0u32);
-        let mut cur = Big(acc);
-        for i in (0..nb).rev() {
-            // cur = cur*2 + bit
-            let mut carry = self.bit(i) as u32;
-            for w in cur.0.iter_mut() {
-                let nc = *w >> 31;
-                *w = (*w << 1) | carry;
-                carry = nc;
-            }
-            if carry != 0 {
-                cur.0.push(carry);
-            }
-            if cur.cmp_shifted(m, 0) != std::cmp::Ordering::Less {
-                // cur -= m
-                let mut borrow = 0i64;
-                for k in 0..cur.0.len() {
-                    let t = cur.0[k] as i64 - *m.0.get(k).unwrap_or(&0) as i64 - borrow;
-                    if t < 0 {
-                        cur.0[k] = (t + (1i64 << 32)) as u32;
-                        borrow = 1;
-                    } else {
-                        cur.0[k] = t as u32;
-                        borrow = 0;
-                    }
-                }
-                cur.trim();
-            }
-        }
-        r.0 = cur.0;
-        r.trim();
-        r
-    }
-
-    fn modpow(&self, e: &Big, m: &Big) -> Big {
-        let mut result = Big(vec![1]);
-        let base = self.rem(m);
-        for i in (0..e.bits()).rev() {
-            result = result.mul(&result).rem(m);
-            if e.bit(i) {
-                result = result.mul(&base).rem(m);
-            }
-        }
-        result
-    }
-
-    fn to_be(&self, len: usize) -> Vec<u8> {
-        let mut out = vec![0u8; len];
-        for (i, w) in self.0.iter().enumerate() {
-            for k in 0..4 {
-                let pos = i * 4 + k;
-                if pos < len {
-                    out[len - 1 - pos] = (w >> (8 * k)) as u8;
-                }
-            }
-        }
-        out
-    }
-}
+use super::bigint::BigUint;
 
 /// Verifies an RSASSA-PKCS1-v1_5 signature. `digest_info_prefix` is the DER
 /// DigestInfo header for the hash algorithm; returns true if valid.
 pub fn verify_pkcs1(modulus: &[u8], exponent: &[u8], signature: &[u8], digest: &[u8], digest_info_prefix: &[u8]) -> bool {
-    let n = Big::from_be(modulus);
+    let n = BigUint::from_be(modulus);
     let k = n.bits().div_ceil(8);
-    if signature.len() > k || k < digest.len() + digest_info_prefix.len() + 11 {
+    if n.is_zero() || signature.len() > k || k < digest.len() + digest_info_prefix.len() + 11 {
         return false;
     }
-    let s = Big::from_be(signature);
-    let m = s.modpow(&Big::from_be(exponent), &n);
+    let s = BigUint::from_be(signature);
+    if s >= n {
+        return false;
+    }
+    let m = s.modpow(&BigUint::from_be(exponent), &n);
     let em = m.to_be(k);
     let t_len = digest_info_prefix.len() + digest.len();
     if em[0] != 0 || em[1] != 1 {
@@ -173,15 +39,88 @@ pub fn digest_info_prefix(alg: &str) -> Option<&'static [u8]> {
     })
 }
 
+/// An RSA private key (PKCS#1 RSAPrivateKey components).
+#[derive(Clone, Debug)]
+pub struct RsaPrivateKey {
+    pub n: BigUint,
+    pub e: BigUint,
+    pub d: BigUint,
+    pub p: BigUint,
+    pub q: BigUint,
+    pub dp: BigUint,
+    pub dq: BigUint,
+    pub qinv: BigUint,
+}
+
+impl RsaPrivateKey {
+    /// Modulus length in bytes.
+    pub fn size(&self) -> usize {
+        self.n.bits().div_ceil(8)
+    }
+
+    /// RSASSA-PKCS1-v1_5 signature of a precomputed digest.
+    pub fn sign_pkcs1(&self, digest: &[u8], digest_info_prefix: &[u8]) -> Option<Vec<u8>> {
+        let k = self.size();
+        let t_len = digest_info_prefix.len() + digest.len();
+        if k < t_len + 11 {
+            return None;
+        }
+        let mut em = vec![0xFFu8; k];
+        em[0] = 0;
+        em[1] = 1;
+        em[k - t_len - 1] = 0;
+        em[k - t_len..k - digest.len()].copy_from_slice(digest_info_prefix);
+        em[k - digest.len()..].copy_from_slice(digest);
+        let m = BigUint::from_be(&em);
+        let s = if self.p.is_zero() || self.q.is_zero() {
+            m.modpow(&self.d, &self.n)
+        } else {
+            // CRT: s = m2 + q·(qinv·(m1 - m2) mod p).
+            let m1 = m.modpow(&self.dp, &self.p);
+            let m2 = m.modpow(&self.dq, &self.q);
+            let diff = m1.mod_sub(&m2.rem(&self.p), &self.p);
+            let hh = self.qinv.mod_mul(&diff, &self.p);
+            m2.add(&hh.mul(&self.q))
+        };
+        let sig = s.to_be(k);
+        // Guard against faults: the signature must verify.
+        verify_pkcs1(&self.n.to_be_min(), &self.e.to_be_min(), &sig, digest, digest_info_prefix).then_some(sig)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn modpow_small() {
-        let b = Big::from_be(&[4]);
-        let e = Big::from_be(&[13]);
-        let m = Big::from_be(&[0x01, 0xF1]); // 497
-        assert_eq!(b.modpow(&e, &m), Big::from_be(&[0x01, 0xBD])); // 445
+    fn sign_matches_reference_and_verifies() {
+        // A test key made of the Mersenne primes 2^521-1 and 2^607-1.
+        let one = BigUint::from_u64(1);
+        let p = one.shl(521).sub(&one);
+        let q = one.shl(607).sub(&one);
+        let d = BigUint::from_hex(D_HEX);
+        let key = RsaPrivateKey {
+            n: p.mul(&q),
+            e: BigUint::from_u64(65537),
+            dp: d.rem(&p.sub(&one)),
+            dq: d.rem(&q.sub(&one)),
+            qinv: q.modinv_prime(&p),
+            d,
+            p,
+            q,
+        };
+        let digest = super::super::sha256(b"sample");
+        let sig = key.sign_pkcs1(&digest, digest_info_prefix("sha256").unwrap()).unwrap();
+        let hex: String = sig.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, SIG_HEX);
+        // Without CRT components the plain exponentiation agrees.
+        let plain = RsaPrivateKey { p: BigUint::zero(), q: BigUint::zero(), ..key.clone() };
+        assert_eq!(plain.sign_pkcs1(&digest, digest_info_prefix("sha256").unwrap()).unwrap(), sig);
+        let mut bad = sig.clone();
+        bad[10] ^= 1;
+        assert!(!verify_pkcs1(&key.n.to_be_min(), &[1, 0, 1], &bad, &digest, digest_info_prefix("sha256").unwrap()));
     }
+
+    const D_HEX: &str = "2a7fd5802a7fd5802a7fd5802a7fd5802a7fd5802a7fd5802a7fd5802a7fd5802a7fd5802a7fd5802a7fd5802a7fd5802a7fd5802a7fd5802a7fd5802a7fd5802a5555aaaa5555aaaa5555aa0055ffaa0055ffaa0055ffaa0055ffaa0055ffaa0055ffaa0055ffaa0055ffaa0055ffaa0055ffaa0055ffaa0055ffaa0055ffaa0055ffaa0055ffaa0055ffaa01";
+    const SIG_HEX: &str = "e67dd70ceed4564b6174105a36bf383d769c8ff1886c5ceaaafcdf7ced5b4972dde17ed4ac89fa5896528436f43e424813dfaf7fbaa023984a3e3338a0be1e7e5bc330718a4c028bc6c399112cae120ca574f77ced3d76adcc717590145f67d11a098093f72d8f3ddc195b9122b68c596a7811f1af7914b6f49bf5e1b817ce20d8341e26df51f4a0a33d8e3df6";
 }

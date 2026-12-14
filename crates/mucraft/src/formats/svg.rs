@@ -249,34 +249,6 @@ pub(crate) fn parse_decls(s: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn base64_decode(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let mut acc = 0u32;
-    let mut n = 0;
-    for c in s.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => continue,
-        } as u32;
-        acc = (acc << 6) | v;
-        n += 1;
-        if n == 4 {
-            out.extend_from_slice(&[(acc >> 16) as u8, (acc >> 8) as u8, acc as u8]);
-            acc = 0;
-            n = 0;
-        }
-    }
-    if n == 3 {
-        out.extend_from_slice(&[(acc >> 10) as u8, (acc >> 2) as u8]);
-    } else if n == 2 {
-        out.push((acc >> 4) as u8);
-    }
-    out
-}
 
 // ---------------------------------------------------------------------------
 // Paths
@@ -1040,7 +1012,7 @@ impl SvgDocument {
                 let href = e.attr("href").unwrap_or("");
                 if let Some(data) = href.strip_prefix("data:") {
                     if let Some((_, b64)) = data.split_once("base64,") {
-                        let bytes = base64_decode(b64);
+                        let bytes = crate::util::base64_decode(b64);
                         if let Some(img) = super::image_doc::decode_image_file(&bytes) {
                             let (x, y) = (self.len(e, "x", &s, ctx.vp.0), self.len(e, "y", &s, ctx.vp.1));
                             let w = e.attr("width").and_then(|v| parse_len(v, s.font_size, ctx.vp.0)).unwrap_or(img.w as f32);
