@@ -20,7 +20,7 @@ The library has **no dependencies** beyond `std`.
 - Stream filters: Flate (fast inflate), LZW, ASCIIHex, ASCII85, RunLength, and TIFF/PNG predictors.
 - JPEG decoder: baseline, extended 8/12-bit and progressive; restart markers; any sampling factors; Adobe/YCCK; reduced-size DC-only decoding.
 - JPEG 2000 decoder: JP2 and raw codestreams, all 5 progression orders, tiles, precincts, layers, every code-block style, 5/3 and 9/7 transforms, RCT/ICT, palettes and alpha.
-- JBIG2 decoder: generic regions (arithmetic templates 0–3 with TPGDON, and MMR), refinement, symbol dictionaries and text regions (arithmetic and Huffman), patterns and halftones, custom tables.
+- JBIG2 decoder: generic regions (arithmetic templates 0–3 with TPGDON, and MMR), refinement, symbol dictionaries and text regions (arithmetic and Huffman, including refinement/aggregate symbols), patterns and halftones, custom tables.
 - CCITT G3/G4 fax decoder.
 - PNG encoder, plus a deflate encoder.
 

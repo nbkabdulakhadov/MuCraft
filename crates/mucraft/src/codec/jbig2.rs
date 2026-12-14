@@ -547,8 +547,8 @@ fn parse_custom_table(d: &[u8]) -> R<HuffTable> {
 }
 
 struct BitReader<'a> {
-    d: &'a [u8],
-    pos: usize,
+    pub(crate) d: &'a [u8],
+    pub(crate) pos: usize,
 }
 
 impl<'a> BitReader<'a> {
@@ -906,6 +906,7 @@ fn decode_text_region(src: &mut Src<'_, '_>, p: &TextParams<'_>) -> R<Bitmap> {
             let Some(sym) = p.symbols.get(id as usize) else { return err("symbol id out of range") };
             let refined;
             let ib: &Bitmap = if ri != 0 {
+                let mut bmsize = 0usize;
                 let (rdw, rdh, rdx, rdy) = match src {
                     Src::Arith(mq, cx) => (
                         cx.iardw.decode(mq).ok_or_else(bad)?,
@@ -918,7 +919,7 @@ fn decode_text_region(src: &mut Src<'_, '_>, p: &TextParams<'_>) -> R<Bitmap> {
                         let b = hval(&p.trdh, br).ok_or_else(bad)?.ok_or_else(bad)?;
                         let c = hval(&p.trdx, br).ok_or_else(bad)?.ok_or_else(bad)?;
                         let d = hval(&p.trdy, br).ok_or_else(bad)?.ok_or_else(bad)?;
-                        let _size = hval(&p.trsize, br).ok_or_else(bad)?;
+                        bmsize = hval(&p.trsize, br).ok_or_else(bad)?.ok_or_else(bad)?.max(0) as usize;
                         br.align();
                         (a, b, c, d)
                     }
@@ -937,7 +938,16 @@ fn decode_text_region(src: &mut Src<'_, '_>, p: &TextParams<'_>) -> R<Bitmap> {
                 };
                 refined = match src {
                     Src::Arith(mq, cx) => decode_refine(mq, &mut cx.gr, &rp)?,
-                    Src::Huff(_) => return err("Huffman text refinement data unsupported"),
+                    Src::Huff(br) => {
+                        // 6.4.11: the refinement bitmap is arithmetic coded in BMSIZE bytes.
+                        let start = br.byte_pos();
+                        let end = (start + bmsize).min(br.d.len());
+                        let mut mq = Mq::new(&br.d[start.min(end)..end]);
+                        let mut gr = vec![Cx::default(); 1 << 13];
+                        let r = decode_refine(&mut mq, &mut gr, &rp)?;
+                        br.pos = (start + bmsize) * 8;
+                        r
+                    }
                 };
                 &refined
             } else {
@@ -1139,7 +1149,6 @@ impl State {
             let tdw = table_for(((flags >> 4) & 3) as u32, &[2, 3], &mut cit)?;
             let tbm = table_for(((flags >> 6) & 1) as u32, &[1], &mut cit)?;
             let tagg = table_for(((flags >> 7) & 1) as u32, &[1], &mut cit)?;
-            let _ = tagg;
             let mut br = BitReader::new(data);
             let bad = || Jbig2Error("sd huffman".into());
             let mut hcheight = 0i32;
@@ -1162,12 +1171,76 @@ impl State {
                         return err("bad symbol width");
                     }
                     if refagg {
-                        return err("Huffman refinement/aggregate symbols unsupported");
+                        let n = tagg.decode(&mut br).ok_or_else(bad)?.ok_or_else(bad)?;
+                        let mut all: Vec<&Bitmap> = in_syms.clone();
+                        all.extend(new_syms.iter());
+                        let bm = if n == 1 {
+                            let id = br.bits(symcodelen).ok_or_else(bad)?;
+                            let t15 = std_table(15);
+                            let rdx = t15.decode(&mut br).ok_or_else(bad)?.ok_or_else(bad)?;
+                            let rdy = t15.decode(&mut br).ok_or_else(bad)?.ok_or_else(bad)?;
+                            let bmsize = std_table(1).decode(&mut br).ok_or_else(bad)?.ok_or_else(bad)?.max(0) as usize;
+                            br.align();
+                            let Some(reference) = all.get(id as usize) else { return err("bad refagg id") };
+                            let start = br.byte_pos();
+                            let end = (start + bmsize).min(data.len());
+                            let mut mq = Mq::new(&data[start.min(end)..end]);
+                            let mut gr = vec![Cx::default(); 1 << 13];
+                            let b = decode_refine(
+                                &mut mq,
+                                &mut gr,
+                                &RefineParams {
+                                    w: symw as u32,
+                                    h: hcheight as u32,
+                                    template: rtemplate,
+                                    reference,
+                                    dx: rdx,
+                                    dy: rdy,
+                                    tpgron: false,
+                                    at: [rat[0], rat[1]],
+                                },
+                            )?;
+                            br.pos = (start + bmsize) * 8;
+                            b
+                        } else {
+                            let tp = TextParams {
+                                w: symw as u32,
+                                h: hcheight as u32,
+                                huff: true,
+                                refine: true,
+                                strips: 1,
+                                instances: n.max(0) as u32,
+                                corner: 1,
+                                transposed: false,
+                                op: 0,
+                                defpixel: 0,
+                                dsoffset: 0,
+                                rtemplate,
+                                rat: [rat[0], rat[1]],
+                                symbols: &all,
+                                symcodelen,
+                                tfs: Some(std_table(6)),
+                                tds: Some(std_table(8)),
+                                tdt: Some(std_table(11)),
+                                trdw: Some(std_table(15)),
+                                trdh: Some(std_table(15)),
+                                trdx: Some(std_table(15)),
+                                trdy: Some(std_table(15)),
+                                trsize: Some(std_table(1)),
+                                tsymid: None,
+                            };
+                            decode_text_region(&mut Src::Huff(&mut br), &tp)?
+                        };
+                        new_syms.push(bm);
+                        continue;
                     }
                     widths.push(symw as u32);
                     if widths.len() as u32 + new_syms.len() as u32 > num_new {
                         return err("too many symbols in height class");
                     }
+                }
+                if refagg {
+                    continue;
                 }
                 // Collective bitmap.
                 let bmsize = tbm.decode(&mut br).ok_or_else(bad)?.ok_or_else(bad)? as usize;
@@ -1821,6 +1894,119 @@ mod tests {
         let data = [0b0010_1000];
         let mut br = BitReader::new(&data);
         assert_eq!(t.decode(&mut br), Some(Some(5)));
+    }
+
+    fn put(bits: &mut Vec<bool>, t: &HuffTable, v: Option<i32>) {
+        for &(code, len, line) in &t.codes {
+            let hit = match (v, line.kind) {
+                (None, 3) => true,
+                (Some(v), 0) => v >= line.low && (v as i64) < line.low as i64 + (1i64 << line.rangelen),
+                _ => false,
+            };
+            if hit {
+                for i in (0..len).rev() {
+                    bits.push((code >> i) & 1 == 1);
+                }
+                if let Some(v) = v {
+                    let off = (v - line.low) as u32;
+                    for i in (0..line.rangelen).rev() {
+                        bits.push((off >> i) & 1 == 1);
+                    }
+                }
+                return;
+            }
+        }
+        panic!("value not encodable");
+    }
+
+    fn put_raw(bits: &mut Vec<bool>, v: u32, n: u32) {
+        for i in (0..n).rev() {
+            bits.push((v >> i) & 1 == 1);
+        }
+    }
+
+    fn pack(bits: &[bool]) -> Vec<u8> {
+        let mut out = vec![0u8; bits.len().div_ceil(8)];
+        for (i, &b) in bits.iter().enumerate() {
+            if b {
+                out[i / 8] |= 0x80 >> (i % 8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn huffman_dictionaries_with_refinement() {
+        let (w, h) = (6u32, 5u32);
+        let mut base = Bitmap::new(w, h).unwrap();
+        let mut target = Bitmap::new(w, h).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let v = ((x + y) % 3 == 0) as u32;
+                base.set(x, y, v);
+                target.set(x, y, v ^ ((x == 2 && y == 3) as u32));
+            }
+        }
+        // Dictionary A: Huffman, one symbol, uncompressed collective bitmap.
+        let mut bits = Vec::new();
+        put(&mut bits, &std_table(4), Some(h as i32));
+        put(&mut bits, &std_table(2), Some(w as i32));
+        put(&mut bits, &std_table(2), None);
+        put(&mut bits, &std_table(1), Some(0));
+        let mut a = pack(&bits);
+        a.extend_from_slice(&base.data);
+        let mut bits = Vec::new();
+        put(&mut bits, &std_table(1), Some(0));
+        put(&mut bits, &std_table(1), Some(1));
+        a.extend_from_slice(&pack(&bits));
+        let mut seg_a = vec![0x00, 0x01]; // SDHUFF
+        seg_a.extend_from_slice(&1u32.to_be_bytes());
+        seg_a.extend_from_slice(&1u32.to_be_bytes());
+        seg_a.extend_from_slice(&a);
+
+        // Refinement data (template 0, default AT) for `target` with reference `base`.
+        let mut enc = Enc::new();
+        let mut cx = vec![Cx::default(); 1 << 13];
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let g = |dx: i32, dy: i32| target.get(x + dx, y + dy);
+                let f = |dx: i32, dy: i32| base.get(x + dx, y + dy);
+                let ctx = (g(0, -1) << 12) | (g(1, -1) << 11) | (g(-1, 0) << 10) | (g(-1, -1) << 9)
+                    | (f(0, -1) << 8) | (f(1, -1) << 7) | (f(-1, 0) << 6) | (f(0, 0) << 5) | (f(1, 0) << 4)
+                    | (f(-1, 1) << 3) | (f(0, 1) << 2) | (f(1, 1) << 1) | f(-1, -1);
+                enc.encode(&mut cx[ctx as usize], target.get(x, y));
+            }
+        }
+        let rdata = enc.flush();
+        // Dictionary B: Huffman + refinement/aggregation of A's symbol.
+        let mut bits = Vec::new();
+        put(&mut bits, &std_table(4), Some(h as i32));
+        put(&mut bits, &std_table(2), Some(w as i32));
+        put(&mut bits, &std_table(1), Some(1)); // REFAGGNINST
+        put_raw(&mut bits, 0, 1); // symbol id (SBSYMCODELEN = 1)
+        put(&mut bits, &std_table(15), Some(0));
+        put(&mut bits, &std_table(15), Some(0));
+        put(&mut bits, &std_table(1), Some(rdata.len() as i32));
+        let mut b = pack(&bits);
+        b.extend_from_slice(&rdata);
+        let mut bits = Vec::new();
+        put(&mut bits, &std_table(2), None);
+        put(&mut bits, &std_table(1), Some(1)); // input symbol not exported
+        put(&mut bits, &std_table(1), Some(1)); // new symbol exported
+        b.extend_from_slice(&pack(&bits));
+        let mut seg_b = vec![0x00, 0x03]; // SDHUFF | SDREFAGG, SDRTEMPLATE 0
+        seg_b.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]); // RAT (-1,-1),(-1,-1)
+        seg_b.extend_from_slice(&1u32.to_be_bytes());
+        seg_b.extend_from_slice(&1u32.to_be_bytes());
+        seg_b.extend_from_slice(&b);
+
+        let mut st = State::default();
+        st.symbol_dictionary(&Segment { number: 1, kind: 0, referred: vec![], page: 1, data: &seg_a }).unwrap();
+        assert!(st.symbols[&1][0].data == base.data);
+        st.symbol_dictionary(&Segment { number: 2, kind: 0, referred: vec![1], page: 1, data: &seg_b }).unwrap();
+        let out = &st.symbols[&2][0];
+        assert_eq!((out.w, out.h), (w, h));
+        assert!(out.data == target.data);
     }
 
     #[test]
