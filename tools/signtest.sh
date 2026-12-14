@@ -48,17 +48,58 @@ step "sign: encrypted PKCS#8 key";      $M sign -c "$T/rsa.crt" -k "$T/rsa-enc.k
 step "sign: self-signed P-521";         $M sign -c "$T/self.crt" -k "$T/self.key" $U "$O/self.pdf" && ok
 step "sign twice (second new field)";   $M sign -c "$T/ec.p12" -P secret -g 1:50,180,280,235 "$O/rsa-p12.pdf" "$O/twice.pdf" && ok
 step "fill after signing";              $M fill "$O/twice.pdf" "$O/twice-filled.pdf" note=Hello && ok
-q openssl pkcs12 -export -legacy -inkey "$T/rsa.key" -in "$T/rsa.crt" -out "$T/legacy.p12" -passout pass:secret || true
-step "legacy (3DES/RC2) p12 message";   $M sign -c "$T/legacy.p12" -P secret $U "$O/x.pdf" 2>&1 | head -c 60; echo
+q openssl pkcs12 -export -legacy -inkey "$T/rsa.key" -in "$T/rsa.crt" -certfile "$T/chain.crt" -out "$T/legacy.p12" -passout pass:secret || true
+step "legacy p12 (3DES key, RC2 certs)"; $M sign -c "$T/legacy.p12" -P secret $U "$O/legacy.pdf" && ok
+q openssl rsa -in "$T/rsa.key" -out "$T/rsa-trad.key" -des3 -traditional -passout pass:secret
+step "traditional encrypted PEM (3DES)"; $M sign -c "$T/rsa.crt" -k "$T/rsa-trad.key" -P secret $U "$O/trad.pdf" && ok
+q openssl pkcs8 -topk8 -in "$T/rsa.key" -out "$T/rsa-pbes1.key" -v1 PBE-SHA1-3DES -passout pass:secret
+step "PKCS#8 PBES1 (SHA1-3DES)";      $M sign -c "$T/rsa.crt" -k "$T/rsa-pbes1.key" -P secret $U "$O/pbes1.pdf" && ok
+q openssl pkcs8 -topk8 -in "$T/rsa.key" -out "$T/rsa-des3.key" -v2 des3 -passout pass:secret
+step "PKCS#8 PBES2 (3DES)";           $M sign -c "$T/rsa.crt" -k "$T/rsa-des3.key" -P secret $U "$O/pbes2des.pdf" && ok
+q openssl pkcs8 -topk8 -in "$T/rsa.key" -out "$T/rsa-rc2.key" -v1 PBE-SHA1-RC2-40 -passout pass:secret -provider legacy -provider default
+step "PKCS#8 PKCS#12-PBE (RC2-40)";   $M sign -c "$T/rsa.crt" -k "$T/rsa-rc2.key" -P secret $U "$O/rc2.pdf" && ok
+q openssl genpkey -algorithm ed25519 -out "$T/ed.key"
+q openssl req -new -key "$T/ed.key" -out "$T/ed.csr" -subj "/CN=Ed Signer/O=MuCraft"
+q openssl x509 -req -in "$T/ed.csr" -CA "$T/int.crt" -CAkey "$T/int.key" -CAcreateserial -out "$T/ed.crt" -days 30 -extfile "$T/leaf.ext"
+cat "$T/ed.crt" "$T/chain.crt" > "$T/ed-full.crt"
+step "sign: Ed25519";                 $M sign -c "$T/ed-full.crt" -k "$T/ed.key" $U "$O/ed25519.pdf" && ok
+step "sign: RSA-PSS";                 $M sign -c "$T/rsa.p12" -P secret --pss $U "$O/pss.pdf" && ok
+# Signatures made by openssl, placed into MuCraft's byte range: checks our verifier.
+for kind in pss ed; do
+  python3 -I - "$O/rsa-p12.pdf" "$T/range.bin" <<'PY'
+import re, sys
+d = open(sys.argv[1], 'rb').read()
+m = re.search(rb'/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]', d)
+a, b, c, e = map(int, m.groups())
+open(sys.argv[2], 'wb').write(d[a:a+b] + d[c:c+e])
+PY
+  if [ $kind = pss ]; then
+    q openssl cms -sign -binary -outform DER -in "$T/range.bin" -signer "$T/rsa.crt" -inkey "$T/rsa.key" -certfile "$T/chain.crt" -md sha256 -keyopt rsa_padding_mode:pss -out "$T/ext.der"
+  else
+    q openssl cms -sign -binary -outform DER -in "$T/range.bin" -signer "$T/ed.crt" -inkey "$T/ed.key" -certfile "$T/chain.crt" -md sha512 -out "$T/ext.der"
+  fi
+  python3 -I - "$O/rsa-p12.pdf" "$T/ext.der" "$O/ext-$kind.pdf" <<'PY'
+import re, sys
+d = bytearray(open(sys.argv[1], 'rb').read())
+m = re.search(rb'/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]', d)
+a, b, c, e = map(int, m.groups())
+h = open(sys.argv[2], 'rb').read().hex().upper().encode()
+room = c - (a + b) - 2
+assert len(h) <= room
+d[a + b + 1:c - 1] = h + b'0' * (room - len(h))
+open(sys.argv[3], 'wb').write(bytes(d))
+PY
+  step "verify openssl $kind signature"; $M verify -t "$T/root.crt" "$O/ext-$kind.pdf" | head -1
+done
 step "wrong p12 password rejected";     if $M sign -c "$T/rsa.p12" -P nope $U "$O/x.pdf" 2>/dev/null; then echo FAIL; else ok; fi
-for f in rsa-p12 ec-p12 ec-pem rsa-enc self twice twice-filled; do
+for f in rsa-p12 ec-p12 ec-pem rsa-enc self twice twice-filled legacy ed25519 pss; do
   echo "== $f"
   $M verify -t "$T/root.crt" "$O/$f.pdf" | grep -E "VALID|INVALID|UNCHECKED|certificate:|type:|covers" | sed 's/^/  mucraft: /'
   "$MUTOOL" sign -v "$O/$f.pdf" 2>&1 | grep -iE "valid|error|unchanged|changed" | sed 's/^\s*/  mutool:  /'
   pdfsig "$O/$f.pdf" 2>&1 | grep -E "Signature Validation|Signer full" | sed 's/^\s*-\s*/  pdfsig:  /'
 done
 # openssl cms over the first signature of each file.
-for f in rsa-p12 ec-p12 ec-pem rsa-enc; do
+for f in rsa-p12 ec-p12 ec-pem rsa-enc legacy trad ed25519 pss; do
   python3 -I - "$O/$f.pdf" "$T/data.bin" "$T/sig.der" <<'PY'
 import re, sys
 d = open(sys.argv[1], 'rb').read()

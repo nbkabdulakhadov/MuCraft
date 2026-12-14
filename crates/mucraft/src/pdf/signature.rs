@@ -94,7 +94,7 @@ fn verify_cms(der: &[u8], data_parts: &[&[u8]], sha1_inner: bool, anchors: &[Cer
     res.alg = h.name().to_string();
     let signed_attrs = si.get(3).filter(|t| t.tag == 0xA0);
     let sig_idx = if signed_attrs.is_some() { 5 } else { 4 };
-    let sig_alg = si.get(sig_idx - 1).and_then(|t| children(t.value).first().map(|o| oid(o.value))).unwrap_or_default();
+    let (sig_alg, sig_params) = si.get(sig_idx - 1).map(x509::alg_of).unwrap_or_default();
     let Some(signature) = si.get(sig_idx).map(|t| t.value) else { return res };
     // The signer certificate (issuerAndSerialNumber).
     let cert = sid.and_then(|s| {
@@ -110,21 +110,21 @@ fn verify_cms(der: &[u8], data_parts: &[&[u8]], sha1_inner: bool, anchors: &[Cer
         res.issuer = c.issuer.clone();
         res.key = c.key.describe();
     }
-    // Content digest.
-    let content_digest = if sha1_inner {
-        // adbe.pkcs7.sha1: the signed content is the SHA-1 of the ranges.
-        let inner = HashAlg::Sha1.digest(data_parts);
+    // The signed content: the byte ranges, or for adbe.pkcs7.sha1 their SHA-1.
+    let inner = sha1_inner.then(|| HashAlg::Sha1.digest(data_parts));
+    if let Some(inner) = &inner {
         let econtent = encap.get(1).and_then(|t| read(t.value).map(|(o, _)| o.value.to_vec()));
         if econtent.as_deref() != Some(&inner[..]) {
             res.status = Status::DigestMismatch;
             return res;
         }
-        h.digest(&[&inner])
-    } else {
-        h.digest(data_parts)
+    }
+    let content_digest = match &inner {
+        Some(i) => h.digest(&[i]),
+        None => h.digest(data_parts),
     };
     // What the signature is computed over.
-    let to_verify: Vec<u8> = match signed_attrs {
+    let message: Vec<u8> = match signed_attrs {
         Some(sa) => {
             let mut md = None;
             for attr in children(sa.value) {
@@ -146,19 +146,15 @@ fn verify_cms(der: &[u8], data_parts: &[&[u8]], sha1_inner: bool, anchors: &[Cer
             // DER of the attributes with the SET OF tag (0x31).
             let mut v = sa.raw.to_vec();
             v[0] = 0x31;
-            h.digest(&[&v])
+            v
         }
-        None => content_digest,
+        None => inner.unwrap_or_else(|| data_parts.concat()),
     };
     let Some(cert) = cert else {
         res.status = Status::Unsupported("signer certificate not embedded".into());
         return res;
     };
-    if sig_alg == "1.2.840.113549.1.1.10" {
-        res.status = Status::Unsupported("RSASSA-PSS signatures".into());
-        return res;
-    }
-    res.status = match cert.key.verify_digest(&sig_alg, h, &to_verify, signature) {
+    res.status = match cert.key.verify(&sig_alg, &sig_params, Some(h), &message, signature) {
         Ok(true) => Status::Valid,
         Ok(false) => Status::BadSignature,
         Err(m) => Status::Unsupported(m),
@@ -262,10 +258,9 @@ pub fn verify_with(doc: &Document, anchors: &[Certificate]) -> Vec<SignatureInfo
                         info.signer = c.subject.clone();
                         info.issuer = c.issuer.clone();
                         info.key = c.key.describe();
-                        let digest = HashAlg::Sha1.digest(&parts);
                         let sig_val = read(der).map(|(t, _)| t.value).unwrap_or(der);
                         info.trust = x509::evaluate(&c, &[], anchors, x509::now());
-                        match c.key.verify_digest("1.2.840.113549.1.1.5", HashAlg::Sha1, &digest, sig_val) {
+                        match c.key.verify("1.2.840.113549.1.1.5", &[], None, &parts.concat(), sig_val) {
                             Ok(true) => Status::Valid,
                             Ok(false) => Status::BadSignature,
                             Err(m) => Status::Unsupported(m),

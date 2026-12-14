@@ -31,13 +31,15 @@ pub struct SignOptions {
     pub location: Option<String>,
     pub contact: Option<String>,
     pub digest: HashAlg,
+    /// RSA keys: sign with RSASSA-PSS instead of PKCS#1 v1.5.
+    pub pss: bool,
     /// Signing time (Unix); defaults to now.
     pub time: Option<i64>,
 }
 
 impl Default for SignOptions {
     fn default() -> Self {
-        SignOptions { field: None, page: 0, rect: None, reason: None, location: None, contact: None, digest: HashAlg::Sha256, time: None }
+        SignOptions { field: None, page: 0, rect: None, reason: None, location: None, contact: None, digest: HashAlg::Sha256, pss: false, time: None }
     }
 }
 
@@ -259,9 +261,10 @@ pub fn sign(doc: &Document, id: &Identity, opts: &SignOptions) -> Result<Vec<u8>
     let padded = format!("{ranges:<width$}");
     out[br_open + 1..br_close].copy_from_slice(padded.as_bytes());
     // Digest of the signed ranges and the CMS message.
-    let h = opts.digest;
+    // Ed25519 in CMS uses SHA-512 for the message digest (RFC 8419).
+    let h = if matches!(id.key, PrivateKey::Ed25519(_)) { HashAlg::Sha512 } else { opts.digest };
     let digest = h.digest(&[&out[..a], &out[b..]]);
-    let cms = build_cms(id, h, &digest, t).ok_or_else(|| Error::Other("signing failed".into()))?;
+    let cms = build_cms(id, h, &digest, t, opts.pss).ok_or_else(|| Error::Other("signing failed".into()))?;
     let hex: Vec<u8> = cms.iter().flat_map(|x| format!("{x:02X}").into_bytes()).collect();
     if hex.len() > c_close - c_open - 1 {
         return Err(Error::Other("signature larger than the reserved space".into()));
@@ -322,7 +325,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Detached CMS SignedData over `digest` (RFC 5652 §5).
-fn build_cms(id: &Identity, h: HashAlg, digest: &[u8], t: i64) -> Option<Vec<u8>> {
+fn build_cms(id: &Identity, h: HashAlg, digest: &[u8], t: i64, pss: bool) -> Option<Vec<u8>> {
     const DATA: &str = "1.2.840.113549.1.7.1";
     let attr = |o: &str, v: Vec<u8>| seq(&[oid_der(o), set_of(&[v])]);
     let cert_hash = HashAlg::Sha256.digest(&[&id.cert.raw]);
@@ -336,14 +339,9 @@ fn build_cms(id: &Identity, h: HashAlg, digest: &[u8], t: i64) -> Option<Vec<u8>
         attr("1.2.840.113549.1.9.16.2.47", ess),
     ];
     let signed_attrs = set_of(&attrs);
-    let to_sign = h.digest(&[&signed_attrs]);
-    let signature = id.key.sign_digest(h, &to_sign)?;
+    let (signature, sig_alg) = id.key.sign_message(h, &signed_attrs, pss)?;
     let mut sa_implicit = signed_attrs.clone();
     sa_implicit[0] = 0xA0;
-    let sig_alg = match &id.key {
-        PrivateKey::Rsa(_) => alg_id(id.key.signature_oid(h), true),
-        PrivateKey::Ec { .. } => alg_id(id.key.signature_oid(h), false),
-    };
     let digest_alg = alg_id(h.oid(), false);
     let signer_info = seq(&[int_bytes(&[1]), issuer_serial, digest_alg.clone(), sa_implicit, sig_alg, octets(&signature)]);
     let certs: Vec<u8> = std::iter::once(&id.cert).chain(&id.chain).flat_map(|c| c.raw.clone()).collect();
@@ -375,7 +373,7 @@ mod tests {
         let validity = seq(&[crate::crypt::asn1::time(now - 86400), crate::crypt::asn1::time(now + 86400)]);
         let tbs = seq(&[ctx(0, &int(2)), int(7), sig_alg.clone(), name.clone(), validity, name, spki]);
         let key = PrivateKey::Ec { curve: c, d };
-        let sig = key.sign_digest(HashAlg::Sha256, &HashAlg::Sha256.digest(&[&tbs])).unwrap();
+        let (sig, _) = key.sign_message(HashAlg::Sha256, &tbs, false).unwrap();
         let mut sbits = vec![0u8];
         sbits.extend(sig);
         let cert = Certificate::parse(&seq(&[tbs, sig_alg, tlv(0x03, &sbits)])).unwrap();

@@ -21,7 +21,7 @@ mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft bench [-r DPI] [-n ROUNDS] [
 mucraft clean [-d] [-z] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -d decompress, -z compress; drops encryption)\n  \
 mucraft merge [-z] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft form  FILE                 (list form fields)\n  \
 mucraft fill  [-g [-z]] [-p PASSWORD] IN OUT NAME=VALUE ...  (incremental update; -g rewrites the file)\n  mucraft verify [-t CA.pem]... [-T] FILE   (check signatures and certificate trust; -T: no system CAs)\n  \
-mucraft sign  -c CERT.p12|CERT.pem [-k KEY.pem] [-P PASS] [-f FIELD | -g PAGE:x0,y0,x1,y1]\n                [-r REASON] [-l LOCATION] [-C CONTACT] [-H sha256|sha384|sha512] IN OUT\n  mucraft js    [-r] FILE            (list JavaScript; -r runs document scripts)\n\n\
+mucraft sign  -c CERT.p12|CERT.pem [-k KEY.pem] [-P PASS] [-f FIELD | -g PAGE:x0,y0,x1,y1]\n                [-r REASON] [-l LOCATION] [-C CONTACT] [-H sha256|sha384|sha512] [--pss] IN OUT\n  mucraft js    [-r] FILE            (list JavaScript; -r runs document scripts)\n\n\
 OUT may contain %d for the page number (default: out%d.png).\n\
 PAGES: e.g. 1,3-5,N (N = last page). -A disables annotations.",
         env!("CARGO_PKG_VERSION")
@@ -587,6 +587,7 @@ fn cmd_sign(argv: &[String]) {
             "-r" => opts.reason = Some(val(&mut i)),
             "-l" => opts.location = Some(val(&mut i)),
             "-C" => opts.contact = Some(val(&mut i)),
+            "--pss" => opts.pss = true,
             "-H" => {
                 let h = val(&mut i);
                 opts.digest = HashAlg::from_name(&h).unwrap_or_else(|| {

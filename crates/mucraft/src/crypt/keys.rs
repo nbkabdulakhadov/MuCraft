@@ -1,6 +1,7 @@
-//! Private keys and signing identities: PKCS#1 and SEC 1 keys, PKCS#8
-//! (plain or PBES2-encrypted, RFC 8018), PEM, and PKCS#12 / PFX files
-//! (RFC 7292) protected with PBES2 (AES) and an HMAC integrity check.
+//! Private keys and signing identities: RSA (PKCS#1), EC (SEC 1) and
+//! Ed25519 keys; PKCS#8, plain or encrypted with PBES2 (AES, DES, 3DES,
+//! RC2), PBES1 or PKCS#12 PBE (3DES, RC2, RC4); traditional encrypted PEM;
+//! and PKCS#12 / PFX files (RFC 7292) with their HMAC integrity check.
 
 use super::asn1::{children, oid, read, Tlv};
 use super::bigint::BigUint;
@@ -14,6 +15,8 @@ use super::Aes;
 pub enum PrivateKey {
     Rsa(RsaPrivateKey),
     Ec { curve: &'static Curve, d: BigUint },
+    /// The 32-byte private seed.
+    Ed25519([u8; 32]),
 }
 
 impl std::fmt::Debug for PrivateKey {
@@ -21,6 +24,7 @@ impl std::fmt::Debug for PrivateKey {
         match self {
             PrivateKey::Rsa(k) => write!(f, "RSA-{} private key", k.n.bits()),
             PrivateKey::Ec { curve, .. } => write!(f, "EC {} private key", curve.name),
+            PrivateKey::Ed25519(_) => write!(f, "Ed25519 private key"),
         }
     }
 }
@@ -33,6 +37,7 @@ impl PrivateKey {
             (PrivateKey::Ec { curve, d }, PublicKey::Ec { curve: c2, x, y }) => {
                 curve.oid == c2.oid && curve.public_key(d).map(|(px, py)| px == *x && py == *y).unwrap_or(false)
             }
+            (PrivateKey::Ed25519(seed), PublicKey::Ed25519(p)) => super::ed25519::public_key(seed) == *p,
             _ => false,
         }
     }
@@ -42,29 +47,34 @@ impl PrivateKey {
         match self {
             PrivateKey::Rsa(k) => k.size(),
             PrivateKey::Ec { curve, .. } => 2 * curve.size + 12,
+            PrivateKey::Ed25519(_) => 64,
         }
     }
 
-    /// Signs a digest: PKCS#1 v1.5 for RSA, DER `ECDSA-Sig-Value` for EC.
-    pub fn sign_digest(&self, h: HashAlg, digest: &[u8]) -> Option<Vec<u8>> {
+    /// Signs `msg` for CMS: returns the signature and its DER
+    /// AlgorithmIdentifier. RSA uses PKCS#1 v1.5 or, with `pss`, RSASSA-PSS;
+    /// EC uses deterministic ECDSA; Ed25519 signs the message itself.
+    pub fn sign_message(&self, h: HashAlg, msg: &[u8], pss: bool) -> Option<(Vec<u8>, Vec<u8>)> {
+        use super::asn1::{alg_id, ctx, int, int_bytes, oid_der, seq};
         match self {
-            PrivateKey::Rsa(k) => k.sign_pkcs1(digest, super::rsa::digest_info_prefix(h.name())?),
-            PrivateKey::Ec { curve, d } => {
-                let (r, s) = curve.sign(d, digest, h)?;
-                use super::asn1::{int_bytes, seq};
-                Some(seq(&[int_bytes(&r.to_be_min()), int_bytes(&s.to_be_min())]))
+            PrivateKey::Rsa(k) if pss => {
+                let sig = k.sign_pss(&h.digest(&[msg]), h)?;
+                let hash_alg = alg_id(h.oid(), true);
+                let params = seq(&[ctx(0, &hash_alg), ctx(1, &seq(&[oid_der("1.2.840.113549.1.1.8"), hash_alg.clone()])), ctx(2, &int(h.output_len() as u64))]);
+                Some((sig, seq(&[oid_der("1.2.840.113549.1.1.10"), params])))
             }
-        }
-    }
-
-    /// The CMS signatureAlgorithm OID for this key and hash.
-    pub fn signature_oid(&self, h: HashAlg) -> &'static str {
-        match (self, h) {
-            (PrivateKey::Rsa(_), _) => "1.2.840.113549.1.1.1",
-            (PrivateKey::Ec { .. }, HashAlg::Sha1) => "1.2.840.10045.4.1",
-            (PrivateKey::Ec { .. }, HashAlg::Sha256) => "1.2.840.10045.4.3.2",
-            (PrivateKey::Ec { .. }, HashAlg::Sha384) => "1.2.840.10045.4.3.3",
-            (PrivateKey::Ec { .. }, HashAlg::Sha512) => "1.2.840.10045.4.3.4",
+            PrivateKey::Rsa(k) => Some((k.sign_pkcs1(&h.digest(&[msg]), super::rsa::digest_info_prefix(h.name())?)?, alg_id("1.2.840.113549.1.1.1", true))),
+            PrivateKey::Ec { curve, d } => {
+                let (r, s) = curve.sign(d, &h.digest(&[msg]), h)?;
+                let oid = match h {
+                    HashAlg::Sha1 => "1.2.840.10045.4.1",
+                    HashAlg::Sha256 => "1.2.840.10045.4.3.2",
+                    HashAlg::Sha384 => "1.2.840.10045.4.3.3",
+                    HashAlg::Sha512 => "1.2.840.10045.4.3.4",
+                };
+                Some((seq(&[int_bytes(&r.to_be_min()), int_bytes(&s.to_be_min())]), alg_id(oid, false)))
+            }
+            PrivateKey::Ed25519(seed) => Some((super::ed25519::sign(seed, msg).to_vec(), alg_id("1.3.101.112", false))),
         }
     }
 }
@@ -129,6 +139,11 @@ fn pkcs8(der: &[u8]) -> Option<PrivateKey> {
     match oid(alg.first()?.value).as_str() {
         "1.2.840.113549.1.1.1" => rsa_key(key),
         "1.2.840.10045.2.1" => ec_key(key, alg.get(1).map(|o| oid(o.value))),
+        "1.3.101.112" => {
+            let (inner, _) = read(key)?;
+            Some(PrivateKey::Ed25519(inner.value.try_into().ok()?))
+        }
+        "1.2.840.113549.1.1.10" => rsa_key(key),
         _ => None,
     }
 }
@@ -149,47 +164,175 @@ fn pbes2_decrypt(params: &[u8], password: &[u8], data: &[u8]) -> Result<Vec<u8>,
         Some(o) => HashAlg::from_oid(&o).ok_or(format!("PBKDF2 PRF {o}"))?,
         None => HashAlg::Sha1,
     };
+    let key_len_param = kp.iter().skip(2).find(|t| t.tag == 0x02).map(|t| t.value.iter().fold(0usize, |a, &b| (a << 8) | b as usize));
     let enc_oid = enc.first().map(|o| oid(o.value)).unwrap_or_default();
-    let key_len = match enc_oid.as_str() {
-        "2.16.840.1.101.3.4.1.2" => 16,
-        "2.16.840.1.101.3.4.1.22" => 24,
-        "2.16.840.1.101.3.4.1.42" => 32,
-        o => return Err(format!("unsupported cipher {o} (AES-CBC is supported)")),
-    };
-    let iv: [u8; 16] = enc.get(1).and_then(|t| t.value.try_into().ok()).ok_or("bad IV")?;
-    let key = pbkdf2(h, password, salt, iter, key_len);
-    cbc_decrypt_checked(&key, &iv, data)
+    let ep = enc.get(1);
+    match enc_oid.as_str() {
+        "2.16.840.1.101.3.4.1.2" | "2.16.840.1.101.3.4.1.22" | "2.16.840.1.101.3.4.1.42" => {
+            let key_len = match enc_oid.as_str() {
+                "2.16.840.1.101.3.4.1.2" => 16,
+                "2.16.840.1.101.3.4.1.22" => 24,
+                _ => 32,
+            };
+            let iv = ep.map(|t| t.value).ok_or("bad IV")?;
+            cbc_decrypt(Cipher::Aes, &pbkdf2(h, password, salt, iter, key_len), iv, data)
+        }
+        "1.2.840.113549.3.7" | "1.3.14.3.2.7" => {
+            let key_len = if enc_oid == "1.3.14.3.2.7" { 8 } else { 24 };
+            let iv = ep.map(|t| t.value).ok_or("bad IV")?;
+            cbc_decrypt(Cipher::Des, &pbkdf2(h, password, salt, iter, key_len), iv, data)
+        }
+        "1.2.840.113549.3.2" => {
+            // RC2-CBC parameters: (version, iv) or just iv.
+            let (bits, iv) = match ep {
+                Some(t) if t.tag == 0x30 => {
+                    let f = children(t.value);
+                    let v = f.first().filter(|x| x.tag == 0x02).map(|x| x.value.iter().fold(0usize, |a, &b| (a << 8) | b as usize)).unwrap_or(32);
+                    let bits = match v {
+                        160 => 40,
+                        120 => 64,
+                        58 => 128,
+                        v if v >= 256 => v,
+                        _ => 32,
+                    };
+                    (bits, f.iter().find(|x| x.tag == 0x04).map(|x| x.value).ok_or("bad IV")?)
+                }
+                Some(t) => (32, t.value),
+                None => return Err("bad RC2 parameters".into()),
+            };
+            let key_len = key_len_param.unwrap_or(bits / 8).max(1);
+            cbc_decrypt(Cipher::Rc2(bits), &pbkdf2(h, password, salt, iter, key_len), iv, data)
+        }
+        o => Err(format!("unsupported cipher {o}")),
+    }
 }
 
-/// AES-CBC decryption with strict PKCS#7 padding (detects wrong passwords).
-fn cbc_decrypt_checked(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Result<Vec<u8>, String> {
-    if data.is_empty() || data.len() % 16 != 0 {
-        return Err("bad ciphertext length".into());
+#[derive(Clone, Copy)]
+enum Cipher {
+    Aes,
+    Des,
+    /// Effective key bits.
+    Rc2(usize),
+}
+
+/// CBC decryption with strict PKCS#7 padding (detects wrong passwords).
+fn cbc_decrypt(c: Cipher, key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    let bs = if matches!(c, Cipher::Aes) { 16 } else { 8 };
+    if data.is_empty() || data.len() % bs != 0 || iv.len() != bs {
+        return Err("bad ciphertext".into());
     }
-    let aes = Aes::new(key).ok_or("bad AES key")?;
-    let mut out = data.to_vec();
-    aes.cbc_decrypt_in_place(iv, &mut out);
+    let mut out = match c {
+        Cipher::Aes => {
+            let aes = Aes::new(key).ok_or("bad AES key")?;
+            let mut out = data.to_vec();
+            aes.cbc_decrypt_in_place(iv.try_into().unwrap(), &mut out);
+            out
+        }
+        Cipher::Des => super::des::BlockDes::new(key).ok_or("bad DES key")?.cbc_decrypt(iv.try_into().unwrap(), data),
+        Cipher::Rc2(bits) => super::rc2::Rc2::new(key, bits).ok_or("bad RC2 key")?.cbc_decrypt(iv.try_into().unwrap(), data),
+    };
     let pad = *out.last().unwrap() as usize;
-    if pad == 0 || pad > 16 || out[out.len() - pad..].iter().any(|&b| b as usize != pad) {
+    if pad == 0 || pad > bs || out[out.len() - pad..].iter().any(|&b| b as usize != pad) {
         return Err("wrong password".into());
     }
     out.truncate(out.len() - pad);
     Ok(out)
 }
 
+/// PBKDF1 (RFC 8018 §5.1) for PBES1: 16 bytes of key and IV.
+fn pbkdf1(md5: bool, password: &[u8], salt: &[u8], iter: u32) -> Vec<u8> {
+    let hash = |d: &[&[u8]]| -> Vec<u8> {
+        if md5 {
+            let mut m = super::Md5::new();
+            for p in d {
+                m.update(p);
+            }
+            m.finalize().to_vec()
+        } else {
+            HashAlg::Sha1.digest(d)
+        }
+    };
+    let mut t = hash(&[password, salt]);
+    for _ in 1..iter.max(1) {
+        t = hash(&[&t]);
+    }
+    t.truncate(16);
+    t
+}
+
 /// Decrypts data protected by an AlgorithmIdentifier (PBES2 only).
 fn pbe_decrypt(alg: &Tlv<'_>, password: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     let a = children(alg.value);
     let o = a.first().map(|o| oid(o.value)).unwrap_or_default();
+    let params = a.get(1).map(|t| children(t.value)).unwrap_or_default();
+    let salt_iter = || -> Result<(&[u8], u32), String> {
+        let salt = params.first().filter(|t| t.tag == 0x04).ok_or("bad PBE parameters")?.value;
+        let iter = params.get(1).map(|t| t.value.iter().fold(0u64, |a, &b| (a << 8) | b as u64)).unwrap_or(1).clamp(1, 10_000_000) as u32;
+        Ok((salt, iter))
+    };
     match o.as_str() {
         "1.2.840.113549.1.5.13" => pbes2_decrypt(a.get(1).map(|t| t.value).unwrap_or(&[]), password.as_bytes(), data),
-        o if o.starts_with("1.2.840.113549.1.12.1.") => Err(
-            "legacy PKCS#12 encryption (3DES/RC2) is not supported; re-export the file with AES, e.g. \
-             `openssl pkcs12 -export` from OpenSSL 3"
-                .into(),
-        ),
+        // PKCS#12 password-based encryption (RFC 7292 appendix C).
+        o if o.starts_with("1.2.840.113549.1.12.1.") => {
+            let (salt, iter) = salt_iter()?;
+            let pw = bmp_password(password);
+            let kdf = |id: u8, len: usize| pkcs12_kdf(HashAlg::Sha1, &pw, salt, id, iter, len);
+            match o.rsplit('.').next() {
+                Some(n @ ("1" | "2")) => {
+                    let mut out = data.to_vec();
+                    super::Rc4::new(&kdf(1, if n == "1" { 16 } else { 5 })).apply(&mut out);
+                    Ok(out)
+                }
+                Some("3") => cbc_decrypt(Cipher::Des, &kdf(1, 24), &kdf(2, 8), data),
+                Some("4") => cbc_decrypt(Cipher::Des, &kdf(1, 16), &kdf(2, 8), data),
+                Some("5") => cbc_decrypt(Cipher::Rc2(128), &kdf(1, 16), &kdf(2, 8), data),
+                Some("6") => cbc_decrypt(Cipher::Rc2(40), &kdf(1, 5), &kdf(2, 8), data),
+                _ => Err(format!("unsupported PKCS#12 encryption {o}")),
+            }
+        }
+        // PBES1 (PKCS#5 v1.5): DES or RC2 with an MD5 or SHA-1 derived key.
+        "1.2.840.113549.1.5.3" | "1.2.840.113549.1.5.6" | "1.2.840.113549.1.5.10" | "1.2.840.113549.1.5.11" => {
+            let (salt, iter) = salt_iter()?;
+            let md5 = matches!(o.as_str(), "1.2.840.113549.1.5.3" | "1.2.840.113549.1.5.6");
+            let dk = pbkdf1(md5, password.as_bytes(), salt, iter);
+            let cipher = if matches!(o.as_str(), "1.2.840.113549.1.5.6" | "1.2.840.113549.1.5.11") { Cipher::Rc2(64) } else { Cipher::Des };
+            cbc_decrypt(cipher, &dk[..8], &dk[8..16], data)
+        }
         o => Err(format!("unsupported encryption {o}")),
     }
+}
+
+/// Decrypts a traditional OpenSSL encrypted PEM body ("Proc-Type:
+/// 4,ENCRYPTED" with a DEK-Info header; key from MD5 EVP_BytesToKey).
+fn legacy_pem_decrypt(text: &str, label: &str, password: &str) -> Result<Vec<u8>, String> {
+    let begin = format!("-----BEGIN {label}-----");
+    let block = &text[text.find(&begin).ok_or("no PEM block")?..];
+    let dek = block.lines().find_map(|l| l.strip_prefix("DEK-Info:")).ok_or("missing DEK-Info")?;
+    let (alg, iv_hex) = dek.trim().split_once(',').ok_or("bad DEK-Info")?;
+    let iv: Vec<u8> = (0..iv_hex.trim().len() / 2).filter_map(|i| u8::from_str_radix(&iv_hex.trim()[2 * i..2 * i + 2], 16).ok()).collect();
+    let (cipher, key_len) = match alg.trim() {
+        "DES-EDE3-CBC" => (Cipher::Des, 24),
+        "DES-CBC" => (Cipher::Des, 8),
+        "AES-128-CBC" => (Cipher::Aes, 16),
+        "AES-192-CBC" => (Cipher::Aes, 24),
+        "AES-256-CBC" => (Cipher::Aes, 32),
+        "RC2-CBC" => (Cipher::Rc2(128), 16),
+        a => return Err(format!("unsupported PEM encryption {a}")),
+    };
+    let salt = iv.get(..8).ok_or("bad IV")?;
+    let mut key = Vec::new();
+    let mut prev: Vec<u8> = Vec::new();
+    while key.len() < key_len {
+        let mut m = super::Md5::new();
+        m.update(&prev);
+        m.update(password.as_bytes());
+        m.update(salt);
+        prev = m.finalize().to_vec();
+        key.extend_from_slice(&prev);
+    }
+    key.truncate(key_len);
+    let data = pem_blocks(text.as_bytes(), label).into_iter().next().ok_or("empty PEM block")?;
+    cbc_decrypt(cipher, &key, &iv, &data)
 }
 
 /// EncryptedPrivateKeyInfo.
@@ -213,7 +356,14 @@ pub fn load_private_key(data: &[u8], password: Option<&str>) -> Result<PrivateKe
             return encrypted_pkcs8(d, password.ok_or("the private key is encrypted: password required")?);
         }
         if text.contains("Proc-Type: 4,ENCRYPTED") {
-            return Err("legacy PEM encryption is not supported; convert with `openssl pkcs8 -topk8`".into());
+            let pw = password.ok_or("the private key is encrypted: password required")?;
+            for (label, parse) in [("RSA PRIVATE KEY", rsa_key as fn(&[u8]) -> Option<PrivateKey>), ("EC PRIVATE KEY", |d: &[u8]| ec_key(d, None))] {
+                if text.contains(&format!("BEGIN {label}")) {
+                    let der = legacy_pem_decrypt(&text, label, pw)?;
+                    return parse(&der).ok_or_else(|| "bad private key".into());
+                }
+            }
+            return Err("unsupported encrypted PEM key".into());
         }
         if let Some(d) = pem_blocks(data, "RSA PRIVATE KEY").first() {
             return rsa_key(d).ok_or_else(|| "bad RSA private key".into());
@@ -326,12 +476,12 @@ mod tests {
         let d = BigUint::from_hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
         let der = seq(&[int(1), octets(&d.to_be(32)), ctx(0, &oid_der("1.2.840.10045.3.1.7"))]);
         let k = load_private_key(&der, None).unwrap();
-        let digest = super::super::sha256(b"sample");
-        let sig = k.sign_digest(HashAlg::Sha256, &digest).unwrap();
+        let (sig, alg) = k.sign_message(HashAlg::Sha256, b"sample", false).unwrap();
         let PrivateKey::Ec { curve, d } = &k else { panic!() };
         let (x, y) = curve.public_key(d).unwrap();
         let pk = PublicKey::Ec { curve, x, y };
         assert!(k.matches(&pk));
-        assert_eq!(pk.verify_digest("1.2.840.10045.4.3.2", HashAlg::Sha256, &digest, &sig), Ok(true));
+        let (oid_s, params) = super::super::x509::alg_of(&read(&alg).unwrap().0);
+        assert_eq!(pk.verify(&oid_s, &params, None, b"sample", &sig), Ok(true));
     }
 }

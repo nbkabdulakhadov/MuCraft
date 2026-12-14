@@ -12,6 +12,7 @@ use super::rsa::{digest_info_prefix, verify_pkcs1};
 pub enum PublicKey {
     Rsa { n: Vec<u8>, e: Vec<u8> },
     Ec { curve: &'static Curve, x: BigUint, y: BigUint },
+    Ed25519([u8; 32]),
     Unsupported(String),
 }
 
@@ -20,6 +21,7 @@ impl std::fmt::Debug for PublicKey {
         match self {
             PublicKey::Rsa { n, .. } => write!(f, "RSA-{}", BigUint::from_be(n).bits()),
             PublicKey::Ec { curve, .. } => write!(f, "EC {}", curve.name),
+            PublicKey::Ed25519(_) => write!(f, "Ed25519"),
             PublicKey::Unsupported(o) => write!(f, "unsupported key {o}"),
         }
     }
@@ -33,7 +35,11 @@ impl PublicKey {
         let alg_oid = alg.first().map(|o| oid(o.value)).unwrap_or_default();
         let bits = parts.get(1).map(|b| b.value.get(1..).unwrap_or(&[])).unwrap_or(&[]);
         match alg_oid.as_str() {
-            "1.2.840.113549.1.1.1" => {
+            "1.3.101.112" => match <[u8; 32]>::try_from(bits) {
+                Ok(k) => PublicKey::Ed25519(k),
+                Err(_) => PublicKey::Unsupported("bad Ed25519 key".into()),
+            },
+            "1.2.840.113549.1.1.1" | "1.2.840.113549.1.1.10" => {
                 let Some((key, _)) = read(bits) else { return PublicKey::Unsupported("bad RSA key".into()) };
                 let k = children(key.value);
                 match (k.first(), k.get(1)) {
@@ -53,22 +59,35 @@ impl PublicKey {
         }
     }
 
-    /// Checks `sig` over `data`. `sig_alg` is a signature-algorithm OID; for
-    /// bare key-algorithm OIDs (as some CMS signers write) `hash` is used.
-    pub fn verify(&self, sig_alg: &str, hash: Option<HashAlg>, data: &[u8], sig: &[u8]) -> Result<bool, String> {
-        let h = HashAlg::from_oid(sig_alg).or(match sig_alg {
+    /// Checks `sig` over `data` with signature algorithm `alg` (OID) and its
+    /// DER parameters; `hash` is used for bare key-algorithm OIDs, which
+    /// some CMS signers write instead of a signature algorithm.
+    pub fn verify(&self, alg: &str, params: &[u8], hash: Option<HashAlg>, data: &[u8], sig: &[u8]) -> Result<bool, String> {
+        match alg {
+            "1.3.101.112" => {
+                return match self {
+                    PublicKey::Ed25519(k) => Ok(super::ed25519::verify(k, data, sig)),
+                    _ => Err("Ed25519 signature with a non-Ed25519 key".into()),
+                }
+            }
+            "1.2.840.113549.1.1.10" => {
+                let (h, mgf, salt) = pss_params(params)?;
+                return match self {
+                    PublicKey::Rsa { n, e } => Ok(super::rsa::verify_pss(n, e, sig, &h.digest(&[data]), h, mgf, Some(salt))),
+                    _ => Err("RSASSA-PSS signature with a non-RSA key".into()),
+                };
+            }
+            _ => {}
+        }
+        let h = HashAlg::from_oid(alg).or(match alg {
             "1.2.840.113549.1.1.1" | "1.2.840.10045.2.1" => hash,
             _ => None,
         });
-        let Some(h) = h else { return Err(format!("signature algorithm {}", alg_name(sig_alg))) };
+        let Some(h) = h else { return Err(format!("signature algorithm {}", alg_name(alg))) };
         let digest = h.digest(&[data]);
-        self.verify_digest(sig_alg, h, &digest, sig)
-    }
-
-    pub fn verify_digest(&self, sig_alg: &str, h: HashAlg, digest: &[u8], sig: &[u8]) -> Result<bool, String> {
-        let is_ec_alg = sig_alg.starts_with("1.2.840.10045.");
+        let is_ec_alg = alg.starts_with("1.2.840.10045.");
         match self {
-            PublicKey::Rsa { n, e } if !is_ec_alg => Ok(verify_pkcs1(n, e, sig, digest, digest_info_prefix(h.name()).unwrap_or(&[]))),
+            PublicKey::Rsa { n, e } if !is_ec_alg => Ok(verify_pkcs1(n, e, sig, &digest, digest_info_prefix(h.name()).unwrap_or(&[]))),
             PublicKey::Ec { curve, x, y } if is_ec_alg => {
                 let Some((seq, _)) = read(sig) else { return Ok(false) };
                 let rs = children(seq.value);
@@ -77,10 +96,10 @@ impl PublicKey {
                 }
                 let r = BigUint::from_be(rs[0].value);
                 let s = BigUint::from_be(rs[1].value);
-                Ok(curve.verify(&(x.clone(), y.clone()), digest, &r, &s))
+                Ok(curve.verify(&(x.clone(), y.clone()), &digest, &r, &s))
             }
             PublicKey::Unsupported(o) => Err(format!("public key algorithm {o}")),
-            _ => Err(format!("signature algorithm {} does not match the key", alg_name(sig_alg))),
+            _ => Err(format!("signature algorithm {} does not match the key", alg_name(alg))),
         }
     }
 
@@ -89,9 +108,40 @@ impl PublicKey {
         match self {
             PublicKey::Rsa { n, .. } => format!("RSA {}", BigUint::from_be(n).bits()),
             PublicKey::Ec { curve, .. } => format!("EC {}", curve.name),
+            PublicKey::Ed25519(_) => "Ed25519".into(),
             PublicKey::Unsupported(o) => o.clone(),
         }
     }
+}
+
+/// RSASSA-PSS parameters: (hash, MGF1 hash, salt length), with the
+/// RFC 8017 defaults (SHA-1, MGF1-SHA-1, 20).
+pub fn pss_params(params: &[u8]) -> Result<(HashAlg, HashAlg, usize), String> {
+    let (mut h, mut mgf, mut salt) = (HashAlg::Sha1, HashAlg::Sha1, 20usize);
+    let fields = read(params).filter(|(t, _)| t.tag == 0x30).map(|(t, _)| children(t.value)).unwrap_or_default();
+    for f in fields {
+        let inner = read(f.value).map(|(t, _)| t);
+        match f.tag {
+            0xA0 => {
+                let o = inner.and_then(|t| children(t.value).first().map(|x| oid(x.value))).unwrap_or_default();
+                h = HashAlg::from_oid(&o).ok_or(format!("PSS hash {o}"))?;
+            }
+            0xA1 => {
+                let parts = inner.map(|t| children(t.value)).unwrap_or_default();
+                let o = parts.get(1).and_then(|p| children(p.value).first().map(|x| oid(x.value))).unwrap_or_default();
+                mgf = HashAlg::from_oid(&o).ok_or(format!("PSS MGF hash {o}"))?;
+            }
+            0xA2 => salt = inner.map(|t| t.value.iter().fold(0usize, |a, &b| (a << 8) | b as usize)).unwrap_or(20),
+            _ => {}
+        }
+    }
+    Ok((h, mgf, salt))
+}
+
+/// The OID and raw parameters of an AlgorithmIdentifier.
+pub fn alg_of(t: &Tlv<'_>) -> (String, Vec<u8>) {
+    let c = children(t.value);
+    (c.first().map(|o| oid(o.value)).unwrap_or_default(), c.get(1).map(|p| p.raw.to_vec()).unwrap_or_default())
 }
 
 /// Readable name of a signature-algorithm OID.
@@ -136,6 +186,7 @@ pub struct Certificate {
     pub spki: Vec<u8>,
     pub key: PublicKey,
     pub sig_alg: String,
+    pub sig_alg_params: Vec<u8>,
     pub signature: Vec<u8>,
     /// basicConstraints cA.
     pub is_ca: bool,
@@ -148,7 +199,7 @@ impl Certificate {
         let (cert, _) = read(raw)?;
         let parts = children(cert.value);
         let tbs_tlv = parts.first()?;
-        let sig_alg = oid(children(parts.get(1)?.value).first()?.value);
+        let (sig_alg, sig_alg_params) = alg_of(parts.get(1)?);
         let signature = parts.get(2)?.value.get(1..)?.to_vec();
         let tbs = children(tbs_tlv.value);
         let off = if tbs.first()?.tag == 0xA0 { 1 } else { 0 };
@@ -170,6 +221,7 @@ impl Certificate {
             spki: spki.raw.to_vec(),
             key: PublicKey::from_spki(spki.value),
             sig_alg,
+            sig_alg_params,
             signature,
             is_ca: false,
             key_cert_sign: None,
@@ -201,7 +253,7 @@ impl Certificate {
 
     /// Checks that `issuer`'s key signed this certificate.
     pub fn signed_by(&self, issuer: &Certificate) -> bool {
-        issuer.key.verify(&self.sig_alg, None, &self.tbs, &self.signature).unwrap_or(false)
+        issuer.key.verify(&self.sig_alg, &self.sig_alg_params, None, &self.tbs, &self.signature).unwrap_or(false)
     }
 
     pub fn is_self_issued(&self) -> bool {
