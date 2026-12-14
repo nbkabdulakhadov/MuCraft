@@ -1,8 +1,11 @@
 //! Non-PDF document formats rendered through the same device model:
-//! images (JPEG, PNG, JPEG 2000, JBIG2) and comic-book archives (CBZ), SVG,
-//! XPS and EPUB. `AnyDocument` opens any supported file by content.
+//! images (JPEG, PNG, JPEG 2000, JBIG2, TIFF, GIF, BMP, JPEG XR) and
+//! comic-book archives (CBZ), SVG, XPS, EPUB, FictionBook and HTML.
+//! `AnyDocument` opens any supported file by content.
 
+pub mod css;
 pub mod epub;
+pub mod html;
 pub mod image_doc;
 pub mod svg;
 pub mod svg_filter;
@@ -46,11 +49,17 @@ impl AnyDocument {
         let p = path.as_ref();
         let data = std::fs::read(p)?;
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        Self::from_bytes(data, &ext)
+        Self::from_bytes_in(data, &ext, p.parent().map(|d| d.to_path_buf()))
     }
 
     /// Detects the format from content (falling back to the extension).
     pub fn from_bytes(data: Vec<u8>, ext: &str) -> Result<AnyDocument> {
+        Self::from_bytes_in(data, ext, None)
+    }
+
+    /// Like [`from_bytes`](Self::from_bytes); `dir` is where an HTML file's
+    /// linked resources are.
+    pub fn from_bytes_in(data: Vec<u8>, ext: &str, dir: Option<std::path::PathBuf>) -> Result<AnyDocument> {
         let head = data[..data.len().min(1024)].to_vec();
         let is_pdf = head.windows(5).any(|w| w == b"%PDF-") || ext == "pdf";
         if is_pdf {
@@ -65,9 +74,23 @@ impl AnyDocument {
             if z.find("FixedDocumentSequence.fdseq").is_some() || z.entries.iter().any(|e| e.name.ends_with(".fdseq") || e.name.ends_with(".fpage")) {
                 return Ok(AnyDocument::Other(xps::XpsDocument::open(z)?));
             }
+            // A zipped FictionBook (.fb2.zip).
+            if let Some(e) = z.entries.iter().find(|e| e.name.to_ascii_lowercase().ends_with(".fb2")) {
+                if let Some(d) = z.read(e) {
+                    return Ok(AnyDocument::Other(Box::new(epub::Fb2Document::from_bytes(&d)?)));
+                }
+            }
             return Ok(AnyDocument::Other(Box::new(image_doc::ImageDocument::from_zip(z)?)));
         }
         let text_head = String::from_utf8_lossy(&head);
+        let lower = text_head.to_ascii_lowercase();
+        if lower.contains("<fictionbook") || ext == "fb2" {
+            return Ok(AnyDocument::Other(Box::new(epub::Fb2Document::from_bytes(&shared)?)));
+        }
+        let html_ext = matches!(ext, "html" | "htm" | "xhtml" | "xht");
+        if html_ext || (!lower.contains("<svg") && (lower.contains("<!doctype html") || lower.contains("<html"))) {
+            return Ok(AnyDocument::Other(Box::new(epub::HtmlDocument::from_bytes(&shared, dir)?)));
+        }
         if text_head.contains("<svg") || ext == "svg" {
             return Ok(AnyDocument::Other(svg::SvgDocument::parse(&shared)?));
         }
