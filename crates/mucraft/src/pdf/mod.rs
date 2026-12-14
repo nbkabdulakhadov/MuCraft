@@ -6,6 +6,7 @@ pub mod forms;
 pub mod incremental;
 pub mod javascript;
 pub mod lexer;
+pub mod linearize;
 pub mod object;
 pub mod page;
 pub mod parser;

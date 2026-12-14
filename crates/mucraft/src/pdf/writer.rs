@@ -17,6 +17,10 @@ pub struct WriteOptions {
     pub decompress: bool,
     /// Flate-compress uncompressed streams.
     pub compress: bool,
+    /// Pack objects into compressed object streams (with a cross-reference stream).
+    pub object_streams: bool,
+    /// Write a linearized file (first page first, with hint tables).
+    pub linearize: bool,
 }
 
 pub struct PdfWriter {
@@ -94,7 +98,14 @@ impl PdfWriter {
             Object::Array(a) => Object::Array(Arc::new(a.iter().map(|x| self.import_depth(di, x, depth + 1)).collect())),
             Object::Dict(d) => Object::Dict(Arc::new(self.import_dict(di, d, depth))),
             Object::Stream(s) => {
-                let dict = self.import_dict(di, &s.dict, depth);
+                // The length is written directly; an indirect /Length object
+                // must not be copied.
+                let mut sd = s.dict.clone();
+                if matches!(sd.get(b"Length"), Some(Object::Ref(_))) {
+                    let len = self.docs[di].resolve(sd.get(b"Length").unwrap()).as_int().unwrap_or(s.raw.len() as i64);
+                    sd.set(b"Length", Object::Int(len));
+                }
+                let dict = self.import_dict(di, &sd, depth);
                 let raw = if s.id.is_some() { self.docs[di].stream_raw_decrypted(s) } else { s.raw.to_vec() };
                 let st = Object::Stream(Arc::new(Stream { dict, raw: Bytes::from_vec(raw), id: None }));
                 if depth == 0 {
@@ -170,6 +181,15 @@ impl PdfWriter {
     /// Serialises the file with catalog `root` (and optional info dict).
     pub fn write(&mut self, root: Object, info: Option<Object>) -> Vec<u8> {
         self.drain();
+        let sf = |s: &Stream| self.process_stream(s);
+        if self.opts.linearize {
+            if let Some(v) = super::linearize::write_linearized(&self.objs, &root, info.as_ref(), &sf) {
+                return v;
+            }
+        }
+        if self.opts.object_streams {
+            return super::linearize::write_object_streams(&self.objs, &root, info.as_ref(), &sf);
+        }
         let mut out: Vec<u8> = Vec::new();
         out.extend_from_slice(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
         let n = self.objs.len();

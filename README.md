@@ -56,7 +56,7 @@ The library has **no dependencies** beyond `std`.
 - Images as documents: JPEG, PNG (all colour types, bit depths, Adam7, transparency), TIFF (none/LZW/Deflate/PackBits/CCITT/JPEG, strips and tiles), JPEG 2000, JBIG2. Comic-book archives (CBZ/ZIP of images, natural page order). Own ZIP reader (stored/deflate, ZIP64).
 
 **Writing and editing**
-- PDF writer: copies objects from one or more documents with renumbering and garbage collection, writes a fresh unencrypted file, optionally decompressing (generic filters only; image codecs are kept) or Flate-compressing streams.
+- PDF writer: copies objects from one or more documents with renumbering and garbage collection, writes a fresh unencrypted file, optionally decompressing (generic filters only; image codecs are kept) or Flate-compressing streams. `-O` packs the objects into compressed object streams with a cross-reference stream; `-L` writes a linearized file (fast web view: linearization dictionary, first-page cross-reference section, catalog and first page first, then the other pages, shared objects and the rest, with page offset, shared object and outline hint tables; checked with qpdf's `--check-linearization`).
 - `clean`: rewrite a file, optionally keeping only some pages; removes encryption.
 - `merge`: build a new document from page ranges of several files (inherited attributes are made explicit; links to dropped pages become null).
 - Forms (AcroForm): list fields with fully qualified names, values and options; fill text, choice, check box and radio fields, regenerating text appearances (DA font/size/colour, quadding, /MK background and border) and switching button appearance states.
@@ -93,6 +93,7 @@ mucraft draw  -T 8 -r 300 -o p%d.png big.pdf   # render pages on 8 threads
 mucraft text  -p secret encrypted.pdf
 mucraft bench -r 150 -n 3 file.pdf          # rendering benchmark
 mucraft clean -z in.pdf out.pdf 1-10        # rewrite (compressed), first 10 pages
+mucraft clean -L -z in.pdf web.pdf          # linearized (fast web view); -O: object streams
 mucraft merge -o all.pdf a.pdf b.pdf 2-5 c.pdf N
 mucraft form  form.pdf                      # list fields
 mucraft fill  form.pdf filled.pdf name=Ali agree=Yes city=Samarkand   # incremental update (-g: rewrite)
@@ -163,7 +164,6 @@ A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousand
 ## Not yet implemented
 
 - Other formats MuPDF supports: FB2, plain HTML, GIF/BMP/JPEG XR images; XPS visual brushes; in EPUB, descendant/attribute CSS selectors, floats other than images, and inline-block/flex/grid layout.
-- Linearization and object-stream output.
 - Overprint simulation, output intents, and exact non-isolated/knockout group semantics.
 - A CJK fallback for non-embedded CID fonts that have no ToUnicode map.
 - SIMD-optimised JPEG and JPEG 2000 decoding. The JPEG decoder is about 2× slower than libjpeg-turbo, and the JPEG 2000 decoder about 2–3× slower than OpenJPEG.

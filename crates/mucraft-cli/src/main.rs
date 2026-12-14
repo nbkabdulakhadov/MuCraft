@@ -18,8 +18,8 @@ fn usage() -> ! {
         "MuCraft {} — fast MIT-licensed PDF/XPS/EPUB/SVG/CBZ toolkit\n\n\
 usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft draw  [-r DPI] [-o OUT] [-F png|ppm|pam|txt] [-A] [-T THREADS] [-p PASSWORD] FILE [PAGES]\n  \
 mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n  \
-mucraft clean [-d] [-z] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -d decompress, -z compress; drops encryption)\n  \
-mucraft merge [-z] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft form  FILE                 (list form fields)\n  \
+mucraft clean [-d] [-z] [-O] [-L] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -d decompress, -z compress, -O object streams,\n                -L linearize; drops encryption)\n  \
+mucraft merge [-z] [-O] [-L] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft form  FILE                 (list form fields)\n  \
 mucraft fill  [-g [-z]] [-p PASSWORD] IN OUT NAME=VALUE ...  (incremental update; -g rewrites the file)\n  mucraft verify [-t CA.pem]... [-T] [-o] FILE   (signatures, time stamps, trust, revocation; -T: no system CAs, -o: online revocation)\n  \
 mucraft sign  -c CERT.p12|CERT.pem [-k KEY.pem] [-P PASS] [-f FIELD | -g PAGE:x0,y0,x1,y1]\n                [-r REASON] [-l LOCATION] [-C CONTACT] [-H sha256|sha384|sha512] [--pss]\n                [--tsa URL] [--certify 1|2|3] [--ltv] IN OUT\n  mucraft timestamp --tsa URL [--ltv] IN OUT   (document time stamp)\n  mucraft ltv   IN OUT               (add certificates and OCSP/CRL data for all signatures)\n  mucraft js    [-r [-o OUT [-g]]] FILE (list JavaScript; -r runs document scripts, -o saves their changes)\n  \
 mucraft redact [-s TEXT]... [-S TEXT]... [-a PAGE:x0,y0,x1,y1]... [-i keep|remove|pixels] [-l keep|covered|touched]\n                [-k] [-n] [-t OVERLAY] [-m] [-z] [-p PASSWORD] IN OUT\n                (applies Redact annotations and the given areas: -s/-S text, case-insensitive with -S;\n                 -k keeps text, -n draws no boxes, -m only marks the areas with Redact annotations)\n\n\
@@ -390,11 +390,16 @@ fn write_out(path: &str, data: mucraft::Result<Vec<u8>>) {
 }
 
 fn write_opts(argv: &[String]) -> mucraft::pdf::writer::WriteOptions {
-    mucraft::pdf::writer::WriteOptions { decompress: argv.iter().any(|a| a == "-d"), compress: argv.iter().any(|a| a == "-z") }
+    mucraft::pdf::writer::WriteOptions {
+        decompress: argv.iter().any(|a| a == "-d"),
+        compress: argv.iter().any(|a| a == "-z"),
+        object_streams: argv.iter().any(|a| a == "-O"),
+        linearize: argv.iter().any(|a| a == "-L"),
+    }
 }
 
 fn cmd_clean(argv: &[String]) {
-    let a = parse_args(&argv.iter().filter(|x| *x != "-d" && *x != "-z").cloned().collect::<Vec<_>>());
+    let a = parse_args(&argv.iter().filter(|x| !matches!(x.as_str(), "-d" | "-z" | "-O" | "-L")).cloned().collect::<Vec<_>>());
     let Some(out) = a.pages.clone() else { usage() };
     let rest: Vec<&String> = argv.iter().filter(|x| !x.starts_with('-')).collect();
     let pages_spec = rest.get(2).map(|s| s.as_str());
@@ -412,7 +417,7 @@ fn cmd_merge(argv: &[String]) {
         if s == "-o" {
             i += 1;
             out = argv.get(i).cloned();
-        } else if s == "-z" || s == "-d" {
+        } else if matches!(s.as_str(), "-z" | "-d" | "-O" | "-L") {
         } else if std::path::Path::new(s).is_file() {
             match mucraft::Document::open(s) {
                 Ok(d) => {
