@@ -281,6 +281,11 @@ pub fn fill_changes(doc: &Document, values: &[(String, String)]) -> Result<Vec<(
     for (k, v) in values {
         current.insert(k.clone(), v.clone());
     }
+    // Keystroke (commit) and validation scripts may normalise or reject input.
+    let changed: Vec<String> = values.iter().map(|(k, _)| k.clone()).collect();
+    let current = super::javascript::validate(doc, current, &changed).map_err(Error::Other)?;
+    let values: Vec<(String, String)> = values.iter().map(|(k, _)| (k.clone(), current.get(k).cloned().unwrap_or_default())).collect();
+    let values = &values[..];
     let before = current.clone();
     let (after, display, _log) = super::javascript::calculate(doc, current);
     let mut updates: Vec<(String, String)> = values.to_vec();

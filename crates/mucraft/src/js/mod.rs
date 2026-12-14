@@ -1,8 +1,14 @@
 //! A compact JavaScript interpreter (ES5 subset) for PDF form scripts:
-//! expressions, functions/closures, objects and arrays, control flow,
-//! exceptions, and the built-ins commonly used by Acrobat form scripts.
-//! Regular expressions, getters/setters, and most of the standard library
-//! beyond what forms need are not implemented.
+//! expressions, functions/closures with prototypes and `new`, objects and
+//! arrays, control flow, exceptions, regular expressions, `Date`, `JSON`
+//! and the standard built-ins that form scripts use. Getters/setters,
+//! strict mode and ES6+ syntax are not implemented.
+
+pub mod date;
+pub mod regex;
+mod stdlib;
+
+pub use stdlib::make_date;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -18,7 +24,23 @@ enum Tok {
     Str(String),
     Ident(String),
     Punct(&'static str),
+    /// Regular expression literal: (pattern, flags).
+    Regex(String, String),
     Eof,
+}
+
+/// Can a `/` after this token start a regular expression literal?
+fn regex_allowed(prev: Option<&Tok>) -> bool {
+    match prev {
+        None => true,
+        Some(Tok::Num(_)) | Some(Tok::Str(_)) | Some(Tok::Regex(..)) => false,
+        Some(Tok::Punct(p)) => !matches!(*p, ")" | "]" | "++" | "--"),
+        Some(Tok::Ident(i)) => matches!(
+            i.as_str(),
+            "return" | "typeof" | "case" | "do" | "else" | "in" | "instanceof" | "new" | "delete" | "void" | "throw"
+        ),
+        Some(Tok::Eof) => false,
+    }
 }
 
 const PUNCTS: &[&str] = &[
@@ -127,6 +149,42 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             out.push(Tok::Ident(b[s..i].iter().collect()));
             continue;
         }
+        if c == '/' && regex_allowed(out.last()) {
+            let mut j = i + 1;
+            let mut in_class = false;
+            let mut pat = String::new();
+            loop {
+                let Some(&ch) = b.get(j) else { return Err("unterminated regular expression".into()) };
+                if ch == '\n' {
+                    return Err("unterminated regular expression".into());
+                }
+                if ch == '\\' {
+                    pat.push(ch);
+                    if let Some(&n) = b.get(j + 1) {
+                        pat.push(n);
+                    }
+                    j += 2;
+                    continue;
+                }
+                if ch == '[' {
+                    in_class = true;
+                } else if ch == ']' {
+                    in_class = false;
+                } else if ch == '/' && !in_class {
+                    break;
+                }
+                pat.push(ch);
+                j += 1;
+            }
+            j += 1;
+            let fs = j;
+            while j < b.len() && b[j].is_alphanumeric() {
+                j += 1;
+            }
+            out.push(Tok::Regex(pat, b[fs..j].iter().collect()));
+            i = j;
+            continue;
+        }
         let rest: String = b[i..(i + 4).min(b.len())].iter().collect();
         match PUNCTS.iter().find(|p| rest.starts_with(**p)) {
             Some(p) => {
@@ -157,6 +215,7 @@ enum Expr {
     Bool(bool),
     Null,
     Undef,
+    Regex(Rc<str>, Rc<str>),
     Ident(Rc<str>),
     This,
     Array(Vec<Expr>),
@@ -670,7 +729,10 @@ impl Parser {
                 "function" => Expr::Func(self.function(false)?),
                 _ => Expr::Ident(Rc::from(i.as_str())),
             }),
-            Tok::Punct("/") => Err("regular expressions are not supported".into()),
+            Tok::Regex(p, f) => {
+                regex::Regex::new(&p, &f).map_err(|e| format!("invalid regular expression /{p}/: {e}"))?;
+                Ok(Expr::Regex(Rc::from(p.as_str()), Rc::from(f.as_str())))
+            }
             t => Err(format!("unexpected token {t:?}")),
         }
     }
@@ -705,12 +767,17 @@ pub enum Kind {
     Native(NativeFn),
     /// Host object with property hooks (get, set).
     Host(Rc<dyn Fn(&str) -> Option<Value>>, Rc<dyn Fn(&str, Value) -> bool>),
+    RegExp(Rc<regex::Regex>),
+    /// Milliseconds since 1970 (NaN = invalid date).
+    Date(f64),
 }
 
 pub struct Obj {
     pub props: Vec<(Rc<str>, Value)>,
     pub kind: Kind,
     pub class: &'static str,
+    /// Prototype (objects made by `new F`, `Object.create`).
+    pub proto: Option<ObjRc>,
 }
 
 impl Obj {
@@ -726,7 +793,7 @@ impl Obj {
 }
 
 pub fn new_obj(class: &'static str, kind: Kind) -> Value {
-    Value::Obj(Rc::new(RefCell::new(Obj { props: Vec::new(), kind, class })))
+    Value::Obj(Rc::new(RefCell::new(Obj { props: Vec::new(), kind, class, proto: None })))
 }
 
 pub fn native(f: impl Fn(&mut Interp, Value, Vec<Value>) -> Result<Value, Value> + 'static) -> Value {
@@ -779,6 +846,7 @@ impl Value {
             Value::Obj(o) => match &o.borrow().kind {
                 Kind::Array(a) if a.len() == 1 => a[0].to_num(),
                 Kind::Array(a) if a.is_empty() => 0.0,
+                Kind::Date(t) => *t,
                 _ => f64::NAN,
             },
         }
@@ -796,6 +864,15 @@ impl Value {
                 match &o.kind {
                     Kind::Array(a) => a.iter().map(|v| if matches!(v, Value::Undef | Value::Null) { String::new() } else { v.to_str() }).collect::<Vec<_>>().join(","),
                     Kind::Func(..) | Kind::Native(_) => "function".into(),
+                    Kind::RegExp(r) => format!("/{}/{}", r.source, r.flags()),
+                    Kind::Date(t) => date::to_string(*t),
+                    _ if o.class == "Error" => {
+                        let name = o.get_own("name").map(|v| v.to_str()).unwrap_or_else(|| "Error".into());
+                        match o.get_own("message").map(|v| v.to_str()) {
+                            Some(m) if !m.is_empty() => format!("{name}: {m}"),
+                            _ => name,
+                        }
+                    }
                     _ => format!("[object {}]", o.class),
                 }
             }
@@ -888,6 +965,10 @@ pub struct Interp {
     string_proto: ObjRc,
     array_proto: ObjRc,
     number_proto: ObjRc,
+    regexp_proto: ObjRc,
+    date_proto: ObjRc,
+    function_proto: ObjRc,
+    object_proto: ObjRc,
     depth: u32,
 }
 
@@ -905,14 +986,31 @@ impl Default for Interp {
 
 impl Interp {
     pub fn new() -> Interp {
-        let mk = || Rc::new(RefCell::new(Obj { props: Vec::new(), kind: Kind::Plain, class: "Object" }));
-        let mut it = Interp { global: Scope::new(None), steps: 0, output: Vec::new(), string_proto: mk(), array_proto: mk(), number_proto: mk(), depth: 0 };
+        let mk = || Rc::new(RefCell::new(Obj { props: Vec::new(), kind: Kind::Plain, class: "Object", proto: None }));
+        let mut it = Interp {
+            global: Scope::new(None),
+            steps: 0,
+            output: Vec::new(),
+            string_proto: mk(),
+            array_proto: mk(),
+            number_proto: mk(),
+            regexp_proto: mk(),
+            date_proto: mk(),
+            function_proto: mk(),
+            object_proto: mk(),
+            depth: 0,
+        };
         it.install_builtins();
         it
     }
 
     pub fn set_global(&self, k: &str, v: Value) {
         self.global.declare(k, v);
+    }
+
+    /// A global variable's value (undefined if absent).
+    pub fn global_get(&self, k: &str) -> Value {
+        self.global.lookup(k).unwrap_or(Value::Undef)
     }
 
     /// Runs a script; returns the last expression value or the error text.
@@ -1133,11 +1231,6 @@ impl Interp {
                         if let Ok(i) = key.parse::<usize>() {
                             return a.get(i).cloned().unwrap_or(Value::Undef);
                         }
-                        if let Some(v) = b.get_own(key) {
-                            return v;
-                        }
-                        drop(b);
-                        return self.array_proto.borrow().get_own(key).unwrap_or(Value::Undef);
                     }
                     Kind::Host(getter, _) => {
                         if let Some(v) = getter(key) {
@@ -1146,8 +1239,47 @@ impl Interp {
                     }
                     _ => {}
                 }
-                b.get_own(key).unwrap_or(Value::Undef)
+                if let Some(v) = b.get_own(key) {
+                    return v;
+                }
+                // Prototype chain.
+                let mut p = b.proto.clone();
+                let mut guard = 0;
+                while let Some(po) = p {
+                    guard += 1;
+                    if guard > 100 {
+                        break;
+                    }
+                    let pb = po.borrow();
+                    if let Some(v) = pb.get_own(key) {
+                        return v;
+                    }
+                    p = pb.proto.clone();
+                }
+                let class_proto = match &b.kind {
+                    Kind::Array(_) => Some(&self.array_proto),
+                    Kind::RegExp(_) => Some(&self.regexp_proto),
+                    Kind::Date(_) => Some(&self.date_proto),
+                    Kind::Func(..) | Kind::Native(_) => Some(&self.function_proto),
+                    _ => None,
+                };
+                let is_func = matches!(b.kind, Kind::Func(..));
+                drop(b);
+                if let Some(cp) = class_proto {
+                    if let Some(v) = cp.borrow().get_own(key) {
+                        return v;
+                    }
+                }
+                if is_func && key == "prototype" {
+                    // Created on first use.
+                    let proto = new_obj("Object", Kind::Plain);
+                    self.put(&proto, "constructor", o.clone());
+                    ob.borrow_mut().set_own("prototype", proto.clone());
+                    return proto;
+                }
+                self.object_proto.borrow().get_own(key).unwrap_or(Value::Undef)
             }
+            Value::Bool(_) => self.object_proto.borrow().get_own(key).unwrap_or(Value::Undef),
             _ => Value::Undef,
         }
     }
@@ -1296,6 +1428,10 @@ impl Interp {
             Expr::Bool(b) => Value::Bool(*b),
             Expr::Null => Value::Null,
             Expr::Undef => Value::Undef,
+            Expr::Regex(p, f) => match regex::Regex::new(p, f) {
+                Ok(r) => self.make_regexp(r),
+                Err(e) => return Err(Value::str(&format!("SyntaxError: {e}"))),
+            },
             Expr::This => this.clone(),
             Expr::Ident(n) => match scope.lookup(n) {
                 Some(v) => v,
@@ -1387,8 +1523,25 @@ impl Interp {
                     }
                     "instanceof" => Value::Bool(match (&av, &bv) {
                         (Value::Obj(o), Value::Obj(c)) => {
-                            let cls = c.borrow().get_own("__class").map(|v| v.to_str()).unwrap_or_default();
-                            o.borrow().class == cls.as_str()
+                            let cls = c.borrow().get_own("__class").map(|v| v.to_str());
+                            match cls {
+                                Some(cls) => o.borrow().class == cls.as_str() || (cls == "Object"),
+                                None => {
+                                    let proto = self.get(&bv, "prototype");
+                                    let mut p = o.borrow().proto.clone();
+                                    let mut found = false;
+                                    while let Some(po) = p {
+                                        if let Value::Obj(pr) = &proto {
+                                            if Rc::ptr_eq(&po, pr) {
+                                                found = true;
+                                                break;
+                                            }
+                                        }
+                                        p = po.borrow().proto.clone();
+                                    }
+                                    found
+                                }
+                            }
                         }
                         _ => false,
                     }),
@@ -1456,6 +1609,12 @@ impl Interp {
                     av.push(self.expr(a, scope, this)?);
                 }
                 let o = new_obj("Object", Kind::Plain);
+                let is_func = matches!(&f, Value::Obj(fo) if matches!(fo.borrow().kind, Kind::Func(..)));
+                if is_func {
+                    if let (Value::Obj(ob), Value::Obj(p)) = (&o, self.get(&f, "prototype")) {
+                        ob.borrow_mut().proto = Some(p);
+                    }
+                }
                 let r = self.call(&f, o.clone(), av)?;
                 if matches!(r, Value::Obj(_)) {
                     r
@@ -1759,6 +1918,19 @@ impl Interp {
             Ok(Value::Undef)
         }));
         g.declare("console", console);
+        self.install_more();
+    }
+
+    /// A RegExp object for a compiled expression.
+    pub fn make_regexp(&mut self, r: regex::Regex) -> Value {
+        let (src, g, i, m) = (r.source.clone(), r.global, r.ignore_case, r.multiline);
+        let o = new_obj("RegExp", Kind::RegExp(Rc::new(r)));
+        self.put(&o, "source", Value::str(&src));
+        self.put(&o, "global", Value::Bool(g));
+        self.put(&o, "ignoreCase", Value::Bool(i));
+        self.put(&o, "multiline", Value::Bool(m));
+        self.put(&o, "lastIndex", Value::Num(0.0));
+        o
     }
 }
 

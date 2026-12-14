@@ -68,8 +68,8 @@ The library has **no dependencies** beyond `std`.
 - Own DER reader/writer, big-integer (Montgomery), elliptic-curve, SHA-1/2, HMAC, PBKDF2 and PKCS#12 key-derivation code; no external crypto.
 
 **JavaScript**
-- A compact JavaScript interpreter (ES5 subset: functions/closures, objects, arrays, exceptions, `switch`, `for-in`, string/number/array/Math built-ins) with a step limit. No regular expressions.
-- PDF integration: lists all scripts (document-level name tree, open action, page/annotation/field actions); runs form calculation scripts in `/CO` order and format scripts with the Acrobat API subset that forms use (`this.getField`, `event`, `app.alert`, `util.printf`, `AFSimple_Calculate`, `AFNumber_Format`, `AFPercent_Format`, `AFMakeNumber`, …). `fill` recalculates dependent fields and shows formatted values in the appearances.
+- A compact JavaScript interpreter (ES5 subset) with a step limit: functions/closures, prototypes and `new`/`instanceof`, objects, arrays, exceptions, `switch`, `for-in`; regular expressions (own backtracking engine: classes, groups, backreferences, lookahead, lazy quantifiers, `g`/`i`/`m` flags, with `exec`/`test`/`match`/`replace`/`search`/`split`); `Date` (UTC as local time); `JSON`; the usual `String`, `Number`, `Array` (`sort`, `splice`, `map`, `filter`, `reduce`, …), `Object`, `Function` (`call`/`apply`/`bind`), `Math` and error built-ins.
+- PDF integration: lists all scripts (document-level name tree, open action, page/annotation/field actions). `fill` runs keystroke (commit) and validation scripts on the typed values (rejecting or normalising them), calculation scripts in `/CO` order and format scripts, and shows the formatted values in the appearances. Acrobat API: `Doc` (`getField`, `numFields`, `getNthFieldName`, `numPages`, `info`, `resetForm`, …), `Field` (`value`, `type`, flags, items, check boxes, `getArray`, …), `event`, `app`, `util` (`printf`, `printd`, `scand`, `printx`), `color`, and the AF functions for numbers, percentages, dates, times, special formats (zip, phone, SSN) and ranges. Actions with outside effects (printing, mail, submitting, URLs) are logged and ignored.
 
 **Text extraction**
 - A device that collects characters with their positions and Unicode values.
@@ -158,7 +158,7 @@ A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousand
 
 - Other formats MuPDF supports: FB2, plain HTML, GIF/BMP/JPEG XR images; XPS visual brushes; SVG masks, filters, patterns and markers; EPUB tables laid out as grids, floats and CSS box model details.
 - Linearization and object-stream output.
-- Full JavaScript (regular expressions, Date, the complete Acrobat API); redaction.
+- JavaScript: getters/setters, ES6+ syntax, time zones other than UTC, and the parts of the Acrobat API outside forms (annotations, multimedia, OCGs, SOAP, …); redaction.
 - Signatures: RSA-PSS and Ed25519, legacy (3DES/RC2) PKCS#12 encryption, RFC 3161 timestamps, revocation checks (CRL/OCSP), long-term validation data, certification (DocMDP) signatures. Private-key arithmetic is not constant-time (fine for signing locally, not for a signing service).
 - Overprint simulation, output intents, and exact non-isolated/knockout group semantics.
 - A CJK fallback for non-embedded CID fonts that have no ToUnicode map.

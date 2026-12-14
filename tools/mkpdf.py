@@ -316,3 +316,31 @@ def calc_pdf():
     p.save('calc.pdf', cat)
 
 calc_pdf()
+
+# 14. Acrobat formatting/validation functions, regular expressions and Date
+def afforms_pdf():
+    p = PDF()
+    cat = p.reserve(); pages = p.reserve(); page = p.reserve()
+    helv = p.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>')
+    def js(code):
+        return '<< /S /JavaScript /JS (%s) >>' % code.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)')
+    def field(name, y, aa):
+        acts = ' '.join('/%s %s' % (k, js(v)) for k, v in aa.items())
+        return p.add('<< /Type /Annot /Subtype /Widget /FT /Tx /T (%s) /Rect [100 %d 290 %d] /DA (/Helv 11 Tf 0 g) /F 4 /P %d 0 R /AA << %s >> >>' % (name, y, y + 20, page, acts))
+    name = field('name', 250, {'K': r'if (event.willCommit) event.value = String(event.value).replace(/\s+/g, " ").replace(/^\s|\s$/g, "").toUpperCase();'})
+    born = field('born', 215, {'K': 'AFDate_KeystrokeEx("dd/mm/yyyy");', 'F': 'AFDate_FormatEx("dd mmm yyyy");'})
+    phone = field('phone', 180, {'K': 'AFSpecial_Keystroke(2);', 'F': 'AFSpecial_Format(2);'})
+    age = field('age', 145, {'V': 'AFRange_Validate(true, 0, true, 120);'})
+    days = field('days', 110, {'C': 'var b = util.scand("dd/mm/yyyy", this.getField("born").value); event.value = b ? Math.round((new Date(2026, 11, 14) - b) / 864e5) : "";'})
+    tag = field('tag', 75, {'C': 'event.value = initials(this.getField("name").value) + "-" + cfg.suffix;'})
+    docjs = p.add(js('var cfg = JSON.parse(\'{"suffix": "UZ"}\'); function initials(s) { var m = String(s).match(/\\b\\w/g); return m ? m.join("") : ""; }'))
+    names = p.add('<< /Names [(helpers) %d 0 R] >>' % docjs)
+    labels = ''.join('BT /F1 10 Tf 20 %d Td (%s) Tj ET ' % (y + 6, t) for t, y in [('name', 250), ('born', 215), ('phone', 180), ('age', 145), ('days', 110), ('tag', 75)])
+    c = p.add(PDF.stream('', labels))
+    flds = [name, born, phone, age, days, tag]
+    p.set(page, '<< /Type /Page /Parent %d 0 R /MediaBox [0 0 300 300] /Contents %d 0 R /Resources << /Font << /F1 %d 0 R >> >> /Annots [%s] >>' % (pages, c, helv, ' '.join('%d 0 R' % f for f in flds)))
+    p.set(pages, '<< /Type /Pages /Kids [%d 0 R] /Count 1 >>' % page)
+    p.set(cat, '<< /Type /Catalog /Pages %d 0 R /Names << /JavaScript %d 0 R >> /AcroForm << /Fields [%s] /CO [%d 0 R %d 0 R] /DR << /Font << /Helv %d 0 R >> >> /DA (/Helv 0 Tf 0 g) >> >>' % (pages, names, ' '.join('%d 0 R' % f for f in flds), days, tag, helv))
+    p.save('afforms.pdf', cat)
+
+afforms_pdf()
