@@ -52,6 +52,9 @@ The library has **no dependencies** beyond `std`.
 - `merge`: build a new document from page ranges of several files (inherited attributes are made explicit; links to dropped pages become null).
 - Forms (AcroForm): list fields with fully qualified names, values and options; fill text, choice, check box and radio fields, regenerating text appearances (DA font/size/colour, quadding, /MK background and border) and switching button appearance states.
 
+**Digital signatures**
+- `verify`: finds signature fields and checks each one: byte-range coverage (and whether later incremental updates exist), the CMS/PKCS#7 message digest (adbe.pkcs7.detached, adbe.pkcs7.sha1, ETSI.CAdES.detached; SHA-1/256/384/512), and the RSA PKCS#1 v1.5 signature over the signed attributes; adbe.x509.rsa_sha1 is supported too. Signer/issuer names and signing time are reported. Own DER parser, SHA-1 and big-integer code; no external crypto.
+
 **Text extraction**
 - A device that collects characters with their positions and Unicode values.
 - Layout into lines and blocks, with space insertion.
@@ -76,6 +79,7 @@ mucraft clean -z in.pdf out.pdf 1-10        # rewrite (compressed), first 10 pag
 mucraft merge -o all.pdf a.pdf b.pdf 2-5 c.pdf N
 mucraft form  form.pdf                      # list fields
 mucraft fill  form.pdf filled.pdf name=Ali agree=Yes city=Samarkand
+mucraft verify signed.pdf                   # check digital signatures (exit code 3 if invalid)
 ```
 
 ## Library
@@ -136,7 +140,7 @@ A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousand
 
 - Other document formats MuPDF supports: XPS, EPUB/FB2/HTML, CBZ, SVG, and image-as-document.
 - Incremental saving (needed to keep existing signatures valid), linearization and object-stream output.
-- JavaScript, digital signatures and redaction.
+- JavaScript; creating signatures, ECDSA verification and certificate-chain trust validation; redaction.
 - Overprint simulation, output intents, and exact non-isolated/knockout group semantics.
 - A CJK fallback for non-embedded CID fonts that have no ToUnicode map.
 - SIMD-optimised JPEG and JPEG 2000 decoding. The JPEG decoder is about 2× slower than libjpeg-turbo, and the JPEG 2000 decoder about 2–3× slower than OpenJPEG.

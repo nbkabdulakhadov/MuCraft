@@ -20,7 +20,7 @@ usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft draw  [-r DPI] [-o OUT] [-
 mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n  \
 mucraft clean [-d] [-z] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -d decompress, -z compress; drops encryption)\n  \
 mucraft merge [-z] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft form  FILE                 (list form fields)\n  \
-mucraft fill  [-z] IN OUT NAME=VALUE ...\n\n\
+mucraft fill  [-z] IN OUT NAME=VALUE ...\n  mucraft verify FILE                (check digital signatures)\n\n\
 OUT may contain %d for the page number (default: out%d.png).\n\
 PAGES: e.g. 1,3-5,N (N = last page). -A disables annotations.",
         env!("CARGO_PKG_VERSION")
@@ -402,6 +402,53 @@ fn cmd_fill(argv: &[String]) {
     write_out(pos[1], mucraft::pdf::forms::fill(&doc, &values, write_opts(argv)));
 }
 
+fn cmd_verify(argv: &[String]) {
+    use mucraft::pdf::signature::{verify_all, Status};
+    let a = parse_args(argv);
+    let doc = open(&a);
+    let sigs = verify_all(&doc);
+    if sigs.is_empty() {
+        println!("no signatures");
+        return;
+    }
+    let mut bad = false;
+    for s in sigs {
+        let st = match &s.status {
+            Status::Valid => "VALID".to_string(),
+            Status::DigestMismatch => {
+                bad = true;
+                "INVALID: document modified after signing".to_string()
+            }
+            Status::BadSignature => {
+                bad = true;
+                "INVALID: signature does not verify".to_string()
+            }
+            Status::Unsupported(m) => format!("UNCHECKED: {m}"),
+            Status::Invalid(m) => {
+                bad = true;
+                format!("INVALID: {m}")
+            }
+        };
+        println!("{}: {}", s.field, st);
+        println!("  signer: {}", s.signer);
+        if !s.issuer.is_empty() {
+            println!("  issuer: {}", s.issuer);
+        }
+        println!("  type: {} ({})", s.sub_filter, s.digest_algorithm);
+        if let Some(t) = &s.signing_time {
+            println!("  time: {t}");
+        }
+        if let Some(r) = &s.reason {
+            println!("  reason: {r}");
+        }
+        println!("  covers whole document: {}", if s.covers_whole_file { "yes" } else { "no (changed after signing by incremental update)" });
+        println!("  certificate trust: not checked (no trust store)");
+    }
+    if bad {
+        exit(3);
+    }
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
@@ -413,6 +460,7 @@ fn main() {
         "merge" => return cmd_merge(&argv[1..]),
         "form" => return cmd_form(&argv[1..]),
         "fill" => return cmd_fill(&argv[1..]),
+        "verify" => return cmd_verify(&argv[1..]),
         _ => {}
     }
     let a = parse_args(&argv[1..]);

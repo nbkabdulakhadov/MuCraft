@@ -6,6 +6,7 @@ pub mod lexer;
 pub mod object;
 pub mod page;
 pub mod parser;
+pub mod signature;
 pub mod stream;
 pub mod writer;
 pub mod xref;
