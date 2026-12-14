@@ -17,6 +17,7 @@ pub struct Cx {
     pub mps: u8,
 }
 
+#[derive(Clone, Copy)]
 pub struct Mq<'a> {
     d: &'a [u8],
     p: usize,
@@ -36,12 +37,12 @@ impl<'a> Mq<'a> {
         m
     }
 
-    #[inline]
+    #[inline(always)]
     fn byte(&self, i: usize) -> u8 {
         *self.d.get(i).unwrap_or(&0xFF)
     }
 
-    #[inline]
+    #[inline(always)]
     fn bytein(&mut self) {
         if self.byte(self.p) == 0xFF {
             let b1 = self.byte(self.p + 1);
@@ -60,22 +61,26 @@ impl<'a> Mq<'a> {
         }
     }
 
-    #[inline]
+    /// Shifts until A ≥ 0x8000, as many bits at once as C holds.
+    #[inline(always)]
     fn renorm(&mut self) {
+        let mut n = (self.a as u16).leading_zeros();
         loop {
             if self.ct == 0 {
                 self.bytein();
             }
-            self.a <<= 1;
-            self.c <<= 1;
-            self.ct -= 1;
-            if self.a & 0x8000 != 0 {
+            let k = n.min(self.ct);
+            self.a <<= k;
+            self.c <<= k;
+            self.ct -= k;
+            n -= k;
+            if n == 0 {
                 break;
             }
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn decode(&mut self, cx: &mut Cx) -> u32 {
         let (qe, nmps, nlps, sw) = QE[cx.idx as usize];
         let qe = qe as u32;

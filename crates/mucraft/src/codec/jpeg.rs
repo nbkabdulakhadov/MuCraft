@@ -69,6 +69,9 @@ const LOOKUP_BITS: u32 = 9;
 #[derive(Clone)]
 struct Huffman {
     lut: Vec<u16>, // (len << 8) | value, len 0 = slow path
+    /// AC codes whose magnitude bits fit the lookup too:
+    /// (coefficient << 16) | (run << 8) | total length; 0 = none.
+    fast: Vec<i32>,
     maxcode: [i32; 18],
     valptr: [i32; 17],
     mincode: [i32; 17],
@@ -83,6 +86,7 @@ impl Huffman {
         }
         let mut h = Huffman {
             lut: vec![0; 1 << LOOKUP_BITS],
+            fast: vec![0; 1 << LOOKUP_BITS],
             maxcode: [-1; 18],
             valptr: [0; 17],
             mincode: [0; 17],
@@ -111,6 +115,19 @@ impl Huffman {
             code <<= 1;
         }
         h.maxcode[17] = i32::MAX;
+        for i in 0..h.lut.len() {
+            let e = h.lut[i];
+            let (len, rs) = ((e >> 8) as u32, (e & 0xFF) as u32);
+            let (run, s) = (rs >> 4, rs & 15);
+            if len == 0 || s == 0 || len + s > LOOKUP_BITS {
+                continue;
+            }
+            let mut v = ((i as u32 >> (LOOKUP_BITS - len - s)) & ((1 << s) - 1)) as i32;
+            if v < 1 << (s - 1) {
+                v += 1 - (1 << s);
+            }
+            h.fast[i] = (v << 16) | ((run as i32) << 8) | (len + s) as i32;
+        }
         Some(h)
     }
 }
@@ -135,6 +152,19 @@ impl<'a> Bits<'a> {
 
     #[inline]
     fn fill(&mut self) {
+        // Eight bytes at once when none of them is 0xFF.
+        if !self.marker && self.p + 8 <= self.d.len() && self.n <= 56 {
+            let w = u64::from_be_bytes(self.d[self.p..self.p + 8].try_into().unwrap());
+            let inv = !w;
+            if inv.wrapping_sub(0x0101_0101_0101_0101) & !inv & 0x8080_8080_8080_8080 == 0 {
+                let bits = (64 - self.n) / 8 * 8;
+                let chunk = if bits == 64 { w } else { w >> (64 - bits) };
+                self.acc |= chunk << (64 - self.n - bits);
+                self.p += bits as usize / 8;
+                self.n += bits;
+                return;
+            }
+        }
         while self.n <= 56 {
             let b = if self.marker || self.p >= self.d.len() {
                 self.virtual_bytes += 1;
@@ -276,6 +306,8 @@ struct Component {
     coefs: Vec<i16>,
     /// Decoded samples, (bw*8 >> scale_shift) wide.
     plane: Vec<u8>,
+    /// Block rows of `plane` written so far (with lazily filled planes).
+    filled: usize,
     dc_pred: i32,
     dc_tbl: usize,
     ac_tbl: usize,
@@ -304,6 +336,9 @@ struct Decoder<'a> {
     shift: u32,
     /// Float dequantisation tables prescaled for the AAN IDCT.
     fq: [[f32; 64]; 4],
+    /// Planes start zeroed, written block row by block row (pipelined
+    /// baseline, or progressive); rows never decoded get mid-grey at the end.
+    lazy: bool,
 }
 
 fn be16(d: &[u8], p: usize) -> usize {
@@ -333,6 +368,7 @@ impl<'a> Decoder<'a> {
             truncated: false,
             shift: 0,
             fq: [[0.0; 64]; 4],
+            lazy: false,
         }
     }
 
@@ -370,6 +406,7 @@ impl<'a> Decoder<'a> {
                 bh_real: 0,
                 coefs: Vec::new(),
                 plane: Vec::new(),
+                filled: 0,
                 dc_pred: 0,
                 dc_tbl: 0,
                 ac_tbl: 0,
@@ -391,6 +428,7 @@ impl<'a> Decoder<'a> {
         self.mcux = self.width.div_ceil(8 * self.hmax);
         self.mcuy = self.height.div_ceil(8 * self.vmax);
         let bsize = 8usize >> self.shift;
+        self.lazy = self.progressive || (self.shift < 3 && super::threads() > 1);
         for c in self.comps.iter_mut() {
             c.bw = self.mcux * c.h;
             c.bh = self.mcuy * c.v;
@@ -399,7 +437,8 @@ impl<'a> Decoder<'a> {
             if self.progressive {
                 c.coefs = vec![0; c.bw * c.bh * 64];
             }
-            c.plane = vec![if self.bits == 12 { 128 } else { 128 }; c.bw * bsize * c.bh * bsize];
+            c.plane = vec![if self.lazy { 0 } else { 128 }; c.bw * bsize * c.bh * bsize];
+            c.filled = 0;
         }
         Ok(())
     }
@@ -508,6 +547,16 @@ impl<'a> Decoder<'a> {
         }
         if self.progressive {
             self.idct_all();
+            for c in self.comps.iter_mut() {
+                c.filled = c.bh;
+            }
+        }
+        if self.lazy {
+            let bsize = 8usize >> self.shift;
+            for c in self.comps.iter_mut() {
+                let start = (c.filled * bsize * c.bw * bsize).min(c.plane.len());
+                c.plane[start..].fill(128);
+            }
         }
         Ok(())
     }
@@ -589,39 +638,126 @@ impl<'a> Decoder<'a> {
             (self.mcux, self.mcuy)
         };
         let total = units_x * units_y;
-        let mut todo_restart = self.restart_interval;
-        let mut block = [0i32; 64];
-        for unit in 0..total {
-            if self.restart_interval > 0 && unit > 0 && todo_restart == 0 {
-                bits.restart();
-                for c in self.comps.iter_mut() {
-                    c.dc_pred = 0;
+        // Baseline scans run as a pipeline: this thread Huffman-decodes a
+        // row of units into a coefficient buffer, worker threads transform
+        // finished rows into the planes (taken out of the components
+        // meanwhile, one disjoint band of rows per job).
+        let workers = if self.lazy && !self.progressive { (super::threads() - 1).clamp(1, 4) } else { 0 };
+        let bsize = 8usize >> self.shift;
+        let (shift, twelve) = (self.shift, self.bits == 12);
+        // Per scan component: blocks per row, block rows per unit row,
+        // dequantisation tables.
+        let geo: Vec<(usize, usize, [f32; 64], u16)> = sc
+            .iter()
+            .map(|&ci| {
+                let c = &self.comps[ci];
+                (c.bw, if single { 1 } else { c.v }, self.fq[c.tq], self.qt[c.tq][0])
+            })
+            .collect();
+        let offs: Vec<usize> = geo.iter().scan(0, |o, g| Some(std::mem::replace(o, *o + g.0 * g.1 * 64))).collect();
+        let row_len: usize = geo.iter().map(|g| g.0 * g.1 * 64).sum();
+        let mut planes: Vec<Vec<u8>> = if workers > 0 { sc.iter().map(|&ci| std::mem::take(&mut self.comps[ci].plane)).collect() } else { Vec::new() };
+        type Job<'p> = (Vec<i16>, Vec<&'p mut [u8]>);
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<Job<'_>>();
+        let (ret_tx, ret_rx) = std::sync::mpsc::channel::<Vec<i16>>();
+        let job_rx = std::sync::Mutex::new(job_rx);
+        let rows_done = std::thread::scope(|s| {
+            for _ in 0..workers {
+                let (ret_tx, job_rx, geo) = (ret_tx.clone(), &job_rx, &geo);
+                s.spawn(move || {
+                    let mut block = [0i32; 64];
+                    loop {
+                        let job = job_rx.lock().map(|r| r.recv());
+                        let Ok(Ok((mut buf, rows))) = job else { break };
+                        let mut off = 0;
+                        for ((bw, vb, q, q0), rows) in geo.iter().zip(rows) {
+                            let stride = bw * bsize;
+                            for by in 0..*vb {
+                                for bx in 0..*bw {
+                                    // Taken out, the buffer goes back zeroed.
+                                    let src = &mut buf[off + (by * bw + bx) * 64..][..64];
+                                    for (d, v) in block.iter_mut().zip(src) {
+                                        *d = std::mem::take(v) as i32;
+                                    }
+                                    if (by + 1) * bsize * stride <= rows.len() {
+                                        write_block(rows, by * bsize * stride + bx * bsize, stride, &block, q, *q0, shift, twelve);
+                                    }
+                                }
+                            }
+                            off += bw * vb * 64;
+                        }
+                        let _ = ret_tx.send(buf);
+                    }
+                });
+            }
+            let mut bands: Vec<_> = planes.iter_mut().zip(&geo).map(|(p, g)| p.chunks_mut(g.0 * bsize * bsize * g.1)).collect();
+            let mut cur: Vec<i16> = if workers > 0 { vec![0; row_len] } else { Vec::new() };
+            let mut cur_row = 0;
+            let mut flush = |cur: &mut Vec<i16>| {
+                let rows: Vec<&mut [u8]> = bands.iter_mut().map(|b| b.next().unwrap_or_default()).collect();
+                let next = ret_rx.try_recv().unwrap_or_else(|_| vec![0; row_len]);
+                let _ = job_tx.send((std::mem::replace(cur, next), rows));
+            };
+            let mut todo_restart = self.restart_interval;
+            let mut b16: [i16; 64];
+            for unit in 0..total {
+                if self.restart_interval > 0 && unit > 0 && todo_restart == 0 {
+                    bits.restart();
+                    for c in self.comps.iter_mut() {
+                        c.dc_pred = 0;
+                    }
+                    self.eobrun = 0;
+                    todo_restart = self.restart_interval;
                 }
-                self.eobrun = 0;
-                todo_restart = self.restart_interval;
-            }
-            if self.restart_interval > 0 {
-                todo_restart -= 1;
-            }
-            let (ux, uy) = (unit % units_x, unit / units_x);
-            for &ci in &sc {
-                let (h, v) = if single { (1, 1) } else { (self.comps[ci].h, self.comps[ci].v) };
-                for by in 0..v {
-                    for bx in 0..h {
-                        let (bxx, byy) = if single { (ux, uy) } else { (ux * h + bx, uy * v + by) };
-                        if self.progressive {
-                            self.decode_prog_block(&mut bits, ci, bxx, byy, ss, se, ah, al);
-                        } else {
-                            self.decode_base_block(&mut bits, ci, &mut block);
-                            self.store_block(ci, bxx, byy, &block);
+                if self.restart_interval > 0 {
+                    todo_restart -= 1;
+                }
+                let (ux, uy) = (unit % units_x, unit / units_x);
+                if workers > 0 {
+                    while cur_row < uy {
+                        flush(&mut cur);
+                        cur_row += 1;
+                    }
+                }
+                for (k, &ci) in sc.iter().enumerate() {
+                    let (h, v) = if single { (1, 1) } else { (self.comps[ci].h, self.comps[ci].v) };
+                    for by in 0..v {
+                        for bx in 0..h {
+                            let (bxx, byy) = if single { (ux, uy) } else { (ux * h + bx, uy * v + by) };
+                            if self.progressive {
+                                self.decode_prog_block(&mut bits, ci, bxx, byy, ss, se, ah, al);
+                            } else {
+                                let bw = geo[k].0;
+                                if workers > 0 && bxx < bw {
+                                    let base = offs[k] + ((byy - uy * geo[k].1) * bw + bxx) * 64;
+                                    self.decode_base_block(&mut bits, ci, &mut cur[base..base + 64]);
+                                } else {
+                                    b16 = [0; 64];
+                                    self.decode_base_block(&mut bits, ci, &mut b16);
+                                    if workers == 0 {
+                                        self.store_block(ci, bxx, byy, &b16.map(|v| v as i32));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+                if bits.virtual_bytes > 64 && bits.p >= self.data.len() {
+                    self.truncated = true;
+                    break;
+                }
             }
-            if bits.virtual_bytes > 64 && bits.p >= self.data.len() {
-                self.truncated = true;
-                break;
+            if workers > 0 {
+                flush(&mut cur);
             }
+            drop(job_tx);
+            cur_row + 1
+        });
+        drop(job_rx);
+        for (k, plane) in planes.into_iter().enumerate() {
+            let c = &mut self.comps[sc[k]];
+            c.plane = plane;
+            c.filled = c.filled.max(rows_done * geo[k].1).min(c.bh);
         }
         // Position after the entropy-coded data: next marker that isn't RSTn.
         let d = self.data;
@@ -636,8 +772,8 @@ impl<'a> Decoder<'a> {
     }
 
     #[inline]
-    fn decode_base_block(&mut self, bits: &mut Bits<'_>, ci: usize, block: &mut [i32; 64]) {
-        *block = [0; 64];
+    /// Decodes one baseline block into `block` (64 entries, zeroed).
+    fn decode_base_block(&mut self, bits: &mut Bits<'_>, ci: usize, block: &mut [i16]) {
         let c = &self.comps[ci];
         let (Some(dc), Some(ac)) = (self.dc[c.dc_tbl].as_ref(), self.ac[c.ac_tbl].as_ref()) else {
             return;
@@ -646,7 +782,7 @@ impl<'a> Decoder<'a> {
         let diff = bits.receive_extend(s);
         let pred = c.dc_pred.wrapping_add(diff);
         self.comps[ci].dc_pred = pred;
-        block[0] = pred;
+        block[0] = pred.clamp(-32768, 32767) as i16;
         if self.shift == 3 {
             // DC only: still need to skip AC coefficients.
             let mut k = 1;
@@ -669,6 +805,20 @@ impl<'a> Decoder<'a> {
         }
         let mut k = 1;
         while k < 64 {
+            if bits.n < 16 {
+                bits.fill();
+            }
+            let fa = ac.fast[(bits.acc >> (64 - LOOKUP_BITS)) as usize];
+            if fa != 0 {
+                bits.consume((fa & 0xFF) as u32);
+                k += ((fa >> 8) & 0xFF) as usize;
+                if k > 63 {
+                    break;
+                }
+                block[ZIGZAG[k]] = (fa >> 16) as i16;
+                k += 1;
+                continue;
+            }
             let rs = bits.decode(ac);
             let r = (rs >> 4) as usize;
             let s = (rs & 15) as u32;
@@ -683,7 +833,7 @@ impl<'a> Decoder<'a> {
             if k > 63 {
                 break;
             }
-            block[ZIGZAG[k]] = bits.receive_extend(s);
+            block[ZIGZAG[k]] = bits.receive_extend(s).clamp(-32768, 32767) as i16;
             k += 1;
         }
     }
@@ -794,19 +944,38 @@ impl<'a> Decoder<'a> {
     }
 
     fn idct_all(&mut self) {
-        let mut block = [0i32; 64];
-        for ci in 0..self.comps.len() {
-            let (bw, bh) = (self.comps[ci].bw, self.comps[ci].bh);
-            for by in 0..bh {
-                for bx in 0..bw {
-                    let base = (by * bw + bx) * 64;
-                    for i in 0..64 {
-                        block[i] = self.comps[ci].coefs[base + i] as i32;
+        let all: Vec<usize> = (0..self.comps.len()).collect();
+        self.idct_comps(&all);
+    }
+
+    /// Transforms the stored coefficients of components `list` into their
+    /// planes, block rows in parallel, and drops the coefficients.
+    fn idct_comps(&mut self, list: &[usize]) {
+        let bsize = 8usize >> self.shift;
+        let (shift, twelve) = (self.shift, self.bits == 12);
+        for &ci in list {
+            let coefs = std::mem::take(&mut self.comps[ci].coefs);
+            let mut plane = std::mem::take(&mut self.comps[ci].plane);
+            let c = &self.comps[ci];
+            let (bw, tq) = (c.bw, c.tq);
+            let stride = bw * bsize;
+            let (q, q0) = (&self.fq[tq], self.qt[tq][0]);
+            if !coefs.is_empty() && stride > 0 {
+                super::par_bands(&mut plane, stride * bsize, 8, |by0, band| {
+                    let mut block = [0i32; 64];
+                    for (dy, rows) in band.chunks_mut(stride * bsize).enumerate() {
+                        let base = (by0 + dy) * bw * 64;
+                        for bx in 0..bw {
+                            let Some(src) = coefs.get(base + bx * 64..base + bx * 64 + 64) else { return };
+                            for (d, &v) in block.iter_mut().zip(src) {
+                                *d = v as i32;
+                            }
+                            write_block(rows, bx * bsize, stride, &block, q, q0, shift, twelve);
+                        }
                     }
-                    self.store_block(ci, bx, by, &block);
-                }
+                });
             }
-            self.comps[ci].coefs = Vec::new();
+            self.comps[ci].plane = plane;
         }
     }
 
@@ -816,119 +985,38 @@ impl<'a> Decoder<'a> {
         if bx >= c.bw || by >= c.bh {
             return;
         }
-        let q = &self.fq[c.tq];
+        let tq = c.tq;
         let bsize = 8usize >> self.shift;
         let stride = c.bw * bsize;
-        let (level, maxv, out_shift) = if self.bits == 12 { (2048.0f32, 4095.0f32, 4) } else { (128.0, 255.0, 0) };
         let off = by * bsize * stride + bx * bsize;
-        if self.shift == 3 {
-            let v = (block[0] as f32 * self.qt[c.tq][0] as f32 / 8.0 + level).clamp(0.0, maxv) as u32;
-            self.comps[ci].plane[off] = (v >> out_shift) as u8;
-            return;
-        }
-        let mut ws = [0f32; 64];
-        idct_aan(block, q, &mut ws);
-        let plane = &mut self.comps[ci].plane;
-        for y in 0..8 {
-            let row = &mut plane[off + y * stride..off + y * stride + 8];
-            for x in 0..8 {
-                let v = (ws[y * 8 + x] + level + 0.5).clamp(0.0, maxv) as u32;
-                row[x] = (v >> out_shift) as u8;
-            }
-        }
+        write_block(&mut self.comps[ci].plane, off, stride, block, &self.fq[tq], self.qt[tq][0], self.shift, self.bits == 12);
     }
+}
+
+/// Dequantises and transforms one block into `plane` at `off`.
+#[allow(clippy::too_many_arguments)]
+fn write_block(plane: &mut [u8], off: usize, stride: usize, block: &[i32; 64], q: &[f32; 64], q0: u16, shift: u32, twelve: bool) {
+    let (level, maxv, out_shift) = if twelve { (2048.0f32, 4095.0f32, 4) } else { (128.0, 255.0, 0) };
+    if shift == 3 {
+        let v = (block[0] as f32 * q0 as f32 / 8.0 + level).clamp(0.0, maxv) as u32;
+        plane[off] = (v >> out_shift) as u8;
+        return;
+    }
+    // A block with only its DC coefficient is flat.
+    if block[1..].iter().all(|&v| v == 0) {
+        let v = ((block[0] as f32 * q[0] + level).round().clamp(0.0, maxv) as u32 >> out_shift) as u8;
+        for y in 0..8 {
+            plane[off + y * stride..off + y * stride + 8].fill(v);
+        }
+        return;
+    }
+    super::simd::idct8x8_store(block, q, level, maxv as i32, out_shift, &mut plane[off..], stride);
 }
 
 impl Bits<'_> {
     #[inline]
     fn consume_bits(&mut self, s: u32) {
         let _ = self.bits(s.min(16));
-    }
-}
-
-/// Float AAN inverse DCT with prescaled dequantisation (`q` includes 1/8).
-fn idct_aan(input: &[i32; 64], q: &[f32; 64], out: &mut [f32; 64]) {
-    let mut ws = [0f32; 64];
-    // Columns.
-    for c in 0..8 {
-        let ac_zero = (1..8).all(|r| input[r * 8 + c] == 0);
-        if ac_zero {
-            let dc = input[c] as f32 * q[c];
-            for r in 0..8 {
-                ws[r * 8 + c] = dc;
-            }
-            continue;
-        }
-        let i = |r: usize| input[r * 8 + c] as f32 * q[r * 8 + c];
-        let tmp0 = i(0);
-        let tmp1 = i(2);
-        let tmp2 = i(4);
-        let tmp3 = i(6);
-        let tmp10 = tmp0 + tmp2;
-        let tmp11 = tmp0 - tmp2;
-        let tmp13 = tmp1 + tmp3;
-        let tmp12 = (tmp1 - tmp3) * 1.414213562 - tmp13;
-        let e0 = tmp10 + tmp13;
-        let e3 = tmp10 - tmp13;
-        let e1 = tmp11 + tmp12;
-        let e2 = tmp11 - tmp12;
-        let tmp4 = i(1);
-        let tmp5 = i(3);
-        let tmp6 = i(5);
-        let tmp7 = i(7);
-        let z13 = tmp6 + tmp5;
-        let z10 = tmp6 - tmp5;
-        let z11 = tmp4 + tmp7;
-        let z12 = tmp4 - tmp7;
-        let o7 = z11 + z13;
-        let o11 = (z11 - z13) * 1.414213562;
-        let z5 = (z10 + z12) * 1.847759065;
-        let o10 = 1.082392200 * z12 - z5;
-        let o12 = -2.613125930 * z10 + z5;
-        let o6 = o12 - o7;
-        let o5 = o11 - o6;
-        let o4 = o10 + o5;
-        ws[c] = e0 + o7;
-        ws[7 * 8 + c] = e0 - o7;
-        ws[8 + c] = e1 + o6;
-        ws[6 * 8 + c] = e1 - o6;
-        ws[2 * 8 + c] = e2 + o5;
-        ws[5 * 8 + c] = e2 - o5;
-        ws[4 * 8 + c] = e3 + o4;
-        ws[3 * 8 + c] = e3 - o4;
-    }
-    // Rows.
-    for r in 0..8 {
-        let w = &ws[r * 8..r * 8 + 8];
-        let tmp10 = w[0] + w[4];
-        let tmp11 = w[0] - w[4];
-        let tmp13 = w[2] + w[6];
-        let tmp12 = (w[2] - w[6]) * 1.414213562 - tmp13;
-        let e0 = tmp10 + tmp13;
-        let e3 = tmp10 - tmp13;
-        let e1 = tmp11 + tmp12;
-        let e2 = tmp11 - tmp12;
-        let z13 = w[5] + w[3];
-        let z10 = w[5] - w[3];
-        let z11 = w[1] + w[7];
-        let z12 = w[1] - w[7];
-        let o7 = z11 + z13;
-        let o11 = (z11 - z13) * 1.414213562;
-        let z5 = (z10 + z12) * 1.847759065;
-        let o10 = 1.082392200 * z12 - z5;
-        let o12 = -2.613125930 * z10 + z5;
-        let o6 = o12 - o7;
-        let o5 = o11 - o6;
-        let o4 = o10 + o5;
-        let o = &mut out[r * 8..r * 8 + 8];
-        o[0] = e0 + o7;
-        o[7] = e0 - o7;
-        o[1] = e1 + o6;
-        o[6] = e1 - o6;
-        o[2] = e2 + o5;
-        o[5] = e2 - o5;
-        o[4] = e3 + o4;
-        o[3] = e3 - o4;
     }
 }
 
@@ -1011,9 +1099,14 @@ impl Decoder<'_> {
             self.comps.iter().map(|c| upsample_map(ow, c.bw * bsize, c.h, self.hmax)).collect();
         let maps_y: Vec<Vec<(u32, u32, u16)>> =
             self.comps.iter().map(|c| upsample_map(oh, c.bh * bsize, c.v, self.vmax)).collect();
-        let mut rows: Vec<Vec<u8>> = vec![vec![0u8; ow]; nc];
         let t = ycc_tables();
-        for y in 0..oh {
+        let row_bytes = ow * out_c;
+        // Bands of output rows on all cores.
+        let fill = |y0: usize, band: &mut [u8]| {
+        let mut rows: Vec<Vec<u8>> = vec![vec![0u8; ow]; nc];
+        let mut vrow: Vec<u16> = Vec::new();
+        for (dy, o) in band.chunks_mut(row_bytes).enumerate() {
+            let y = y0 + dy;
             for (ci, c) in self.comps.iter().enumerate().take(nc) {
                 let stride = c.bw * bsize;
                 let (y0, y1, wy) = maps_y[ci][y];
@@ -1023,6 +1116,13 @@ impl Decoder<'_> {
                 let mx = &maps_x[ci];
                 if c.h == self.hmax && wy == 0 {
                     row.copy_from_slice(&r0[..ow]);
+                } else if c.h * 2 == self.hmax && wy % 64 == 0 {
+                    // Vertical blend (weights in quarters), then the 2×
+                    // triangle filter (fancy upsampling), vectorised.
+                    let q = wy / 64;
+                    vrow.clear();
+                    vrow.extend(r0.iter().zip(r1).map(|(&a, &b)| a as u16 * (4 - q) + b as u16 * q));
+                    super::simd::upsample_h2(&vrow, row);
                 } else {
                     let wy = wy as u32;
                     for x in 0..ow {
@@ -1034,10 +1134,10 @@ impl Decoder<'_> {
                     }
                 }
             }
-            let o = &mut out[y * ow * out_c..(y + 1) * ow * out_c];
             match (nc, transform) {
                 (1, _) | (2, _) => o.copy_from_slice(&rows[0][..ow]),
-                (3, true) | (4, true) => {
+                (3, true) => super::simd::ycc_to_rgb(&rows[0][..ow], &rows[1][..ow], &rows[2][..ow], o),
+                (4, true) => {
                     for x in 0..ow {
                         let yy = rows[0][x] as i32;
                         let cb = rows[1][x] as usize;
@@ -1065,6 +1165,10 @@ impl Decoder<'_> {
                     }
                 }
             }
+        }
+        };
+        if row_bytes > 0 {
+            super::par_bands(&mut out, row_bytes, 32, fill);
         }
         JpegImage { width: ow as u32, height: oh as u32, components: out_c as u8, data: out, truncated: self.truncated }
     }
@@ -1173,7 +1277,7 @@ mod tests {
         let mut q = [0f32; 64];
         q[0] = 1.0 / 8.0;
         let mut out = [0f32; 64];
-        idct_aan(&b, &q, &mut out);
+        super::super::simd::idct8x8(&b, &q, &mut out);
         for v in out {
             assert!((v - 10.0).abs() < 1e-4);
         }

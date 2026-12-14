@@ -20,8 +20,8 @@ The library has **no dependencies** beyond `std`.
 
 **Filters and codecs**
 - Stream filters: Flate (fast inflate), LZW, ASCIIHex, ASCII85, RunLength, and TIFF/PNG predictors.
-- JPEG decoder: baseline, extended 8/12-bit and progressive; restart markers; any sampling factors; Adobe/YCCK; reduced-size DC-only decoding.
-- JPEG 2000 decoder: JP2 and raw codestreams, all 5 progression orders, tiles, precincts, layers, every code-block style, 5/3 and 9/7 transforms, RCT/ICT, palettes and alpha.
+- JPEG decoder: baseline, extended 8/12-bit and progressive; restart markers; any sampling factors; Adobe/YCCK; reduced-size DC-only decoding. SIMD IDCT, upsampling and colour conversion (SSE2, SSSE3 and AVX2 chosen at run time; NEON for the float kernels on AArch64). Huffman decoding runs ahead of the IDCT, which worker threads do, and the output rows are assembled on all cores.
+- JPEG 2000 decoder: JP2 and raw codestreams, all 5 progression orders, tiles, precincts, layers, every code-block style, 5/3 and 9/7 transforms, RCT/ICT, palettes and alpha. Code blocks are decoded on all cores. The wavelet lifting is vectorised and runs in parallel, as do the colour transform and sample conversion.
 - JBIG2 decoder: generic regions (arithmetic templates 0–3 with TPGDON, and MMR), refinement, symbol dictionaries and text regions (arithmetic and Huffman, including refinement/aggregate symbols), patterns and halftones, custom tables.
 - CCITT G3/G4 fax decoder.
 - PNG encoder, plus a deflate encoder.
@@ -134,7 +134,7 @@ Rendering goes through the `render::device::Device` trait, the same idea as MuPD
 crates/mucraft/src/
   pdf/      lexer, parser, objects, xref + repair, document, page, stream filters pipeline
   filter/   inflate/deflate, LZW, ASCII85/Hex, RunLength, predictors, CRC/Adler
-  codec/    jpeg, jpx (JPEG 2000), jbig2, ccitt, png
+  codec/    jpeg, jpx (JPEG 2000), jbig2, ccitt, png, simd (vector kernels); a worker pool for decoding
   crypt/    MD5, SHA-2, RC4, AES, standard security handler (R2–R6)
   font/     sfnt (TrueType/OpenType), cff, type1, encodings, glyph list, AFM, CMaps
   raster/   paths, scan converter, stroker, pixmaps and compositing/blend modes
@@ -162,12 +162,21 @@ Timings are for 150 dpi, all pages, with MuPDF 1.27 dev `mutool draw -o /dev/nul
 | improvingDisassembly (Ghidra) | 111 | 89 ms | 68 ms | 23 ms |
 | RELEASE-NOTES (DocBook) | 206 | 246 ms | 225 ms | 55 ms |
 
+Image decoding is measured with `examples/codecbench.rs` (best of 25 runs, 3000×2000 images, Intel Core Ultra 7 265KF). The reference is Pillow 12.1, which uses libjpeg-turbo 2.1.5 and OpenJPEG 2.5.4, each on one thread. MuCraft spreads a decode over up to 16 threads; the last column pins it to one core.
+
+| image | libjpeg-turbo / OpenJPEG | MuCraft | MuCraft, one core |
+|---|---|---|---|
+| JPEG 4:2:0 | 9.5 ms | 5.9 ms | 9.9 ms |
+| JPEG 4:4:4 | 12.9 ms | 8.4 ms | 19.2 ms |
+| JPEG greyscale | 4.0 ms | 3.7 ms | 4.8 ms |
+| JPEG 2000, 9/7 (0.9 MB) | 196 ms | 47 ms | 254 ms |
+| JPEG 2000, 5/3 lossless (4.7 MB) | 529 ms | 79 ms | 707 ms |
+
 A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousands of iterations with no panics.
 
 ## Not yet implemented
 
 - Other formats MuPDF supports: JPEG XR images.
-- SIMD-optimised JPEG and JPEG 2000 decoding. The JPEG decoder is about 2× slower than libjpeg-turbo, and the JPEG 2000 decoder about 2–3× slower than OpenJPEG.
 
 ## License
 
