@@ -1,0 +1,136 @@
+# MuCraft
+
+A fast PDF parsing, rendering and text-extraction library and command-line tool, written in Rust and licensed under **MIT**.
+
+MuCraft aims to be a permissively licensed alternative to MuPDF, with comparable rendering quality and speed. It is a **clean-room implementation**: it was written from the public specifications (ISO 32000, ITU-T T.81/T.4/T.6/T.88/T.800, the Adobe Type 1/CFF/Type 2 specs, OpenType). No MuPDF code was read, translated or decompiled. MuPDF is AGPL-3.0, so a port of its code could not be released under MIT. The `mutool` binary was only run as a black box, to compare output and timings.
+
+The library has **no dependencies** beyond `std`.
+
+## Features
+
+**Document structure**
+- Lexer and parser for the full object syntax.
+- Classic xref tables, xref streams, hybrid files, incremental updates and object streams.
+- Lazy, thread-safe object cache. `Document` is `Send + Sync`, so pages can render in parallel.
+- Broken files are repaired by scanning for `obj` definitions, trailers and object streams, and by recovering a missing catalog. Wrong stream `/Length` values are recovered.
+- Standard security handler, revisions 2–6: RC4 40/128, AES-128 and AES-256. User and owner passwords, crypt filters and `/Identity`.
+- Page tree with inherited attributes, MediaBox/CropBox, `/Rotate` and UserUnit.
+
+**Filters and codecs**
+- Stream filters: Flate (fast inflate), LZW, ASCIIHex, ASCII85, RunLength, and TIFF/PNG predictors.
+- JPEG decoder: baseline, extended 8/12-bit and progressive; restart markers; any sampling factors; Adobe/YCCK; reduced-size DC-only decoding.
+- JPEG 2000 decoder: JP2 and raw codestreams, all 5 progression orders, tiles, precincts, layers, every code-block style, 5/3 and 9/7 transforms, RCT/ICT, palettes and alpha.
+- JBIG2 decoder: generic regions (arithmetic templates 0–3 with TPGDON, and MMR), refinement, symbol dictionaries and text regions (arithmetic and Huffman), patterns and halftones, custom tables.
+- CCITT G3/G4 fax decoder.
+- PNG encoder, plus a deflate encoder.
+
+**Fonts**
+- TrueType/OpenType, including collections and composite glyphs.
+- CFF and CID-keyed CFF with Type 2 charstrings.
+- Type 1 (PFA/PFB/raw), with flex, seac and hint replacement.
+- Type 3 fonts.
+- Simple fonts: encodings, Differences, symbolic TrueType cmap rules and `/Widths`.
+- Composite fonts (Type 0): embedded and predefined CMaps, CIDToGIDMap, W/W2/DW, vertical writing.
+- ToUnicode, and the Adobe Glyph List for name-to-Unicode mapping.
+- Non-embedded fonts fall back to system substitutes (URW base35, Liberation, DejaVu), with glyphs stretched to match the PDF widths.
+
+**Rendering**
+- Anti-aliased rasterizer that accumulates exact signed area, with non-zero and even-odd fill rules.
+- Stroker with all line joins and caps, dashes and miter limits, applied in user space so that skewed transforms are correct.
+- Clipping with a rectangle fast path and anti-aliased masks; clipping to text and to stencil masks.
+- Glyph cache with quarter-pixel sub-pixel positioning.
+- Images: all bit depths, Decode arrays, Indexed/Separation/DeviceN/Lab colour spaces, stencil masks, colour-key masks, SMask, bilinear and box-filter scaling.
+- Shadings: types 1–7. Function, axial and radial shadings are evaluated per pixel; mesh and patch shadings are drawn as Gouraud triangles.
+- Tiling patterns (coloured and uncoloured) and shading patterns.
+- Transparency: constant alpha, all 16 blend modes, transparency groups, and luminosity and alpha soft masks with transfer functions.
+- Optional content (OCGs/OCMDs), annotation appearance streams and inline images.
+- CMYK-to-RGB conversion uses a SWOP-like approximation, since no ICC engine is included.
+
+**Text extraction**
+- A device that collects characters with their positions and Unicode values.
+- Layout into lines and blocks, with space insertion.
+
+## Build
+
+```sh
+cargo build --release
+./target/release/mucraft --help
+```
+
+## Command line
+
+```sh
+mucraft info  file.pdf                      # version, metadata, encryption, page sizes
+mucraft draw  -r 150 -o page%d.png file.pdf 1-3,N
+mucraft draw  -F txt file.pdf               # text to stdout
+mucraft draw  -T 8 -r 300 -o p%d.png big.pdf   # render pages on 8 threads
+mucraft text  -p secret encrypted.pdf
+mucraft bench -r 150 -n 3 file.pdf          # rendering benchmark
+```
+
+## Library
+
+```rust
+use mucraft::{Document, RenderOptions};
+
+let doc = Document::open("file.pdf")?;
+if doc.needs_password() {
+    doc.authenticate("secret");
+}
+let page = doc.page(0)?;
+let pix = mucraft::render::render_page(&page, &RenderOptions { zoom: 2.0, ..Default::default() })?;
+let png = mucraft::codec::png::encode_png(pix.w as u32, pix.h as u32, 3, &pix.to_rgb(), 6);
+std::fs::write("page.png", png)?;
+let text = mucraft::text::extract_text(&page);
+```
+
+Rendering goes through the `render::device::Device` trait, the same idea as MuPDF's device model. You can implement it to get vector output or bounding boxes, or to do your own analysis.
+
+## Layout
+
+```
+crates/mucraft/src/
+  pdf/      lexer, parser, objects, xref + repair, document, page, stream filters pipeline
+  filter/   inflate/deflate, LZW, ASCII85/Hex, RunLength, predictors, CRC/Adler
+  codec/    jpeg, jpx (JPEG 2000), jbig2, ccitt, png
+  crypt/    MD5, SHA-2, RC4, AES, standard security handler (R2–R6)
+  font/     sfnt (TrueType/OpenType), cff, type1, encodings, glyph list, AFM, CMaps
+  raster/   paths, scan converter, stroker, pixmaps and compositing/blend modes
+  render/   colour spaces, functions, shadings, images, PDF fonts, interpreter, draw device
+  text/     text extraction device and layout
+crates/mucraft-cli/   the `mucraft` tool
+tools/    mkpdf.py (feature test PDFs), compare.py (pixel comparison against a reference renderer)
+```
+
+## Quality and speed
+
+These numbers come from tools/compare.py, which compares MuCraft against `mutool draw` on the test corpus at 72–100 dpi:
+- The mean absolute pixel difference is between 0.01 and 3.2 out of 255.
+- Most of the remaining difference comes from anti-aliasing and from fonts that were substituted.
+- Lossless JPEG 2000 decodes bit-exactly against OpenJPEG.
+- JPEG output is within ±3 of libjpeg.
+
+Timings are for 150 dpi, all pages, with MuPDF 1.27 dev `mutool draw -o /dev/null -F ppm` (one thread) as the reference. "Cold" is MuCraft's first pass over the document, with empty caches. "8 threads" uses `-T 8`.
+
+| document | pages | MuPDF | MuCraft, cold | MuCraft, 8 threads |
+|---|---|---|---|---|
+| shared-mime-info-spec | 19 | 33 ms | 34 ms | 11 ms |
+| rfbproto-3.8 | 43 | 50 ms | 48 ms | 19 ms |
+| manual (foo2zjs) | 93 | 68 ms | 67 ms | 21 ms |
+| improvingDisassembly (Ghidra) | 111 | 89 ms | 68 ms | 23 ms |
+| RELEASE-NOTES (DocBook) | 206 | 246 ms | 225 ms | 55 ms |
+
+A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousands of iterations with no panics.
+
+## Not yet implemented
+
+- Other document formats MuPDF supports: XPS, EPUB/FB2/HTML, CBZ, SVG, and image-as-document.
+- PDF writing: clean, merge, linearize, edit, and filling forms.
+- JavaScript, digital signatures and redaction.
+- ICC colour management, overprint simulation, and exact non-isolated/knockout group semantics.
+- A CJK fallback for non-embedded CID fonts that have no ToUnicode map.
+- SIMD-optimised JPEG and JPEG 2000 decoding. The JPEG decoder is about 2× slower than libjpeg-turbo, and the JPEG 2000 decoder about 2–3× slower than OpenJPEG.
+
+## License
+
+MIT. See LICENSE and THIRD_PARTY.md. The Adobe Glyph List data is BSD-3-Clause.

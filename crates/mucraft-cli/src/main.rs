@@ -1,0 +1,315 @@
+//! `mucraft` command line tool.
+//!
+//! ```text
+//! mucraft info  FILE [-p PASSWORD]
+//! mucraft draw  [-r DPI] [-o OUT] [-F png|ppm|pam|txt] [-A] [-T THREADS] [-p PASSWORD] FILE [PAGES]
+//! mucraft text  [-p PASSWORD] FILE [PAGES]
+//! mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]
+//! ```
+//! PAGES: comma separated list of numbers or ranges ("1,3-5,N" where N = last).
+
+use mucraft::codec::png::encode_png;
+use mucraft::{Document, Pixmap, RenderOptions};
+use std::process::exit;
+use std::time::Instant;
+
+fn usage() -> ! {
+    eprintln!(
+        "MuCraft {} — fast MIT-licensed PDF toolkit\n\n\
+usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft draw  [-r DPI] [-o OUT] [-F png|ppm|pam|txt] [-A] [-T THREADS] [-p PASSWORD] FILE [PAGES]\n  \
+mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n\n\
+OUT may contain %d for the page number (default: out%d.png).\n\
+PAGES: e.g. 1,3-5,N (N = last page). -A disables annotations.",
+        env!("CARGO_PKG_VERSION")
+    );
+    exit(2)
+}
+
+struct Args {
+    file: String,
+    pages: Option<String>,
+    dpi: f32,
+    out: Option<String>,
+    format: Option<String>,
+    password: Option<String>,
+    threads: usize,
+    rounds: usize,
+    annots: bool,
+    alpha: bool,
+}
+
+fn parse_args(v: &[String]) -> Args {
+    let mut a = Args {
+        file: String::new(),
+        pages: None,
+        dpi: 72.0,
+        out: None,
+        format: None,
+        password: None,
+        threads: 1,
+        rounds: 1,
+        annots: true,
+        alpha: false,
+    };
+    let mut pos = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        let s = v[i].as_str();
+        let mut val = || {
+            i += 1;
+            v.get(i).cloned().unwrap_or_else(|| usage())
+        };
+        match s {
+            "-r" => a.dpi = val().parse().unwrap_or_else(|_| usage()),
+            "-o" => a.out = Some(val()),
+            "-F" => a.format = Some(val()),
+            "-p" => a.password = Some(val()),
+            "-T" => a.threads = val().parse().unwrap_or_else(|_| usage()),
+            "-n" => a.rounds = val().parse().unwrap_or_else(|_| usage()),
+            "-A" => a.annots = false,
+            "-a" => a.alpha = true,
+            "-h" | "--help" => usage(),
+            _ => pos.push(s.to_string()),
+        }
+        i += 1;
+    }
+    if pos.is_empty() {
+        usage();
+    }
+    a.file = pos[0].clone();
+    a.pages = pos.get(1).cloned();
+    a
+}
+
+fn parse_pages(spec: Option<&str>, count: usize) -> Vec<usize> {
+    let Some(spec) = spec else { return (0..count).collect() };
+    let num = |s: &str| -> usize {
+        if s == "N" {
+            count
+        } else {
+            s.trim().parse::<usize>().unwrap_or(1)
+        }
+    };
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        if part.is_empty() {
+            continue;
+        }
+        let (a, b) = match part.split_once('-') {
+            Some((x, y)) => (num(x), num(y)),
+            None => (num(part), num(part)),
+        };
+        let (a, b) = (a.clamp(1, count.max(1)), b.clamp(1, count.max(1)));
+        if a <= b {
+            out.extend(a - 1..b);
+        } else {
+            out.extend((b - 1..a).rev());
+        }
+    }
+    out.retain(|&p| p < count);
+    out
+}
+
+fn open(a: &Args) -> Document {
+    let doc = match Document::open(&a.file) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: cannot open {}: {e}", a.file);
+            exit(1)
+        }
+    };
+    if doc.needs_password() {
+        let pw = a.password.clone().unwrap_or_default();
+        if !doc.authenticate(&pw) {
+            eprintln!("error: document is encrypted; wrong or missing password (-p)");
+            exit(1)
+        }
+    }
+    doc
+}
+
+fn cmd_info(a: &Args) {
+    let doc = open(a);
+    let (maj, min) = doc.version();
+    println!("{}:", a.file);
+    println!("PDF-{maj}.{min}");
+    for k in ["Title", "Author", "Subject", "Keywords", "Creator", "Producer", "CreationDate", "ModDate"] {
+        if let Some(v) = doc.info_string(k) {
+            println!("{k}: {v}");
+        }
+    }
+    println!("Encrypted: {}", if doc.is_encrypted() { "yes" } else { "no" });
+    if doc.was_repaired() {
+        println!("Repaired: yes (broken xref)");
+    }
+    println!("Objects: {}", doc.object_count());
+    let n = doc.page_count();
+    println!("Pages: {n}");
+    let mut sizes: Vec<(String, Vec<usize>)> = Vec::new();
+    for i in 0..n {
+        if let Ok(p) = doc.page(i) {
+            let (w, h) = p.size();
+            let key = format!("{:.2} x {:.2} pt{}", w, h, if p.rotation() != 0 { format!(" (rotate {})", p.rotation()) } else { String::new() });
+            match sizes.iter_mut().find(|s| s.0 == key) {
+                Some(s) => s.1.push(i + 1),
+                None => sizes.push((key, vec![i + 1])),
+            }
+        }
+    }
+    for (k, pages) in sizes.iter().take(20) {
+        let list: Vec<String> = pages.iter().take(10).map(|p| p.to_string()).collect();
+        println!("  {k}: pages {}{}", list.join(","), if pages.len() > 10 { ",…" } else { "" });
+    }
+}
+
+fn write_pixmap(path: &str, fmt: &str, pix: &Pixmap) -> std::io::Result<()> {
+    match fmt {
+        "ppm" => {
+            let mut v = format!("P6\n{} {}\n255\n", pix.w, pix.h).into_bytes();
+            v.extend_from_slice(&pix.to_rgb());
+            std::fs::write(path, v)
+        }
+        "pam" => {
+            let mut v = format!("P7\nWIDTH {}\nHEIGHT {}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", pix.w, pix.h).into_bytes();
+            v.extend_from_slice(&pix.to_rgba());
+            std::fs::write(path, v)
+        }
+        _ => {
+            let png = if pix.alpha {
+                encode_png(pix.w as u32, pix.h as u32, 4, &pix.to_rgba(), 3)
+            } else {
+                encode_png(pix.w as u32, pix.h as u32, 3, &pix.to_rgb(), 3)
+            };
+            std::fs::write(path, png)
+        }
+    }
+}
+
+fn out_name(pattern: &str, page: usize, multi: bool) -> String {
+    if pattern.contains("%d") {
+        pattern.replace("%d", &page.to_string())
+    } else if multi {
+        match pattern.rsplit_once('.') {
+            Some((a, b)) => format!("{a}{page}.{b}"),
+            None => format!("{pattern}{page}"),
+        }
+    } else {
+        pattern.to_string()
+    }
+}
+
+fn render_pages(doc: &Document, pages: &[usize], opts: RenderOptions, threads: usize, f: &(dyn Fn(usize, Pixmap) + Sync)) {
+    let threads = threads.max(1).min(pages.len().max(1));
+    if threads == 1 {
+        for &p in pages {
+            match doc.page(p).and_then(|pg| mucraft::render::render_page(&pg, &opts)) {
+                Ok(pix) => f(p, pix),
+                Err(e) => eprintln!("warning: page {}: {e}", p + 1),
+            }
+        }
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= pages.len() {
+                    break;
+                }
+                let p = pages[i];
+                match doc.page(p).and_then(|pg| mucraft::render::render_page(&pg, &opts)) {
+                    Ok(pix) => f(p, pix),
+                    Err(e) => eprintln!("warning: page {}: {e}", p + 1),
+                }
+            });
+        }
+    });
+}
+
+fn cmd_draw(a: &Args) {
+    let doc = open(a);
+    let pages = parse_pages(a.pages.as_deref(), doc.page_count());
+    let fmt = a.format.clone().unwrap_or_else(|| {
+        a.out.as_deref().and_then(|o| o.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase())).unwrap_or_else(|| "png".into())
+    });
+    if fmt == "txt" || fmt == "text" {
+        let mut out = String::new();
+        for &p in &pages {
+            if let Ok(pg) = doc.page(p) {
+                out.push_str(&mucraft::text::extract_text(&pg));
+                out.push('\u{c}');
+            }
+        }
+        match &a.out {
+            Some(o) => std::fs::write(o, out).unwrap_or_else(|e| eprintln!("error: {e}")),
+            None => print!("{out}"),
+        }
+        return;
+    }
+    let pattern = a.out.clone().unwrap_or_else(|| format!("out%d.{fmt}"));
+    let opts = RenderOptions { zoom: a.dpi / 72.0, annotations: a.annots, alpha: a.alpha, ..Default::default() };
+    let multi = pages.len() > 1;
+    let t = Instant::now();
+    render_pages(&doc, &pages, opts, a.threads, &|p, pix| {
+        let name = out_name(&pattern, p + 1, multi);
+        if let Err(e) = write_pixmap(&name, &fmt, &pix) {
+            eprintln!("error: writing {name}: {e}");
+        }
+    });
+    eprintln!("rendered {} page(s) in {:.1} ms", pages.len(), t.elapsed().as_secs_f64() * 1000.0);
+}
+
+fn cmd_text(a: &Args) {
+    let doc = open(a);
+    let pages = parse_pages(a.pages.as_deref(), doc.page_count());
+    for &p in &pages {
+        if let Ok(pg) = doc.page(p) {
+            print!("{}", mucraft::text::extract_text(&pg));
+            print!("\u{c}");
+        }
+    }
+}
+
+fn cmd_bench(a: &Args) {
+    let t0 = Instant::now();
+    let doc = open(a);
+    let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let pages = parse_pages(a.pages.as_deref(), doc.page_count());
+    let opts = RenderOptions { zoom: a.dpi / 72.0, annotations: a.annots, ..Default::default() };
+    println!("open: {open_ms:.2} ms, {} pages, {} dpi, {} thread(s)", doc.page_count(), a.dpi, a.threads);
+    let mut best = f64::MAX;
+    for round in 0..a.rounds.max(1) {
+        let t = Instant::now();
+        let times = std::sync::Mutex::new(Vec::new());
+        render_pages(&doc, &pages, opts, a.threads, &|p, pix| {
+            times.lock().unwrap().push((p, pix.w, pix.h));
+        });
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        best = best.min(ms);
+        println!(
+            "round {}: {} pages in {:.1} ms ({:.2} ms/page)",
+            round + 1,
+            pages.len(),
+            ms,
+            ms / pages.len().max(1) as f64
+        );
+    }
+    println!("best: {:.1} ms total, {:.2} ms/page", best, best / pages.len().max(1) as f64);
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.is_empty() {
+        usage();
+    }
+    let cmd = argv[0].as_str();
+    let a = parse_args(&argv[1..]);
+    match cmd {
+        "info" => cmd_info(&a),
+        "draw" => cmd_draw(&a),
+        "text" => cmd_text(&a),
+        "bench" => cmd_bench(&a),
+        _ => usage(),
+    }
+}

@@ -1,0 +1,203 @@
+//! Stream filter pipeline (ISO 32000-1 §7.4).
+
+use super::document::Document;
+use super::object::{Dict, Object, Stream};
+use crate::codec::{ccitt, jbig2, jpeg, jpx};
+use crate::error::{Error, Result};
+use crate::filter;
+
+/// Image codec left undecoded when the caller wants to handle it itself
+/// (e.g. reduced-resolution JPEG decoding).
+#[derive(Debug, Clone)]
+pub enum ImageCodec {
+    Dct { color_transform: Option<bool> },
+    Jpx,
+    Jbig2 { globals: Option<Vec<u8>> },
+    Ccitt(ccitt::CcittParams),
+}
+
+fn canonical(name: &[u8]) -> &[u8] {
+    match name {
+        b"Fl" => b"FlateDecode",
+        b"LZW" => b"LZWDecode",
+        b"AHx" => b"ASCIIHexDecode",
+        b"A85" => b"ASCII85Decode",
+        b"RL" => b"RunLengthDecode",
+        b"CCF" => b"CCITTFaxDecode",
+        b"DCT" => b"DCTDecode",
+        n => n,
+    }
+}
+
+fn is_image_filter(name: &[u8]) -> bool {
+    matches!(canonical(name), b"DCTDecode" | b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode")
+}
+
+/// Lists (filter name, params) pairs, resolving references with `res`.
+fn filter_list(d: &Dict, res: &dyn Fn(&Object) -> Object) -> Vec<(Vec<u8>, Option<Dict>)> {
+    let f = d.get_any(&[b"Filter", b"F"]).map(res).unwrap_or(Object::Null);
+    let p = d.get_any(&[b"DecodeParms", b"DP"]).map(res).unwrap_or(Object::Null);
+    let names: Vec<Vec<u8>> = match &f {
+        Object::Name(n) => vec![n.as_bytes().to_vec()],
+        Object::Array(a) => a.iter().filter_map(|x| res(x).as_name().map(|n| n.to_vec())).collect(),
+        _ => vec![],
+    };
+    let params: Vec<Option<Dict>> = match &p {
+        Object::Dict(dd) => vec![Some((**dd).clone())],
+        Object::Array(a) => a.iter().map(|x| res(x).as_dict().cloned()).collect(),
+        _ => vec![],
+    };
+    names.into_iter().enumerate().map(|(i, n)| (n, params.get(i).cloned().flatten())).collect()
+}
+
+fn pint(p: &Option<Dict>, k: &[u8], def: i64) -> i64 {
+    p.as_ref().and_then(|d| d.get_int(k)).unwrap_or(def)
+}
+
+fn pbool(p: &Option<Dict>, k: &[u8], def: bool) -> bool {
+    p.as_ref().and_then(|d| d.get_bool(k)).unwrap_or(def)
+}
+
+fn predict(data: Vec<u8>, p: &Option<Dict>) -> Vec<u8> {
+    let pred = pint(p, b"Predictor", 1);
+    if pred <= 1 {
+        return data;
+    }
+    let colors = pint(p, b"Colors", 1).clamp(1, 32) as usize;
+    let bpc = pint(p, b"BitsPerComponent", 8).clamp(1, 16) as usize;
+    let cols = pint(p, b"Columns", 1).clamp(1, 1 << 24) as usize;
+    match filter::apply_predictor(&data, pred as i32, colors, bpc, cols) {
+        Ok(v) => v,
+        Err(_) => data,
+    }
+}
+
+pub fn ccitt_params(p: &Option<Dict>) -> ccitt::CcittParams {
+    ccitt::CcittParams {
+        k: pint(p, b"K", 0) as i32,
+        end_of_line: pbool(p, b"EndOfLine", false),
+        encoded_byte_align: pbool(p, b"EncodedByteAlign", false),
+        columns: pint(p, b"Columns", 1728).clamp(1, 1 << 20) as u32,
+        rows: pint(p, b"Rows", 0).clamp(0, 1 << 24) as u32,
+        end_of_block: pbool(p, b"EndOfBlock", true),
+        black_is_1: pbool(p, b"BlackIs1", false),
+        damaged_rows_before_error: pint(p, b"DamagedRowsBeforeError", 0).max(0) as u32,
+    }
+}
+
+fn apply_one(
+    name: &[u8],
+    params: &Option<Dict>,
+    data: Vec<u8>,
+    jbig2_globals: &dyn Fn(&Option<Dict>) -> Option<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let hint = data.len() * 4;
+    Ok(match canonical(name) {
+        b"FlateDecode" => {
+            let (out, _err) = filter::flate_decode(&data, hint);
+            predict(out, params)
+        }
+        b"LZWDecode" => {
+            let (out, _err) = filter::lzw_decode(&data, pint(params, b"EarlyChange", 1) != 0);
+            predict(out, params)
+        }
+        b"ASCIIHexDecode" => filter::ascii_hex_decode(&data).0,
+        b"ASCII85Decode" => filter::ascii85_decode(&data).0,
+        b"RunLengthDecode" => filter::run_length_decode(&data).0,
+        b"Crypt" => data,
+        b"CCITTFaxDecode" => ccitt::decode(&data, &ccitt_params(params)).0,
+        b"DCTDecode" => {
+            let ct = params.as_ref().and_then(|d| d.get_int(b"ColorTransform")).map(|v| v != 0);
+            let img = jpeg::decode(&data, &jpeg::DecodeOptions { color_transform: ct, scale_denom: 1 })
+                .map_err(|e| Error::Other(format!("DCTDecode: {}", e.0)))?;
+            img.data
+        }
+        b"JPXDecode" => {
+            let img = jpx::decode(&data, &jpx::JpxOptions::default()).map_err(|e| Error::Other(format!("JPXDecode: {}", e.0)))?;
+            img.data
+        }
+        b"JBIG2Decode" => {
+            let g = jbig2_globals(params);
+            let bm = jbig2::decode_embedded(&data, g.as_deref()).map_err(|e| Error::Other(format!("JBIG2Decode: {}", e.0)))?;
+            // PDF expects 0 = black for DeviceGray; JBIG2 uses 1 = black.
+            let mut v = bm.data;
+            for b in v.iter_mut() {
+                *b = !*b;
+            }
+            v
+        }
+        other => return Err(Error::Unsupported(format!("filter {}", String::from_utf8_lossy(other)))),
+    })
+}
+
+/// Decodes the stream's data. With `stop_at_image`, a trailing image codec
+/// is not applied but returned instead.
+pub fn decode(doc: &Document, s: &Stream, stop_at_image: bool) -> Result<(Vec<u8>, Option<ImageCodec>)> {
+    let res = |o: &Object| doc.resolve(o);
+    let filters = filter_list(&s.dict, &res);
+    let mut data = doc.stream_raw_decrypted(s);
+    let globals = |p: &Option<Dict>| -> Option<Vec<u8>> {
+        let g = p.as_ref()?.get(b"JBIG2Globals")?;
+        doc.stream_data(g)
+    };
+    let n = filters.len();
+    for (i, (name, params)) in filters.iter().enumerate() {
+        if stop_at_image && i == n - 1 && is_image_filter(name) {
+            let codec = match canonical(name) {
+                b"DCTDecode" => ImageCodec::Dct {
+                    color_transform: params.as_ref().and_then(|d| d.get_int(b"ColorTransform")).map(|v| v != 0),
+                },
+                b"JPXDecode" => ImageCodec::Jpx,
+                b"JBIG2Decode" => ImageCodec::Jbig2 { globals: globals(params) },
+                _ => ImageCodec::Ccitt(ccitt_params(params)),
+            };
+            return Ok((data, Some(codec)));
+        }
+        data = match apply_one(name, params, data, &globals) {
+            Ok(d) => d,
+            Err(e) => {
+                if i == 0 {
+                    return Err(e);
+                }
+                return Err(e);
+            }
+        };
+    }
+    Ok((data, None))
+}
+
+/// Decodes a stream whose filter parameters are all direct and which is not
+/// encrypted (used for xref streams before the document exists).
+pub fn decode_direct(s: &Stream) -> Result<Vec<u8>> {
+    let res = |o: &Object| o.clone();
+    let filters = filter_list(&s.dict, &res);
+    let mut data = s.raw.as_slice().to_vec();
+    for (name, params) in &filters {
+        data = apply_one(name, params, data, &|_| None)?;
+    }
+    Ok(data)
+}
+
+/// Decodes inline-image / content data given a filter dict (inline images).
+pub fn decode_with_dict(doc: &Document, d: &Dict, raw: Vec<u8>, stop_at_image: bool) -> Result<(Vec<u8>, Option<ImageCodec>)> {
+    let res = |o: &Object| doc.resolve(o);
+    let filters = filter_list(d, &res);
+    let mut data = raw;
+    let n = filters.len();
+    let globals = |p: &Option<Dict>| -> Option<Vec<u8>> { doc.stream_data(p.as_ref()?.get(b"JBIG2Globals")?) };
+    for (i, (name, params)) in filters.iter().enumerate() {
+        if stop_at_image && i == n - 1 && is_image_filter(name) {
+            let codec = match canonical(name) {
+                b"DCTDecode" => ImageCodec::Dct {
+                    color_transform: params.as_ref().and_then(|d| d.get_int(b"ColorTransform")).map(|v| v != 0),
+                },
+                b"JPXDecode" => ImageCodec::Jpx,
+                b"JBIG2Decode" => ImageCodec::Jbig2 { globals: globals(params) },
+                _ => ImageCodec::Ccitt(ccitt_params(params)),
+            };
+            return Ok((data, Some(codec)));
+        }
+        data = apply_one(name, params, data, &globals)?;
+    }
+    Ok((data, None))
+}

@@ -1,0 +1,12 @@
+/target
+# MuPDF (AGPL) reference checkout: never commit
+/reference/
+# Local scratch crates, test fixtures and outputs
+/scratch/
+/out/
+/tests/corpus/
+/tests/gen/
+/.vs/
+*.png
+*.ppm
+*.pam

@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = ["crates/mucraft", "crates/mucraft-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["MuCraft contributors"]
+repository = "https://github.com/nbkabdulakhadov/MuCraft"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+debug = false
+
+[profile.bench]
+inherits = "release"
+
+[profile.dev]
+opt-level = 1
+
+[profile.profiling]
+inherits = "release"
+debug = true

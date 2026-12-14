@@ -1,0 +1,857 @@
+//! PDF fonts (ISO 32000-1 §9.5–9.10): simple fonts (Type 1, TrueType,
+//! Type 3), composite fonts (Type 0 / CID), encodings, widths, ToUnicode and
+//! font substitution.
+
+use super::fontsub;
+use crate::font::cff::CffFont;
+use crate::font::cmap::{load_system_cmap, CMap};
+use crate::font::encodings;
+use crate::font::glyphlist;
+use crate::font::outline::OutlineSink;
+use crate::font::sfnt::SfntFont;
+use crate::font::type1::Type1Font;
+use crate::geom::Matrix;
+use crate::pdf::document::Document;
+use crate::pdf::object::{Dict, Object};
+use crate::raster::path::Path;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+// ---------------------------------------------------------------------------
+// Font programs
+
+pub struct Type1Program {
+    pub font: Type1Font,
+    names: Vec<String>,
+    index: HashMap<String, u32>,
+}
+
+pub enum FontProgram {
+    Sfnt(SfntFont),
+    /// OpenType with CFF outlines.
+    OpenTypeCff(SfntFont, CffFont),
+    Cff(CffFont),
+    Type1(Type1Program),
+}
+
+impl std::fmt::Debug for FontProgram {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FontProgram::Sfnt(_) => write!(f, "TrueType"),
+            FontProgram::OpenTypeCff(..) => write!(f, "OpenType-CFF"),
+            FontProgram::Cff(_) => write!(f, "CFF"),
+            FontProgram::Type1(_) => write!(f, "Type1"),
+        }
+    }
+}
+
+impl FontProgram {
+    fn from_sfnt(data: Arc<[u8]>) -> Option<FontProgram> {
+        let s = SfntFont::parse(data, 0).ok()?;
+        if !s.has_glyf() {
+            if let Some(cff) = s.cff_table() {
+                let c = CffFont::parse(Arc::from(cff)).ok()?;
+                return Some(FontProgram::OpenTypeCff(s, c));
+            }
+        }
+        Some(FontProgram::Sfnt(s))
+    }
+
+    fn from_type1(data: &[u8]) -> Option<FontProgram> {
+        let font = Type1Font::parse(data).ok()?;
+        let names = font.glyph_names();
+        let index = names.iter().enumerate().map(|(i, n)| (n.clone(), i as u32)).collect();
+        Some(FontProgram::Type1(Type1Program { font, names, index }))
+    }
+
+    /// Detects the format of a font file.
+    pub fn from_file_bytes(data: Vec<u8>) -> Option<FontProgram> {
+        if data.len() < 4 {
+            return None;
+        }
+        let magic = &data[..4];
+        if magic == b"\0\x01\0\0" || magic == b"true" || magic == b"OTTO" || magic == b"ttcf" || magic == b"typ1" {
+            return FontProgram::from_sfnt(Arc::from(data));
+        }
+        if data[0] == 1 && data[1] == 0 && data[2] >= 4 {
+            return CffFont::parse(Arc::from(data)).ok().map(FontProgram::Cff);
+        }
+        FontProgram::from_type1(&data)
+    }
+
+    /// Glyph units -> em.
+    pub fn matrix(&self) -> Matrix {
+        match self {
+            FontProgram::Sfnt(s) => {
+                let u = 1.0 / s.units_per_em().max(1) as f32;
+                Matrix::scale(u, u)
+            }
+            FontProgram::OpenTypeCff(_, c) | FontProgram::Cff(c) => Matrix::from_array(c.font_matrix()),
+            FontProgram::Type1(t) => Matrix::from_array(t.font.font_matrix()),
+        }
+    }
+
+    pub fn glyph_outline(&self, gid: u32, sink: &mut dyn OutlineSink) -> bool {
+        match self {
+            FontProgram::Sfnt(s) => gid <= u16::MAX as u32 && s.glyph_outline(gid as u16, sink),
+            FontProgram::OpenTypeCff(_, c) | FontProgram::Cff(c) => gid <= u16::MAX as u32 && c.glyph_outline(gid as u16, sink),
+            FontProgram::Type1(t) => match t.names.get(gid as usize) {
+                Some(n) => t.font.glyph_outline(n, sink),
+                None => false,
+            },
+        }
+    }
+
+    /// Advance width in glyph units.
+    pub fn advance(&self, gid: u32) -> Option<f32> {
+        match self {
+            FontProgram::Sfnt(s) => s.advance_width(gid.min(65535) as u16).map(|v| v as f32),
+            FontProgram::OpenTypeCff(s, c) => s.advance_width(gid.min(65535) as u16).map(|v| v as f32).or_else(|| c.advance_width(gid.min(65535) as u16)),
+            FontProgram::Cff(c) => c.advance_width(gid.min(65535) as u16),
+            FontProgram::Type1(t) => t.names.get(gid as usize).and_then(|n| t.font.advance_width(n)),
+        }
+    }
+
+    pub fn gid_for_name(&self, name: &str) -> Option<u32> {
+        match self {
+            FontProgram::Sfnt(s) => s.glyph_by_name(name).map(|g| g as u32),
+            FontProgram::OpenTypeCff(s, c) => c.gid_for_name(name).or_else(|| s.glyph_by_name(name)).map(|g| g as u32),
+            FontProgram::Cff(c) => c.gid_for_name(name).map(|g| g as u32),
+            FontProgram::Type1(t) => t.index.get(name).copied(),
+        }
+    }
+
+    pub fn lookup_unicode(&self, c: u32) -> Option<u32> {
+        match self {
+            FontProgram::Sfnt(s) | FontProgram::OpenTypeCff(s, _) => s.lookup_unicode(c).map(|g| g as u32),
+            _ => {
+                let ch = char::from_u32(c)?;
+                let n = glyphlist::unicode_to_name(ch)?;
+                self.gid_for_name(n).or_else(|| self.gid_for_name(&format!("uni{:04X}", c)))
+            }
+        }
+    }
+
+    /// Built-in encoding: code -> gid.
+    fn builtin(&self) -> Option<[Option<u32>; 256]> {
+        match self {
+            FontProgram::Cff(c) | FontProgram::OpenTypeCff(_, c) => {
+                let e = c.encoding();
+                Some(std::array::from_fn(|i| e[i].map(|g| g as u32)))
+            }
+            FontProgram::Type1(t) => {
+                let e = t.font.encoding();
+                Some(std::array::from_fn(|i| e[i].as_ref().and_then(|n| t.index.get(n).copied())))
+            }
+            FontProgram::Sfnt(_) => None,
+        }
+    }
+
+    fn builtin_names(&self) -> Option<Vec<Option<String>>> {
+        match self {
+            FontProgram::Type1(t) => Some(t.font.encoding().to_vec()),
+            FontProgram::Cff(c) | FontProgram::OpenTypeCff(_, c) => {
+                let e = c.encoding();
+                Some(e.iter().map(|g| g.and_then(|g| c.glyph_name(g).map(|s| s.to_string()))).collect())
+            }
+            _ => None,
+        }
+    }
+
+    fn is_cid_cff(&self) -> Option<&CffFont> {
+        match self {
+            FontProgram::Cff(c) | FontProgram::OpenTypeCff(_, c) if c.is_cid() => Some(c),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PDF fonts
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontKind {
+    Type1,
+    TrueType,
+    Type3,
+    Type0,
+}
+
+pub struct Type3Font {
+    pub char_procs: Arc<Dict>,
+    pub resources: Option<Arc<Dict>>,
+    pub matrix: Matrix,
+    pub names: Vec<Option<String>>,
+}
+
+struct CidWidths {
+    dw: f32,
+    ranges: Vec<(u32, u32, WidthSpec)>,
+    dw2: (f32, f32),
+    vranges: Vec<(u32, u32, VSpec)>,
+}
+
+enum WidthSpec {
+    Const(f32),
+    List(Vec<f32>),
+}
+
+enum VSpec {
+    Const(f32, f32, f32),
+    List(Vec<(f32, f32, f32)>),
+}
+
+struct CidInfo {
+    cmap: Arc<CMap>,
+    cid_to_gid: Option<Vec<u16>>,
+    widths: CidWidths,
+    /// Substituted (non-embedded) CID font: map via Unicode.
+    via_unicode: bool,
+}
+
+static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+
+pub struct PdfFont {
+    pub id: usize,
+    pub name: String,
+    pub kind: FontKind,
+    pub program: Option<Arc<FontProgram>>,
+    pub embedded: bool,
+    /// Glyph units -> em.
+    pub matrix: Matrix,
+    pub wmode: u8,
+    pub flags: u32,
+    code_to_gid: Vec<u32>,
+    widths: Vec<f32>,
+    names: Vec<Option<String>>,
+    cid: Option<CidInfo>,
+    to_unicode: Option<Arc<CMap>>,
+    pub type3: Option<Type3Font>,
+    outlines: Mutex<crate::util::FxHashMap<u32, Option<Arc<Path>>>>,
+    /// Horizontal glyph scale per code to match /Widths (substituted fonts).
+    hscale: Vec<f32>,
+}
+
+impl std::fmt::Debug for PdfFont {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PdfFont({} {:?} {:?} embedded={})", self.name, self.kind, self.program, self.embedded)
+    }
+}
+
+fn name_of(doc: &Document, d: &Dict, key: &[u8]) -> Option<String> {
+    doc.dict_get(d, key).as_name().map(|n| String::from_utf8_lossy(n).into_owned())
+}
+
+fn load_embedded(doc: &Document, fd: Option<&Dict>) -> Option<FontProgram> {
+    let fd = fd?;
+    for key in [&b"FontFile2"[..], b"FontFile3", b"FontFile"] {
+        let o = doc.dict_get(fd, key);
+        let Some(s) = o.as_stream() else { continue };
+        let Ok(data) = doc.decode_stream(s) else { continue };
+        if data.len() < 4 {
+            continue;
+        }
+        let sub = doc.dict_get(&s.dict, b"Subtype");
+        let p = match (key, sub.as_name()) {
+            (b"FontFile3", Some(b"Type1C")) | (b"FontFile3", Some(b"CIDFontType0C")) => {
+                CffFont::parse(Arc::from(data.clone())).ok().map(FontProgram::Cff).or_else(|| FontProgram::from_file_bytes(data))
+            }
+            _ => FontProgram::from_file_bytes(data),
+        };
+        if p.is_some() {
+            return p;
+        }
+    }
+    None
+}
+
+fn reverse_mac_roman(name: &str) -> Option<u32> {
+    encodings::MAC_ROMAN.iter().position(|n| *n == Some(name)).map(|i| i as u32)
+}
+
+impl PdfFont {
+    pub fn load(doc: &Document, font_obj: &Object) -> Option<Arc<PdfFont>> {
+        let o = doc.resolve(font_obj);
+        let d = o.as_dict()?;
+        let subtype = doc.dict_get(d, b"Subtype");
+        let f = match subtype.as_name() {
+            Some(b"Type0") => Self::load_type0(doc, d),
+            Some(b"Type3") => Self::load_type3(doc, d),
+            Some(b"TrueType") => Self::load_simple(doc, d, FontKind::TrueType),
+            _ => Self::load_simple(doc, d, FontKind::Type1),
+        };
+        f.map(Arc::new)
+    }
+
+    fn descriptor(doc: &Document, d: &Dict) -> Option<Arc<Dict>> {
+        doc.dict_get(d, b"FontDescriptor").as_dict_arc()
+    }
+
+    fn load_simple(doc: &Document, d: &Dict, mut kind: FontKind) -> Option<PdfFont> {
+        let base = name_of(doc, d, b"BaseFont").unwrap_or_default();
+        let fd = Self::descriptor(doc, d);
+        let flags = fd.as_ref().and_then(|f| doc.dict_get_int(f, b"Flags")).unwrap_or(0) as u32;
+        let embedded_prog = load_embedded(doc, fd.as_deref());
+        let embedded = embedded_prog.is_some();
+        let program: Option<Arc<FontProgram>> = match embedded_prog {
+            Some(p) => Some(Arc::new(p)),
+            None => {
+                let weight = fd.as_ref().and_then(|f| doc.dict_get_f32(f, b"FontWeight"));
+                let ia = fd.as_ref().and_then(|f| doc.dict_get_f32(f, b"ItalicAngle")).unwrap_or(0.0);
+                fontsub::load(fontsub::classify(&base, flags, weight, ia))
+            }
+        };
+        if let Some(FontProgram::Sfnt(_)) = program.as_deref() {
+            if embedded {
+                kind = FontKind::TrueType;
+            }
+        }
+        let stripped = match base.find('+') {
+            Some(6) => base[7..].to_string(),
+            _ => base.clone(),
+        };
+        let symbolic_name = {
+            let l = stripped.to_ascii_lowercase();
+            if l.starts_with("symbol") {
+                Some(&encodings::SYMBOL)
+            } else if l.contains("dingbats") {
+                Some(&encodings::ZAPF_DINGBATS)
+            } else {
+                None
+            }
+        };
+        // Encoding names.
+        let enc = doc.dict_get(d, b"Encoding");
+        let mut names: Vec<Option<String>> = vec![None; 256];
+        let mut have_base = false;
+        let base_table = |n: &[u8]| encodings::by_name(n);
+        let set_table = |names: &mut Vec<Option<String>>, t: &[Option<&str>; 256]| {
+            for i in 0..256 {
+                names[i] = t[i].map(|s| s.to_string());
+            }
+        };
+        let mut differences: Option<Object> = None;
+        match &enc {
+            Object::Name(n) => {
+                if let Some(t) = base_table(n.as_bytes()) {
+                    set_table(&mut names, t);
+                    have_base = true;
+                }
+            }
+            Object::Dict(ed) => {
+                if let Some(bn) = doc.dict_get(ed, b"BaseEncoding").as_name() {
+                    if let Some(t) = base_table(bn) {
+                        set_table(&mut names, t);
+                        have_base = true;
+                    }
+                }
+                differences = Some(doc.dict_get(ed, b"Differences"));
+            }
+            _ => {}
+        }
+        let symbolic = flags & 4 != 0 && flags & 32 == 0;
+        if !have_base {
+            let builtin_names = if embedded { program.as_ref().and_then(|p| p.builtin_names()) } else { None };
+            if let (false, Some(t)) = (embedded, symbolic_name) {
+                set_table(&mut names, t);
+            } else if let Some(bn) = builtin_names {
+                for i in 0..256 {
+                    names[i] = bn.get(i).cloned().flatten();
+                }
+            } else if !(kind == FontKind::TrueType && symbolic && embedded) {
+                set_table(&mut names, &encodings::STANDARD);
+            }
+        }
+        let mut has_differences = false;
+        if let Some(diff) = differences {
+            if let Some(a) = diff.as_array() {
+                let mut code = 0i64;
+                for item in a {
+                    match doc.resolve(item) {
+                        Object::Int(c) => code = c,
+                        Object::Real(c) => code = c as i64,
+                        Object::Name(n) => {
+                            if (0..256).contains(&code) {
+                                names[code as usize] = Some(String::from_utf8_lossy(n.as_bytes()).into_owned());
+                                has_differences = true;
+                            }
+                            code += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // code -> gid
+        let mut code_to_gid = vec![0u32; 256];
+        if let Some(p) = program.as_deref() {
+            let builtin = if embedded { p.builtin() } else { None };
+            match p {
+                FontProgram::Sfnt(s) => {
+                    let subs = s.cmap_subtables();
+                    let has31 = subs.contains(&(3, 1)) || subs.contains(&(3, 10)) || subs.iter().any(|&(pl, _)| pl == 0);
+                    let has30 = subs.contains(&(3, 0));
+                    let has10 = subs.contains(&(1, 0));
+                    let use_names = !symbolic || have_base || has_differences || !embedded;
+                    for code in 0..256u32 {
+                        let name = names[code as usize].as_deref();
+                        let mut gid = None;
+                        if use_names && has31 {
+                            if let Some(n) = name {
+                                if let Some(u) = glyphlist::name_to_unicode(n) {
+                                    let cp = u.chars().next().map(|c| c as u32).unwrap_or(0);
+                                    gid = s.lookup_unicode(cp).filter(|g| *g != 0).map(|g| g as u32);
+                                }
+                                if gid.is_none() {
+                                    gid = s.glyph_by_name(n).map(|g| g as u32);
+                                }
+                            }
+                        }
+                        if gid.is_none() && has30 {
+                            for base in [0u32, 0xF000, 0xF100, 0xF200] {
+                                if let Some(g) = s.cmap_lookup(3, 0, base + code).filter(|g| *g != 0) {
+                                    gid = Some(g as u32);
+                                    break;
+                                }
+                            }
+                        }
+                        if gid.is_none() && has10 {
+                            let mc = name.and_then(reverse_mac_roman).unwrap_or(code);
+                            gid = s.cmap_lookup(1, 0, mc).filter(|g| *g != 0).map(|g| g as u32);
+                        }
+                        if gid.is_none() && has31 && !use_names {
+                            gid = s.lookup_unicode(code).filter(|g| *g != 0).map(|g| g as u32);
+                        }
+                        if gid.is_none() {
+                            if let Some(n) = name {
+                                gid = s.glyph_by_name(n).map(|g| g as u32);
+                            }
+                        }
+                        if gid.is_none() && !has31 && !has30 && !has10 && embedded {
+                            gid = Some(code);
+                        }
+                        code_to_gid[code as usize] = gid.unwrap_or(0);
+                    }
+                }
+                _ => {
+                    for code in 0..256usize {
+                        let mut gid = names[code].as_deref().and_then(|n| p.gid_for_name(n));
+                        if gid.is_none() && !embedded {
+                            // Substitute: try via Unicode (e.g. uniXXXX names).
+                            if let Some(u) = names[code].as_deref().and_then(glyphlist::name_to_unicode) {
+                                if let Some(c) = u.chars().next() {
+                                    gid = p.lookup_unicode(c as u32);
+                                }
+                            }
+                        }
+                        if gid.is_none() {
+                            if let Some(b) = &builtin {
+                                gid = b[code];
+                            }
+                        }
+                        code_to_gid[code] = gid.unwrap_or(0);
+                    }
+                }
+            }
+        }
+        // Widths (1/1000 em).
+        let mut widths = vec![f32::NAN; 256];
+        let first = doc.dict_get_int(d, b"FirstChar").unwrap_or(0).clamp(0, 255) as usize;
+        let missing = fd.as_ref().and_then(|f| doc.dict_get_f32(f, b"MissingWidth")).unwrap_or(f32::NAN);
+        if let Some(w) = doc.dict_get(d, b"Widths").as_array() {
+            for (i, v) in w.iter().enumerate() {
+                if first + i < 256 {
+                    widths[first + i] = doc.resolve(v).as_f32().unwrap_or(0.0);
+                }
+            }
+        }
+        let pm = program.as_ref().map(|p| p.matrix()).unwrap_or(Matrix::scale(0.001, 0.001));
+        let mut hscale = vec![1.0f32; 256];
+        for code in 0..256 {
+            let prog_w = program.as_ref().and_then(|p| p.advance(code_to_gid[code])).map(|w| w * pm.a * 1000.0);
+            if widths[code].is_nan() {
+                widths[code] = if !missing.is_nan() && first <= code && doc.dict_get(d, b"Widths").as_array().is_some() {
+                    missing
+                } else {
+                    prog_w.unwrap_or(if missing.is_nan() { 0.0 } else { missing })
+                };
+            } else if !embedded {
+                if let Some(pw) = prog_w {
+                    if pw > 0.0 && widths[code] > 0.0 {
+                        hscale[code] = (widths[code] / pw).clamp(0.5, 2.0);
+                    }
+                }
+            }
+        }
+        let to_unicode = load_to_unicode(doc, d);
+        Some(PdfFont {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            name: stripped,
+            kind,
+            matrix: pm,
+            program,
+            embedded,
+            wmode: 0,
+            flags,
+            code_to_gid,
+            widths,
+            names,
+            cid: None,
+            to_unicode,
+            type3: None,
+            outlines: Mutex::new(Default::default()),
+            hscale,
+        })
+    }
+
+    fn load_type3(doc: &Document, d: &Dict) -> Option<PdfFont> {
+        let matrix = doc.dict_get(d, b"FontMatrix").to_f32_array::<6>().map(Matrix::from_array).unwrap_or(Matrix::scale(0.001, 0.001));
+        let char_procs = doc.dict_get(d, b"CharProcs").as_dict_arc().unwrap_or_default();
+        let resources = doc.dict_get(d, b"Resources").as_dict_arc();
+        let mut names: Vec<Option<String>> = vec![None; 256];
+        let enc = doc.dict_get(d, b"Encoding");
+        if let Some(ed) = enc.as_dict() {
+            if let Some(a) = doc.dict_get(ed, b"Differences").as_array() {
+                let mut code = 0i64;
+                for item in a {
+                    match doc.resolve(item) {
+                        Object::Int(c) => code = c,
+                        Object::Name(n) => {
+                            if (0..256).contains(&code) {
+                                names[code as usize] = Some(String::from_utf8_lossy(n.as_bytes()).into_owned());
+                            }
+                            code += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut widths = vec![0f32; 256];
+        let first = doc.dict_get_int(d, b"FirstChar").unwrap_or(0).clamp(0, 255) as usize;
+        if let Some(w) = doc.dict_get(d, b"Widths").as_array() {
+            for (i, v) in w.iter().enumerate() {
+                if first + i < 256 {
+                    // Type 3 widths are in glyph space; convert to 1/1000 em.
+                    widths[first + i] = doc.resolve(v).as_f32().unwrap_or(0.0) * matrix.a * 1000.0;
+                }
+            }
+        }
+        let to_unicode = load_to_unicode(doc, d);
+        Some(PdfFont {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            name: name_of(doc, d, b"Name").unwrap_or_else(|| "Type3".into()),
+            kind: FontKind::Type3,
+            program: None,
+            embedded: true,
+            matrix,
+            wmode: 0,
+            flags: 0,
+            code_to_gid: (0..256).collect(),
+            widths,
+            names: names.clone(),
+            cid: None,
+            to_unicode,
+            type3: Some(Type3Font { char_procs, resources, matrix, names }),
+            outlines: Mutex::new(Default::default()),
+            hscale: vec![1.0; 256],
+        })
+    }
+
+    fn load_type0(doc: &Document, d: &Dict) -> Option<PdfFont> {
+        let base = name_of(doc, d, b"BaseFont").unwrap_or_default();
+        let enc = doc.dict_get(d, b"Encoding");
+        let cmap: Arc<CMap> = match &enc {
+            Object::Name(n) => match n.as_bytes() {
+                b"Identity-H" => Arc::new(CMap::identity(true, false)),
+                b"Identity-V" => Arc::new(CMap::identity(true, true)),
+                other => load_system_cmap(&String::from_utf8_lossy(other)).unwrap_or_else(|| Arc::new(CMap::identity(true, other.ends_with(b"-V")))),
+            },
+            Object::Stream(s) => {
+                let data = doc.decode_stream(s).unwrap_or_default();
+                match CMap::parse(&data, &|n| load_system_cmap(n)) {
+                    Ok(c) => Arc::new(c),
+                    Err(_) => Arc::new(CMap::identity(true, false)),
+                }
+            }
+            _ => Arc::new(CMap::identity(true, false)),
+        };
+        let wmode = cmap.wmode();
+        let desc = doc.dict_get(d, b"DescendantFonts");
+        let df = desc.as_array().and_then(|a| a.first()).map(|o| doc.resolve(o)).or_else(|| Some(desc.clone()))?;
+        let df = df.as_dict()?.clone();
+        let fd = Self::descriptor(doc, &df);
+        let flags = fd.as_ref().and_then(|f| doc.dict_get_int(f, b"Flags")).unwrap_or(0) as u32;
+        let embedded_prog = load_embedded(doc, fd.as_deref());
+        let embedded = embedded_prog.is_some();
+        let (program, via_unicode) = match embedded_prog {
+            Some(p) => (Some(Arc::new(p)), false),
+            None => {
+                // Latin-ish CID fonts often map well to the standard substitutes.
+                (fontsub::load_unicode_fallback(), true)
+            }
+        };
+        let cid_to_gid = match doc.dict_get(&df, b"CIDToGIDMap") {
+            Object::Stream(s) => doc.decode_stream(&s).ok().map(|v| v.chunks(2).map(|c| ((c[0] as u16) << 8) | *c.get(1).unwrap_or(&0) as u16).collect()),
+            _ => None,
+        };
+        // Widths.
+        let dw = doc.dict_get_f32(&df, b"DW").unwrap_or(1000.0);
+        let mut ranges = Vec::new();
+        if let Some(w) = doc.dict_get(&df, b"W").as_array() {
+            let mut i = 0;
+            while i < w.len() {
+                let c1 = doc.resolve(&w[i]).as_int().unwrap_or(0).max(0) as u32;
+                match w.get(i + 1).map(|o| doc.resolve(o)) {
+                    Some(Object::Array(list)) => {
+                        let v: Vec<f32> = list.iter().map(|x| doc.resolve(x).as_f32().unwrap_or(0.0)).collect();
+                        let n = v.len() as u32;
+                        if n > 0 {
+                            ranges.push((c1, c1 + n - 1, WidthSpec::List(v)));
+                        }
+                        i += 2;
+                    }
+                    Some(o) => {
+                        let c2 = o.as_int().unwrap_or(0).max(0) as u32;
+                        let wv = w.get(i + 2).map(|x| doc.resolve(x).as_f32().unwrap_or(0.0)).unwrap_or(0.0);
+                        ranges.push((c1, c2.max(c1), WidthSpec::Const(wv)));
+                        i += 3;
+                    }
+                    None => break,
+                }
+            }
+        }
+        ranges.sort_by_key(|r| r.0);
+        let dw2 = doc.dict_get(&df, b"DW2").to_f32_array::<2>().map(|a| (a[0], a[1])).unwrap_or((880.0, -1000.0));
+        let mut vranges = Vec::new();
+        if let Some(w) = doc.dict_get(&df, b"W2").as_array() {
+            let mut i = 0;
+            while i < w.len() {
+                let c1 = doc.resolve(&w[i]).as_int().unwrap_or(0).max(0) as u32;
+                match w.get(i + 1).map(|o| doc.resolve(o)) {
+                    Some(Object::Array(list)) => {
+                        let v: Vec<f32> = list.iter().map(|x| doc.resolve(x).as_f32().unwrap_or(0.0)).collect();
+                        let t: Vec<(f32, f32, f32)> = v.chunks(3).filter(|c| c.len() == 3).map(|c| (c[0], c[1], c[2])).collect();
+                        let n = t.len() as u32;
+                        if n > 0 {
+                            vranges.push((c1, c1 + n - 1, VSpec::List(t)));
+                        }
+                        i += 2;
+                    }
+                    Some(o) => {
+                        let c2 = o.as_int().unwrap_or(0).max(0) as u32;
+                        let g = |k: usize| w.get(i + k).map(|x| doc.resolve(x).as_f32().unwrap_or(0.0)).unwrap_or(0.0);
+                        vranges.push((c1, c2.max(c1), VSpec::Const(g(2), g(3), g(4))));
+                        i += 5;
+                    }
+                    None => break,
+                }
+            }
+        }
+        vranges.sort_by_key(|r| r.0);
+        let to_unicode = load_to_unicode(doc, d);
+        let matrix = program.as_ref().map(|p| p.matrix()).unwrap_or(Matrix::scale(0.001, 0.001));
+        let stripped = match base.find('+') {
+            Some(6) => base[7..].to_string(),
+            _ => base,
+        };
+        Some(PdfFont {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            name: stripped,
+            kind: FontKind::Type0,
+            program,
+            embedded,
+            matrix,
+            wmode,
+            flags,
+            code_to_gid: Vec::new(),
+            widths: Vec::new(),
+            names: Vec::new(),
+            cid: Some(CidInfo { cmap, cid_to_gid, widths: CidWidths { dw, ranges, dw2, vranges }, via_unicode }),
+            to_unicode,
+            type3: None,
+            outlines: Mutex::new(Default::default()),
+            hscale: Vec::new(),
+        })
+    }
+
+    // -----------------------------------------------------------------
+    // Queries
+
+    pub fn is_type3(&self) -> bool {
+        self.kind == FontKind::Type3
+    }
+
+    /// Splits the next character code off `bytes`: (code, byte length).
+    #[inline]
+    pub fn next_code(&self, bytes: &[u8]) -> (u32, usize) {
+        match &self.cid {
+            Some(c) => {
+                let (code, n) = c.cmap.next_code(bytes);
+                (code, n.max(1))
+            }
+            None => (bytes[0] as u32, 1),
+        }
+    }
+
+    fn cid_of(&self, code: u32, len: usize) -> u32 {
+        match &self.cid {
+            Some(c) => c.cmap.code_to_cid(code, len).unwrap_or(0),
+            None => code,
+        }
+    }
+
+    /// Glyph index for a character code.
+    pub fn gid(&self, code: u32, len: usize) -> u32 {
+        match &self.cid {
+            None => *self.code_to_gid.get(code as usize).unwrap_or(&0),
+            Some(c) => {
+                let cid = self.cid_of(code, len);
+                if c.via_unicode {
+                    if let (Some(p), Some(u)) = (&self.program, self.unicode(code, len)) {
+                        if let Some(ch) = u.chars().next() {
+                            return p.lookup_unicode(ch as u32).unwrap_or(0);
+                        }
+                    }
+                    return 0;
+                }
+                if let Some(map) = &c.cid_to_gid {
+                    return *map.get(cid as usize).unwrap_or(&0) as u32;
+                }
+                if let Some(cff) = self.program.as_deref().and_then(|p| p.is_cid_cff()) {
+                    return cff.gid_for_cid(cid.min(65535) as u16).unwrap_or(0) as u32;
+                }
+                cid
+            }
+        }
+    }
+
+    /// Horizontal advance (or vertical displacement for wmode 1) in em units.
+    pub fn advance(&self, code: u32, len: usize) -> f32 {
+        match &self.cid {
+            None => self.widths.get(code as usize).copied().unwrap_or(0.0) / 1000.0,
+            Some(c) => {
+                let cid = self.cid_of(code, len);
+                if self.wmode == 1 {
+                    return self.vmetrics(c, cid).0 / 1000.0;
+                }
+                cid_width(&c.widths, cid) / 1000.0
+            }
+        }
+    }
+
+    /// Vertical metrics for wmode 1: (w1y, vx, vy) in 1/1000 em.
+    fn vmetrics(&self, c: &CidInfo, cid: u32) -> (f32, f32, f32) {
+        let w0 = cid_width(&c.widths, cid);
+        for (lo, hi, spec) in &c.widths.vranges {
+            if cid >= *lo && cid <= *hi {
+                return match spec {
+                    VSpec::Const(w1, vx, vy) => (*w1, *vx, *vy),
+                    VSpec::List(v) => v.get((cid - lo) as usize).copied().unwrap_or((c.widths.dw2.1, w0 / 2.0, c.widths.dw2.0)),
+                };
+            }
+        }
+        (c.widths.dw2.1, w0 / 2.0, c.widths.dw2.0)
+    }
+
+    /// Glyph origin displacement for vertical writing (em units).
+    pub fn vertical_origin(&self, code: u32, len: usize) -> (f32, f32) {
+        match &self.cid {
+            Some(c) if self.wmode == 1 => {
+                let cid = self.cid_of(code, len);
+                let (_, vx, vy) = self.vmetrics(c, cid);
+                (vx / 1000.0, vy / 1000.0)
+            }
+            _ => (0.0, 0.0),
+        }
+    }
+
+    pub fn hscale(&self, code: u32) -> f32 {
+        self.hscale.get(code as usize).copied().unwrap_or(1.0)
+    }
+
+    /// True if word spacing applies (single-byte code 32).
+    #[inline]
+    pub fn is_word_space(&self, code: u32, len: usize) -> bool {
+        code == 32 && len == 1
+    }
+
+    /// Unicode text for a character code.
+    pub fn unicode(&self, code: u32, len: usize) -> Option<String> {
+        if let Some(tu) = &self.to_unicode {
+            if let Some(s) = tu.code_to_unicode(code, len) {
+                return Some(s);
+            }
+        }
+        match &self.cid {
+            None => {
+                if let Some(n) = self.names.get(code as usize).and_then(|n| n.as_deref()) {
+                    if self.name.to_ascii_lowercase().contains("dingbats") {
+                        if let Some(c) = glyphlist::zapf_name_to_unicode(n) {
+                            return Some(c.to_string());
+                        }
+                    }
+                    if let Some(u) = glyphlist::name_to_unicode(n) {
+                        return Some(u);
+                    }
+                }
+                if (32..127).contains(&code) {
+                    return char::from_u32(code).map(|c| c.to_string());
+                }
+                None
+            }
+            Some(c) => {
+                // Unicode-based CMaps (UniXXX-UCS2/UTF16) map codes to Unicode directly.
+                let n = c.cmap.name();
+                if n.contains("UCS2") || n.contains("UTF16") {
+                    return char::from_u32(code).map(|c| c.to_string());
+                }
+                None
+            }
+        }
+    }
+
+    /// Glyph outline in em units (cached).
+    pub fn outline(&self, gid: u32) -> Option<Arc<Path>> {
+        if let Some(p) = self.outlines.lock().unwrap().get(&gid) {
+            return p.clone();
+        }
+        let p = self.program.as_ref().and_then(|prog| {
+            let mut path = Path::new();
+            if prog.glyph_outline(gid, &mut path) && !path.is_empty() {
+                path.transform(&self.matrix);
+                Some(Arc::new(path))
+            } else {
+                None
+            }
+        });
+        self.outlines.lock().unwrap().insert(gid, p.clone());
+        p
+    }
+}
+
+fn cid_width(w: &CidWidths, cid: u32) -> f32 {
+    // Binary search for the last range starting <= cid.
+    let idx = w.ranges.partition_point(|r| r.0 <= cid);
+    for r in w.ranges[..idx].iter().rev().take(4) {
+        if cid >= r.0 && cid <= r.1 {
+            return match &r.2 {
+                WidthSpec::Const(v) => *v,
+                WidthSpec::List(l) => l.get((cid - r.0) as usize).copied().unwrap_or(w.dw),
+            };
+        }
+    }
+    w.dw
+}
+
+fn load_to_unicode(doc: &Document, d: &Dict) -> Option<Arc<CMap>> {
+    match doc.dict_get(d, b"ToUnicode") {
+        Object::Stream(s) => {
+            let data = doc.decode_stream(&s).ok()?;
+            CMap::parse(&data, &|n| load_system_cmap(n)).ok().map(Arc::new)
+        }
+        Object::Name(n) => load_system_cmap(&String::from_utf8_lossy(n.as_bytes())),
+        _ => None,
+    }
+}
