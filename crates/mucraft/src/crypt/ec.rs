@@ -3,6 +3,7 @@
 //! verification and creation (deterministic nonces, RFC 6979).
 
 use super::bigint::BigUint;
+use super::ct::{Fe, Field};
 use super::hash::{hmac, HashAlg};
 use std::sync::OnceLock;
 
@@ -177,7 +178,8 @@ impl Curve {
         Jac { x: x3, y: y3, z: z3 }
     }
 
-    /// k·P (double-and-add).
+    /// k·P (double-and-add; variable time, for tests).
+    #[cfg(test)]
     fn scalar_mul(&self, k: &BigUint, p: &Jac) -> Jac {
         let mut r = Self::infinity();
         for i in (0..k.bits()).rev() {
@@ -242,10 +244,86 @@ impl Curve {
         v
     }
 
-    /// The public point d·G.
+    /// The public point d·G (constant time in d).
     pub fn public_key(&self, d: &BigUint) -> Option<(BigUint, BigUint)> {
-        let g = self.lift(&self.g.0, &self.g.1);
-        self.affine(&self.scalar_mul(d, &g))
+        self.mul_base_ct(d)
+    }
+
+    /// Complete projective addition for a = -3 (Renes, Costello, Batina
+    /// 2016, algorithm 4): no exceptional cases, so doubling uses it too.
+    fn add_complete(f: &Field, b: &[u32], p: &[Fe; 3], q: &[Fe; 3]) -> [Fe; 3] {
+        let (x1, y1, z1) = (&p[0], &p[1], &p[2]);
+        let (x2, y2, z2) = (&q[0], &q[1], &q[2]);
+        let mut t0 = f.mul(x1, x2);
+        let mut t1 = f.mul(y1, y2);
+        let mut t2 = f.mul(z1, z2);
+        let mut t3 = f.add(x1, y1);
+        let mut t4 = f.add(x2, y2);
+        t3 = f.mul(&t3, &t4);
+        t4 = f.add(&t0, &t1);
+        t3 = f.sub(&t3, &t4);
+        t4 = f.add(y1, z1);
+        let mut x3 = f.add(y2, z2);
+        t4 = f.mul(&t4, &x3);
+        x3 = f.add(&t1, &t2);
+        t4 = f.sub(&t4, &x3);
+        x3 = f.add(x1, z1);
+        let mut y3 = f.add(x2, z2);
+        x3 = f.mul(&x3, &y3);
+        y3 = f.add(&t0, &t2);
+        y3 = f.sub(&x3, &y3);
+        let mut z3 = f.mul(b, &t2);
+        x3 = f.sub(&y3, &z3);
+        z3 = f.add(&x3, &x3);
+        x3 = f.add(&x3, &z3);
+        z3 = f.sub(&t1, &x3);
+        x3 = f.add(&t1, &x3);
+        y3 = f.mul(b, &y3);
+        t1 = f.add(&t2, &t2);
+        t2 = f.add(&t1, &t2);
+        y3 = f.sub(&y3, &t2);
+        y3 = f.sub(&y3, &t0);
+        t1 = f.add(&y3, &y3);
+        y3 = f.add(&t1, &y3);
+        t1 = f.add(&t0, &t0);
+        t0 = f.add(&t1, &t0);
+        t0 = f.sub(&t0, &t2);
+        t1 = f.mul(&t4, &y3);
+        t2 = f.mul(&t0, &y3);
+        y3 = f.mul(&x3, &z3);
+        y3 = f.add(&y3, &t2);
+        x3 = f.mul(&t3, &x3);
+        x3 = f.sub(&x3, &t1);
+        z3 = f.mul(&t4, &z3);
+        t1 = f.mul(&t3, &t0);
+        z3 = f.add(&z3, &t1);
+        [x3, y3, z3]
+    }
+
+    /// k·G with a Montgomery ladder over complete formulas: the same
+    /// sequence of field operations for every scalar of the curve's size.
+    pub fn mul_base_ct(&self, k: &BigUint) -> Option<(BigUint, BigUint)> {
+        let f = Field::new(&self.p);
+        let b = f.from_big(&self.b);
+        let mut r0 = [f.zero(), f.one(), f.zero()];
+        let mut r1 = [f.from_big(&self.g.0), f.from_big(&self.g.1), f.one()];
+        let bits = self.n.bits();
+        for i in (0..bits).rev() {
+            let bit = k.bit(i) as u32;
+            for c in 0..3 {
+                Field::cswap(&mut r0[c], &mut r1[c], bit);
+            }
+            r1 = Self::add_complete(&f, &b, &r0, &r1);
+            r0 = Self::add_complete(&f, &b, &r0, &r0);
+            for c in 0..3 {
+                Field::cswap(&mut r0[c], &mut r1[c], bit);
+            }
+        }
+        if f.is_zero(&r0[2]) {
+            return None;
+        }
+        let zi = f.inv(&r0[2]);
+        Some((f.to_big(&f.mul(&r0[0], &zi)), f.to_big(&f.mul(&r0[1], &zi))))
     }
 
     /// The digest as an integer, truncated to the bit length of n.
@@ -277,19 +355,22 @@ impl Curve {
     }
 
     /// Signs a digest with private key `d`, nonce from RFC 6979 using `alg`.
+    /// The nonce and key only meet constant-time arithmetic.
     pub fn sign(&self, d: &BigUint, digest: &[u8], alg: HashAlg) -> Option<(BigUint, BigUint)> {
         let e = self.hash_int(digest).rem(&self.n);
+        let fnn = Field::new(&self.n);
+        let fd = fnn.from_big(d);
+        let fe = fnn.from_big(&e);
         let mut gen = Rfc6979::new(self, d, digest, alg);
         for _ in 0..64 {
             let k = gen.next();
-            let g = self.lift(&self.g.0, &self.g.1);
-            let (x, _) = self.affine(&self.scalar_mul(&k, &g))?;
+            let (x, _) = self.mul_base_ct(&k)?;
             let r = x.rem(&self.n);
             if r.is_zero() {
                 continue;
             }
-            let kinv = k.modinv_prime(&self.n);
-            let s = kinv.mod_mul(&e.mod_add(&r.mod_mul(d, &self.n), &self.n), &self.n);
+            let kinv = fnn.inv(&fnn.from_big(&k));
+            let s = fnn.to_big(&fnn.mul(&kinv, &fnn.add(&fe, &fnn.mul(&fnn.from_big(&r), &fd))));
             if s.is_zero() {
                 continue;
             }
@@ -374,6 +455,17 @@ mod tests {
         assert_eq!(s, h("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"));
         assert!(c.verify(&(ux.clone(), uy.clone()), &digest, &r, &s));
         assert!(!c.verify(&(ux, uy), &super::super::sha256(b"samplf"), &r, &s));
+    }
+
+    #[test]
+    fn constant_time_ladder_matches() {
+        for c in [p256(), p384(), p521()] {
+            let g = c.lift(&c.g.0, &c.g.1);
+            for k in [BigUint::from_u64(1), BigUint::from_u64(2), BigUint::from_u64(0xdead_beef), c.n.sub(&BigUint::from_u64(1)), h("123456789abcdef0123456789abcdef")] {
+                assert_eq!(c.mul_base_ct(&k), c.affine(&c.scalar_mul(&k, &g)), "{} k={k:?}", c.name);
+            }
+            assert_eq!(c.mul_base_ct(&c.n), None);
+        }
     }
 
     #[test]

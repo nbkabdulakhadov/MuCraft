@@ -6,6 +6,7 @@ pub mod aes;
 pub mod asn1;
 pub mod bigint;
 pub mod cms;
+pub mod ct;
 pub mod des;
 pub mod ec;
 pub mod ed25519;

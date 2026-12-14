@@ -109,17 +109,34 @@ impl RsaPrivateKey {
         self.n.bits().div_ceil(8)
     }
 
-    /// m^d mod n (CRT when the primes are known).
+    /// m^d mod n. With the primes known: CRT, with the message blinded by
+    /// a random r^e and all secret-dependent arithmetic in constant time.
     pub fn private_op(&self, m: &BigUint) -> BigUint {
+        use super::ct::Field;
         if self.p.is_zero() || self.q.is_zero() {
-            return m.modpow(&self.d, &self.n);
+            let f = Field::new(&self.n);
+            return f.to_big(&f.pow(&f.from_big(&m.rem(&self.n)), &self.d, self.n.bits()));
         }
-        // CRT: s = m2 + q·(qinv·(m1 - m2) mod p).
-        let m1 = m.modpow(&self.dp, &self.p);
-        let m2 = m.modpow(&self.dq, &self.q);
-        let diff = m1.mod_sub(&m2.rem(&self.p), &self.p);
-        let hh = self.qinv.mod_mul(&diff, &self.p);
-        m2.add(&hh.mul(&self.q))
+        let (fp, fq, fnn) = (Field::new(&self.p), Field::new(&self.q), Field::new(&self.n));
+        // Blinding factor r, its inverse from the CRT of Fermat inverses.
+        let k = self.size();
+        let r = loop {
+            let r = BigUint::from_be(&super::random_bytes(k)).rem(&self.n);
+            if !r.is_zero() && !r.rem(&self.p).is_zero() && !r.rem(&self.q).is_zero() {
+                break r;
+            }
+        };
+        let rp = r.rem(&self.p).modinv_prime(&self.p);
+        let rq = r.rem(&self.q).modinv_prime(&self.q);
+        let rinv = rq.add(&self.q.mul(&self.qinv.mod_mul(&rp.mod_sub(&rq.rem(&self.p), &self.p), &self.p)));
+        let mb = m.mod_mul(&r.modpow(&self.e, &self.n), &self.n);
+        let m1 = fp.pow(&fp.from_big(&mb.rem(&self.p)), &self.dp, self.p.bits());
+        let m2 = fq.to_big(&fq.pow(&fq.from_big(&mb.rem(&self.q)), &self.dq, self.q.bits()));
+        let m2p = if self.q.bits() <= 32 * self.p.bits().div_ceil(32) { fp.from_big(&m2) } else { fp.from_big(&m2.rem(&self.p)) };
+        let h = fp.to_big(&fp.mul(&fp.from_big(&self.qinv), &fp.sub(&m1, &m2p)));
+        // s' = m2 + q·h, then unblind.
+        let sb = fnn.add(&fnn.from_big(&m2), &fnn.mul(&fnn.from_big(&self.q), &fnn.from_big(&h)));
+        fnn.to_big(&fnn.mul(&sb, &fnn.from_big(&rinv)))
     }
 
     /// RSASSA-PKCS1-v1_5 signature of a precomputed digest.

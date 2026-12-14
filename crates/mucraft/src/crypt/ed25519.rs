@@ -2,6 +2,7 @@
 //! on the twisted Edwards curve over GF(2^255 - 19), extended coordinates.
 
 use super::bigint::BigUint;
+use super::ct::{Fe, Field};
 use super::sha512;
 use std::sync::OnceLock;
 
@@ -84,7 +85,7 @@ fn add(a: &Point, b: &Point) -> Point {
 
 fn scalar_mul(k: &BigUint, pt: &Point) -> Point {
     let one = BigUint::from_u64(1);
-    // Montgomery ladder: the same operations for every bit.
+    // Montgomery ladder: the same operations for every bit (public data).
     let mut r0 = Point { x: BigUint::zero(), y: one.clone(), z: one, t: BigUint::zero() };
     let mut r1 = pt.clone();
     for i in (0..256).rev() {
@@ -97,6 +98,56 @@ fn scalar_mul(k: &BigUint, pt: &Point) -> Point {
         }
     }
     r0
+}
+
+/// k·B for a secret scalar: ladder over the unified (complete) extended
+/// coordinates formula in constant-time field arithmetic; returns the
+/// encoded point.
+fn mul_base_ct(k: &BigUint) -> [u8; 32] {
+    let c = c();
+    let f = Field::new(&c.p);
+    let d2 = f.from_big(&c.d2);
+    let add = |a: &[Fe; 4], b: &[Fe; 4]| -> [Fe; 4] {
+        let aa = f.mul(&f.sub(&a[1], &a[0]), &f.sub(&b[1], &b[0]));
+        let bb = f.mul(&f.add(&a[1], &a[0]), &f.add(&b[1], &b[0]));
+        let cc = f.mul(&f.mul(&a[3], &d2), &b[3]);
+        let dd = f.mul(&a[2], &f.add(&b[2], &b[2]));
+        let e = f.sub(&bb, &aa);
+        let ff = f.sub(&dd, &cc);
+        let g = f.add(&dd, &cc);
+        let h = f.add(&bb, &aa);
+        [f.mul(&e, &ff), f.mul(&g, &h), f.mul(&ff, &g), f.mul(&e, &h)]
+    };
+    // [X, Y, Z, T]
+    let mut r0 = [f.zero(), f.one(), f.one(), f.zero()];
+    let mut r1 = [f.from_big(&c.base.x), f.from_big(&c.base.y), f.one(), f.from_big(&c.base.t)];
+    for i in (0..256).rev() {
+        let bit = k.bit(i) as u32;
+        for j in 0..4 {
+            Field::cswap(&mut r0[j], &mut r1[j], bit);
+        }
+        r1 = add(&r0, &r1);
+        r0 = add(&r0, &r0);
+        for j in 0..4 {
+            Field::cswap(&mut r0[j], &mut r1[j], bit);
+        }
+    }
+    let zi = f.inv(&r0[2]);
+    let x = f.to_big(&f.mul(&r0[0], &zi));
+    let y = f.to_big(&f.mul(&r0[1], &zi));
+    let mut out = le(&y);
+    if x.is_odd() {
+        out[31] |= 0x80;
+    }
+    out
+}
+
+/// A 64-byte little-endian hash reduced modulo L in constant time.
+fn reduce_l(f: &Field, h: &[u8]) -> Fe {
+    let lo = from_le(&h[..32]);
+    let hi = from_le(&h[32..64]);
+    let c256 = f.from_big(&BigUint::from_u64(1).shl(256).rem(&c().l));
+    f.add(&f.mul(&f.from_big(&hi), &c256), &f.from_big(&lo))
 }
 
 fn encode(pt: &Point) -> [u8; 32] {
@@ -145,24 +196,25 @@ fn expand(seed: &[u8; 32]) -> (BigUint, [u8; 32]) {
 /// The public key of a 32-byte private seed.
 pub fn public_key(seed: &[u8; 32]) -> [u8; 32] {
     let (a, _) = expand(seed);
-    encode(&scalar_mul(&a, &c().base))
+    mul_base_ct(&a)
 }
 
 pub fn sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
     let c = c();
+    let fl = Field::new(&c.l);
     let (a, prefix) = expand(seed);
-    let pk = encode(&scalar_mul(&a, &c.base));
+    let pk = mul_base_ct(&a);
     let mut h = super::Sha512::new();
     h.update(&prefix);
     h.update(msg);
-    let r = from_le(&h.finalize()).rem(&c.l);
-    let rp = encode(&scalar_mul(&r, &c.base));
+    let r = reduce_l(&fl, &h.finalize());
+    let rp = mul_base_ct(&fl.to_big(&r));
     let mut h = super::Sha512::new();
     h.update(&rp);
     h.update(&pk);
     h.update(msg);
-    let k = from_le(&h.finalize()).rem(&c.l);
-    let s = r.add(&k.mod_mul(&a.rem(&c.l), &c.l)).rem(&c.l);
+    let k = reduce_l(&fl, &h.finalize());
+    let s = fl.to_big(&fl.add(&r, &fl.mul(&k, &fl.from_big(&a))));
     let mut out = [0u8; 64];
     out[..32].copy_from_slice(&rp);
     out[32..].copy_from_slice(&le(&s));
