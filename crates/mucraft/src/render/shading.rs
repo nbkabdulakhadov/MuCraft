@@ -38,6 +38,11 @@ pub struct Shading {
 }
 
 impl Shading {
+    /// A gradient shading defined directly by a colour table (used by SVG/XPS).
+    pub fn from_lut(kind: ShadeKind, lut: Vec<[u8; 3]>) -> Shading {
+        Shading { kind, cs: Arc::new(ColorSpace::Rgb), func: None, domain: (0.0, 1.0), bbox: None, background: None, lut, ncomp: 3 }
+    }
+
     pub fn load(doc: &Document, o: &Object, res: Option<&Dict>) -> Option<Arc<Shading>> {
         let obj = doc.resolve(o);
         let d = obj.as_dict()?;

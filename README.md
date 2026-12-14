@@ -48,6 +48,7 @@ The library has **no dependencies** beyond `std`.
 
 **Other document formats**
 - `AnyDocument` opens files by content and renders them through the same device model as PDF; the CLI's `info`, `draw`, `text` and `bench` accept them directly.
+- SVG: shapes, path data with arcs, transforms, presentation attributes and simple CSS (`<style>`, `style=`), linear/radial gradients (units, transforms, href'd stops), `use`/`defs`/`symbol`, clip paths, group opacity, dashed strokes, text with system fonts, and data-URI images.
 - Images as documents: JPEG, PNG (all colour types, bit depths, Adam7, transparency), JPEG 2000, JBIG2. Comic-book archives (CBZ/ZIP of images, natural page order). Own ZIP reader (stored/deflate, ZIP64).
 
 **Writing and editing**
@@ -147,7 +148,7 @@ A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousand
 
 ## Not yet implemented
 
-- Other document formats MuPDF supports: XPS, EPUB/FB2/HTML, SVG (in progress), TIFF/GIF/BMP images.
+- Other document formats MuPDF supports: XPS and EPUB (in progress), FB2/HTML, TIFF/GIF/BMP images; SVG masks, filters, patterns and markers.
 - Incremental saving (needed to keep existing signatures valid), linearization and object-stream output.
 - Full JavaScript (regular expressions, Date, the complete Acrobat API); creating signatures, ECDSA verification and certificate-chain trust validation; redaction.
 - Overprint simulation, output intents, and exact non-isolated/knockout group semantics.
