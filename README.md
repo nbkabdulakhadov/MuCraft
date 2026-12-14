@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.png" alt="MuCraft logo" width="240"></p>
+
 # MuCraft
 
 A fast PDF parsing, rendering and text-extraction library and command-line tool, written in Rust and licensed under **MIT**.

@@ -10,3 +10,4 @@
 *.png
 *.ppm
 *.pam
+!/assets/*.png
