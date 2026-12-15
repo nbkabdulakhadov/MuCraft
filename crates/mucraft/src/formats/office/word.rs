@@ -908,13 +908,17 @@ fn section_props(s: &mut String, x: &Section) {
             }
         }
     }
-    let m = x.margin.map(tw);
+    // Broken files may leave no room for text.
+    let (w, h) = (x.width.max(72.0), x.height.max(72.0));
+    let fit = |a: f32, b: f32, size: f32| if a + b > size - 36.0 { (size - 36.0) / (a + b) } else { 1.0 };
+    let (kx, ky) = (fit(x.margin[1], x.margin[3], w), fit(x.margin[0].abs(), x.margin[2].abs(), h));
+    let m = [x.margin[0] * ky, x.margin[1] * kx, x.margin[2] * ky, x.margin[3] * kx].map(tw);
     let _ = write!(
         s,
         "<type val=\"{}\"/><pgSz w=\"{}\" h=\"{}\"/><pgMar top=\"{}\" right=\"{}\" bottom=\"{}\" left=\"{}\" header=\"{}\" footer=\"{}\"/><pgNumType fmt=\"{}\"",
         x.start,
-        tw(x.width),
-        tw(x.height),
+        tw(w),
+        tw(h),
         m[0],
         m[1],
         m[2],

@@ -370,7 +370,8 @@ impl<'a> Filler<'a> {
         self.x0 = s.margin[3] + x;
         self.x1 = self.x0 + w;
         self.y = p.col_top;
-        self.bottom = s.size.1 - s.margin[2];
+        // Headers as high as the page leave some room all the same.
+        self.bottom = (s.size.1 - s.margin[2]).max(s.margin[0] + 36.0);
         self.area = Area { page: s.size, margin: s.margin, column: (self.x0, self.x1) };
         self.empty = true;
         self.prev = None;
@@ -617,14 +618,16 @@ impl<'a> Filler<'a> {
         self.y += edge(top_edge);
         let mut from = 0;
         let mut first = true;
+        // The next of the lines made beforehand, while those are in step.
+        let mut made = Some(0);
         loop {
             // The lines made beforehand serve unless something is in the way.
             let own: Vec<Line>;
             let clear = self.holes.iter().all(|h| h.r.y1 <= self.y);
             let width = self.x1 - self.x0;
-            let ready = clear && from == 0 && (width - p.width).abs() < 0.01;
+            let ready = clear && made.is_some() && (width - p.width).abs() < 0.01;
             let lines: &[Line] = if ready {
-                &p.lines
+                &p.lines[made.unwrap_or(0).min(p.lines.len())..]
             } else {
                 let top = self.y;
                 own = p.shaped.lines_from(&p.ls, from, &mut |y, h| self.edges(top + y, h));
@@ -667,6 +670,7 @@ impl<'a> Filler<'a> {
             if k > 0 {
                 first = false;
                 from = lines[k - 1].end;
+                made = if ready { made.map(|m| m + k) } else { p.lines.iter().position(|l| l.end == from).map(|i| i + 1) };
             }
             if k == n {
                 break;

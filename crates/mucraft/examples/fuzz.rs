@@ -99,6 +99,10 @@ fn main() {
         }
         let ext = f.rsplit('.').next().unwrap_or("").to_string();
         let ext = ext.as_str();
+        // What runs out of memory or time is the file left here.
+        if let Ok(to) = std::env::var("FUZZ_LAST") {
+            std::fs::write(format!("{to}.{ext}"), &d).unwrap();
+        }
         let r = panic::catch_unwind(|| {
             if ext != "pdf" {
                 let t = std::time::Instant::now();
