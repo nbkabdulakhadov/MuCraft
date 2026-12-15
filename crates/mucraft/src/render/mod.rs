@@ -270,6 +270,41 @@ mod tests {
         assert!(p[0] < 100 && p[2] > 150, "{p:?}");
     }
 
+    /// Calibrated colours go through their matrix and white point.
+    #[test]
+    fn calibrated_colours() {
+        // The same as sRGB, then with red and green changed over.
+        let srgb = "0.4124 0.2126 0.0193 0.3576 0.7152 0.1192 0.1805 0.0722 0.9505";
+        let turned = "0.3576 0.7152 0.1192 0.4124 0.2126 0.0193 0.1805 0.0722 0.9505";
+        for (m, want) in [(srgb, [255, 0, 0]), (turned, [0, 255, 0])] {
+            let res = format!("<< /ColorSpace << /DefaultRGB [/CalRGB << /WhitePoint [0.9505 1 1.089] /Gamma [2.2 2.2 2.2] /Matrix [{m}] >>] >> >>");
+            let p = px(&pdf(&res, "1 0 0 rg 0 0 100 100 re f", &[]), RenderOptions::default(), 50, 50);
+            assert!((0..3).all(|i| (p[i] as i32 - want[i]).abs() < 12), "{p:?} {want:?}");
+        }
+    }
+
+    /// `B` paints the fill and the stroke as one object.
+    #[test]
+    fn fill_and_stroke_are_one() {
+        let res = "<< /ExtGState << /H << /ca 0.5 /CA 0.5 >> >> >>";
+        let d = pdf(res, "/H gs 1 0 0 rg 0 0 1 RG 20 w 30 30 40 40 re B", &[]);
+        let o = RenderOptions::default();
+        let (inner, outer) = (px(&d, o, 35, 50), px(&d, o, 25, 50));
+        assert_eq!(inner, outer);
+        assert!(outer[2] > 250 && (outer[0] as i32 - 128).abs() < 3, "{outer:?}");
+        assert_eq!(px(&d, o, 50, 50)[2], outer[0]);
+    }
+
+    /// The short name of a key counts in inline images with both.
+    #[test]
+    fn inline_image_keys() {
+        for (a, b) in [("/W 1", "/Width 7"), ("/Width 7", "/W 1")] {
+            let d = pdf("<< >>", &format!("100 0 0 100 0 0 cm BI {a} {b} /H 1 /Height 3 /CS /RGB /ColorSpace /DeviceGray /BPC 8 ID \x01\u{7f}\x01 EI"), &[]);
+            let p = px(&d, RenderOptions::default(), 50, 50);
+            assert_eq!(p, [1, 0x7f, 1]);
+        }
+    }
+
     #[test]
     fn cjk_fallback_without_embedded_font() {
         assert_eq!(fontsub::Cjk::from_ordering("Japan1"), Some(fontsub::Cjk::Japan));

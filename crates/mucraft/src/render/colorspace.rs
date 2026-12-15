@@ -197,8 +197,24 @@ impl ColorSpace {
                 let fam = doc.resolve(a.first()?);
                 let fam = fam.as_name()?;
                 match fam {
-                    b"DeviceGray" | b"G" | b"CalGray" => Some(Self::device(doc, 1, res, depth)),
-                    b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(Self::device(doc, 3, res, depth)),
+                    b"CalGray" | b"CalRGB" => {
+                        let d = a.get(1).map(|x| doc.resolve(x));
+                        let d = d.as_ref().and_then(|x| x.as_dict());
+                        let white = d.and_then(|d| doc.dict_get(d, b"WhitePoint").to_f32_array::<3>()).filter(|w| w.iter().all(|v| *v > 0.0)).unwrap_or([0.9505, 1.0, 1.089]);
+                        if fam == b"CalGray" {
+                            let g = d.and_then(|d| doc.dict_get_f32(d, b"Gamma")).unwrap_or(1.0);
+                            // As good as what devices do.
+                            if (2.0..2.6).contains(&g) {
+                                return Some(Arc::new(ColorSpace::Gray));
+                            }
+                            return Some(Arc::new(ColorSpace::Icc { n: 1, t: IccTransform::calibrated_gray(g)? }));
+                        }
+                        let gamma = d.and_then(|d| doc.dict_get(d, b"Gamma").to_f32_array::<3>()).unwrap_or([1.0; 3]);
+                        let m = d.and_then(|d| doc.dict_get(d, b"Matrix").to_f32_array::<9>()).unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+                        Some(Arc::new(ColorSpace::Icc { n: 3, t: IccTransform::calibrated_rgb(gamma, m, white)? }))
+                    }
+                    b"DeviceGray" | b"G" => Some(Self::device(doc, 1, res, depth)),
+                    b"DeviceRGB" | b"RGB" => Some(Self::device(doc, 3, res, depth)),
                     b"DeviceCMYK" | b"CMYK" => Some(Self::device(doc, 4, res, depth)),
                     b"Lab" => {
                         let d = a.get(1).map(|x| doc.resolve(x));

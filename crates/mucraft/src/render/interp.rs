@@ -498,6 +498,15 @@ impl<'a> Interp<'a> {
         let path = std::mem::take(&mut self.path);
         if self.hidden == 0 && !path.is_empty() {
             let ctm = self.gs.ctm;
+            // With transparency both are one object: a knockout group
+            // (ISO 32000-2, 11.7.4.4).
+            let both = fill.is_some() && stroke && self.atomic();
+            if both {
+                let b = path.transformed_bounds(&ctm);
+                let grow = crate::raster::stroke::reach(&path, &self.gs.stroke, &ctm);
+                let area = Rect::new(b.x0 - grow, b.y0 - grow, b.x1 + grow, b.y1 + grow).intersect(&self.dev.clip_bounds());
+                self.dev.begin_group(area, false, true, BlendMode::Normal, 1.0);
+            }
             if let Some(eo) = fill {
                 if self.gs.fill_pat.is_some() && !self.forced_color {
                     let pat = self.gs.fill_pat.clone().unwrap();
@@ -522,11 +531,20 @@ impl<'a> Interp<'a> {
                     self.dev.stroke_path(&path, &st, &ctm, &ps);
                 }
             }
+            if both {
+                self.dev.end_group();
+            }
         }
         if let Some(eo) = self.clip_pending.take() {
             self.dev.clip_path(&path, eo, &self.gs.ctm);
             self.gs.clip_depth += 1;
         }
+    }
+
+    /// Whether filling and stroking must be put together before they are
+    /// painted: what is below would show twice.
+    fn atomic(&self) -> bool {
+        (self.gs.fill_alpha < 1.0 || self.gs.stroke_alpha < 1.0 || self.gs.blend != BlendMode::Normal) && self.dev.wants_graphics()
     }
 
     /// Paints a pattern over `area` (device space) through the current clip.
@@ -1198,8 +1216,12 @@ impl<'a> Interp<'a> {
             })
         };
         let mut dd = Dict::new();
-        for (k, v) in d.iter() {
+        // Where both names of a key are given the short one counts, so it
+        // comes last.
+        let short = |k: &Name| matches!(k.as_bytes(), b"BPC" | b"CS" | b"D" | b"DP" | b"F" | b"H" | b"IM" | b"I" | b"W" | b"L");
+        for (k, v) in d.iter().filter(|e| !short(&e.0)).chain(d.iter().filter(|e| short(&e.0))) {
             let key: &[u8] = match k.as_bytes() {
+                b"L" => b"Length",
                 b"BPC" => b"BitsPerComponent",
                 b"CS" => b"ColorSpace",
                 b"D" => b"Decode",

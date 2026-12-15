@@ -802,7 +802,7 @@ impl Device for DrawDevice<'_> {
         }
         self.cur_ink = ps.ink;
         let b = path.transformed_bounds(ctm);
-        let grow = (stroke.width * ctm.max_expansion()).max(1.0) * stroke.miter_limit.max(1.0).min(10.0) + 2.0;
+        let grow = crate::raster::stroke::reach(path, stroke, ctm);
         let ko = self.ko_begin(Rect::new(b.x0 - grow, b.y0 - grow, b.x1 + grow, b.y1 + grow));
         self.stroke_path_inner(path, stroke, ctm, ps);
         if ko {
@@ -843,7 +843,7 @@ impl Device for DrawDevice<'_> {
 
     fn clip_stroke_path(&mut self, path: &Path, stroke: &StrokeState, ctm: &Matrix) {
         let b = path.transformed_bounds(ctm);
-        let grow = (stroke.width * ctm.max_expansion()).max(1.0) * stroke.miter_limit.max(1.0).min(10.0) + 2.0;
+        let grow = crate::raster::stroke::reach(path, stroke, ctm);
         let bb = Rect::new(b.x0 - grow, b.y0 - grow, b.x1 + grow, b.y1 + grow).round_out().intersect(&self.clip().scissor);
         self.rast.reset(bb);
         let rast = &mut self.rast;
@@ -1203,7 +1203,7 @@ impl DrawDevice<'_> {
     fn stroke_path_inner(&mut self, path: &Path, stroke: &StrokeState, ctm: &Matrix, ps: &PaintState) {
         let Paint::Solid(rgb) = ps.paint else { return };
         let b = path.transformed_bounds(ctm);
-        let grow = (stroke.width * ctm.max_expansion()).max(1.0) * stroke.miter_limit.max(1.0).min(10.0) + 2.0;
+        let grow = crate::raster::stroke::reach(path, stroke, ctm);
         let bb = Rect::new(b.x0 - grow, b.y0 - grow, b.x1 + grow, b.y1 + grow).round_out().intersect(&self.scissor());
         if bb.is_empty() {
             return;

@@ -459,8 +459,11 @@ fn expand_inline(doc: &Document, d: &Dict, res: Option<&Dict>) -> Dict {
         }
     }
     let mut out = Dict::new();
-    for (k, v) in d.iter() {
+    // Short names count where both are given, so they come last.
+    let short = |k: &Name| k.as_bytes().len() < 4;
+    for (k, v) in d.iter().filter(|e| !short(&e.0)).chain(d.iter().filter(|e| short(&e.0))) {
         let key: &[u8] = match k.as_bytes() {
+            b"L" => b"Length",
             b"BPC" => b"BitsPerComponent",
             b"CS" => b"ColorSpace",
             b"D" => b"Decode",

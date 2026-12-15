@@ -3,7 +3,7 @@
 //! filled with the non-zero rule. Stroking happens in user space so that
 //! non-uniform transforms produce the correct pen shape.
 
-use super::path::{FlatPoint, Path};
+use super::path::{Verb, FlatPoint, Path};
 use crate::geom::{Matrix, Point};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -148,7 +148,9 @@ impl Ctx<'_> {
                 self.flush();
             }
             LineJoin::Miter => {
-                let cos_half = ((1.0 + dot) * 0.5).max(0.0).sqrt();
+                // From the sum of the directions, which stays exact when the
+                // line nearly turns back.
+                let cos_half = 0.5 * (d0.0 + d1.0).hypot(d0.1 + d1.1);
                 if cos_half > 1e-4 && 1.0 / cos_half <= self.miter_limit {
                     let mx = o0.0 + o1.0;
                     let my = o0.1 + o1.1;
@@ -197,28 +199,6 @@ impl Ctx<'_> {
         }
     }
 
-    fn dot_at(&mut self, p: Point, d: (f32, f32)) {
-        match self.cap {
-            LineCap::Butt => {}
-            LineCap::Round => self.circle(p),
-            LineCap::Square => {
-                let hw = self.hw;
-                let (dx, dy) = d;
-                let nx = -dy * hw;
-                let ny = dx * hw;
-                let ex = dx * hw;
-                let ey = dy * hw;
-                self.poly.extend_from_slice(&[
-                    (p.x + nx - ex, p.y + ny - ey),
-                    (p.x + nx + ex, p.y + ny + ey),
-                    (p.x - nx + ex, p.y - ny + ey),
-                    (p.x - nx - ex, p.y - ny - ey),
-                ]);
-                self.flush();
-            }
-        }
-    }
-
     /// Strokes a polyline (already deduplicated).
     fn polyline(&mut self, pts: &[FlatPoint], closed: bool) {
         let n = pts.len();
@@ -226,7 +206,11 @@ impl Ctx<'_> {
             return;
         }
         if n == 1 {
-            self.dot_at(pts[0].p, (1.0, 0.0));
+            // Only round caps show where a line without length is: others
+            // would not know how to turn.
+            if self.cap == LineCap::Round {
+                self.circle(pts[0].p);
+            }
             return;
         }
         let dir = |a: Point, b: Point| -> (f32, f32) {
@@ -306,13 +290,28 @@ pub fn stroke_path(path: &Path, st: &StrokeState, ctm: &Matrix, tol_dev: f32, em
         poly: Vec::with_capacity(32),
         emit,
     };
+    // Long spikes need the true directions of curves at their ends.
+    let exact;
+    let path = if st.join == LineJoin::Miter && st.miter_limit > 10.0 {
+        exact = straight_ends(path);
+        &exact
+    } else {
+        path
+    };
     let dash = normalized_dash(&st.dash);
     let eps = (1e-4 / max_exp).max(1e-7);
     let mut clean: Vec<FlatPoint> = Vec::new();
     let mut piece: Vec<FlatPoint> = Vec::new();
     path.flatten(&Matrix::IDENTITY, tol_user, &mut |pts, closed| {
+        // A point that nothing is drawn from shows nothing.
+        if pts.len() < 2 && !closed {
+            return;
+        }
         dedup(pts, &mut clean, eps);
         let closed_pts = closed && clean.len() > 1;
+        if clean.len() == 1 {
+            return ctx.polyline(&clean, false);
+        }
         match &dash {
             None => ctx.polyline(&clean, closed_pts),
             Some(d) => {
@@ -325,6 +324,60 @@ pub fn stroke_path(path: &Path, st: &StrokeState, ctm: &Matrix, tol_dev: f32, em
             }
         }
     });
+}
+
+/// The path with the ends of its curves drawn as short lines along their
+/// tangents, for the angles between segments.
+fn straight_ends(path: &Path) -> Path {
+    let mut out = Path::new();
+    let mut pts = path.pts.iter().copied();
+    let mut at = Point::new(0.0, 0.0);
+    let toward = |a: Point, b: Point| Point::new(a.x + (b.x - a.x) * 0.01, a.y + (b.y - a.y) * 0.01);
+    let same = |a: Point, b: Point| a.x == b.x && a.y == b.y;
+    for v in &path.verbs {
+        match v {
+            Verb::Move => {
+                at = pts.next().unwrap_or(at);
+                out.move_to(at.x, at.y);
+            }
+            Verb::Line => {
+                at = pts.next().unwrap_or(at);
+                out.line_to(at.x, at.y);
+            }
+            Verb::Quad | Verb::Cubic => {
+                let a = pts.next().unwrap_or(at);
+                let b = if *v == Verb::Cubic { pts.next().unwrap_or(a) } else { a };
+                let end = pts.next().unwrap_or(b);
+                let first = [a, b, end].into_iter().find(|p| !same(*p, at)).unwrap_or(end);
+                let last = [b, a, at].into_iter().find(|p| !same(*p, end)).unwrap_or(at);
+                let (p, q) = (toward(at, first), toward(end, last));
+                out.line_to(p.x, p.y);
+                if *v == Verb::Cubic { out.curve_to(a.x, a.y, b.x, b.y, q.x, q.y) } else { out.quad_to(a.x, a.y, q.x, q.y) }
+                out.line_to(end.x, end.y);
+                at = end;
+            }
+            Verb::Close => out.close(),
+        }
+    }
+    out
+}
+
+/// How far the stroke of a path goes beyond its points, in device space.
+pub fn reach(path: &Path, st: &StrokeState, ctm: &Matrix) -> f32 {
+    let half = (st.width.abs() * ctm.max_expansion()).max(1.0);
+    let usual = half * st.miter_limit.clamp(1.0, 10.0) + 2.0;
+    if st.join != LineJoin::Miter || st.miter_limit <= 10.0 {
+        return usual;
+    }
+    // Long spikes are rare: look where they end.
+    let b = path.transformed_bounds(ctm);
+    let mut far = usual;
+    stroke_path(path, st, ctm, 0.5, &mut |poly| {
+        for p in poly {
+            far = far.max(b.x0 - p.0).max(p.0 - b.x1).max(b.y0 - p.1).max(p.1 - b.y1);
+        }
+    });
+    if far.is_finite() { far + 2.0 } else { usual }
 }
 
 fn normalized_dash(d: &[f32]) -> Option<Vec<f32>> {
@@ -442,6 +495,33 @@ mod tests {
         let mut t = 0f32;
         r.render(FillRule::NonZero, &mut |_, _, c| t += c.iter().map(|&v| v as f32 / 255.0).sum::<f32>());
         t
+    }
+
+    /// Lines without length show with round caps only.
+    #[test]
+    fn points() {
+        for (cap, want) in [(LineCap::Butt, 0.0), (LineCap::Square, 0.0), (LineCap::Round, 78.5)] {
+            let st = StrokeState { width: 10.0, cap, ..Default::default() };
+            let mut p = Path::new();
+            p.move_to(50.0, 50.0);
+            assert_eq!(area(&p, &st), 0.0);
+            p.close();
+            assert!((area(&p, &st) - want).abs() < 2.0);
+        }
+    }
+
+    /// A mitre is as long as the angle says, at curves too.
+    #[test]
+    fn long_mitres() {
+        let mut p = Path::new();
+        p.move_to(100.0, -50.0);
+        p.line_to(100.0, 0.0);
+        p.curve_to(100.9, -50.0, 150.0, -50.0, 175.0, -25.0);
+        let st = StrokeState { width: 10.0, miter_limit: 333.0, ..Default::default() };
+        // Half of 10 / sin(half of the angle), from the corner on.
+        let want = 5.0 / (0.5 * (0.9f32 / 50.0).atan()).sin();
+        let r = reach(&p, &st, &Matrix::IDENTITY);
+        assert!((r - want).abs() < 0.03 * want, "{r} {want}");
     }
 
     #[test]

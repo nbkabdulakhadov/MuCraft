@@ -474,11 +474,41 @@ pub struct IccTransform {
     /// sRGB values (0..1) per grid node.
     samples: Vec<[f32; 3]>,
     profile: IccProfile,
+    /// For profiles of curves and a matrix: the curves of 8-bit values, and
+    /// the matrix to linear sRGB. Made when images need them.
+    quick: OnceLock<Option<Box<Quick>>>,
+}
+
+#[derive(Debug)]
+struct Quick {
+    linear: [[f32; 256]; 3],
+    m: [[f32; 3]; 3],
+    encode: &'static [u8],
+}
+
+/// sRGB values of linear light, in steps of 1/16383.
+fn encode_table() -> &'static [u8] {
+    static T: OnceLock<Vec<u8>> = OnceLock::new();
+    T.get_or_init(|| (0..16384).map(|i| (gamma(i as f32 / 16383.0) * 255.0 + 0.5) as u8).collect())
+}
+
+/// The matrix that adapts XYZ from one white to D50 (Bradford).
+fn adapt(white: [f32; 3]) -> [[f32; 3]; 3] {
+    const B: [[f32; 3]; 3] = [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]];
+    const I: [[f32; 3]; 3] = [[0.986_992_9, -0.147_054_3, 0.159_962_7], [0.432_305_3, 0.518_360_3, 0.049_291_2], [-0.008_528_7, 0.040_042_8, 0.968_486_7]];
+    let cone = |w: [f32; 3]| B.map(|r| r[0] * w[0] + r[1] * w[1] + r[2] * w[2]);
+    let (from, to) = (cone(white), cone(D50));
+    let k: [f32; 3] = std::array::from_fn(|i| if from[i].abs() > 1e-6 { to[i] / from[i] } else { 1.0 });
+    std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|c| I[i][c] * k[c] * B[c][j]).sum()))
 }
 
 impl IccTransform {
     pub fn new(profile: IccProfile) -> Option<Arc<IccTransform>> {
         let n = profile.n;
+        // Curves and a matrix are worked out as they are.
+        if matches!(profile.kind, Kind::MatrixTrc { .. }) {
+            return Some(Arc::new(IccTransform { n, grid: 0, samples: Vec::new(), profile, quick: OnceLock::new() }));
+        }
         let grid = match n {
             1 => 256usize,
             2 | 3 => 33,
@@ -499,7 +529,39 @@ impl IccTransform {
                 samples.push(profile.eval(&c[..n]));
             }
         }
-        Some(Arc::new(IccTransform { n, grid, samples, profile }))
+        Some(Arc::new(IccTransform { n, grid, samples, profile, quick: OnceLock::new() }))
+    }
+
+    /// A calibrated colour space (CalRGB): the exponents of its components,
+    /// what each gives in XYZ, and its white.
+    pub fn calibrated_rgb(gamma: [f32; 3], xyz: [f32; 9], white: [f32; 3]) -> Option<Arc<IccTransform>> {
+        let a = adapt(white);
+        let m = std::array::from_fn(|i| std::array::from_fn(|c| (0..3).map(|k| a[i][k] * xyz[3 * c + k]).sum()));
+        let trc = gamma.map(|g| if (g - 1.0).abs() < 1e-4 { Curve::Identity } else { Curve::Gamma(g.clamp(0.01, 100.0)) });
+        IccTransform::new(IccProfile { n: 3, space: *b"RGB ", kind: Kind::MatrixTrc { trc, m }, bp: [0.0; 3] })
+    }
+
+    /// CalGray, by its exponent.
+    pub fn calibrated_gray(gamma: f32) -> Option<Arc<IccTransform>> {
+        IccTransform::new(IccProfile { n: 1, space: *b"GRAY", kind: Kind::GrayTrc(Curve::Gamma(gamma.clamp(0.01, 100.0))), bp: [0.0; 3] })
+    }
+
+    fn quick(&self) -> Option<&Quick> {
+        self.quick
+            .get_or_init(|| {
+                let Kind::MatrixTrc { trc, m } = &self.profile.kind else { return None };
+                if self.profile.bp[1] > 0.0 {
+                    return None;
+                }
+                // The columns of the matrix to linear sRGB.
+                let s = [[3.133_856, -1.616_866_7, -0.490_614_6], [-0.978_768_4, 1.916_141_5, 0.033_454], [0.071_945_3, -0.228_991_4, 1.405_242_7f32]];
+                Some(Box::new(Quick {
+                    linear: std::array::from_fn(|c| std::array::from_fn(|v| trc[c].eval(v as f32 / 255.0))),
+                    m: std::array::from_fn(|i| std::array::from_fn(|c| (0..3).map(|k| s[i][k] * m[k][c]).sum())),
+                    encode: encode_table(),
+                }))
+            })
+            .as_deref()
     }
 
     pub fn from_bytes(d: &[u8]) -> Option<Arc<IccTransform>> {
@@ -542,6 +604,10 @@ impl IccTransform {
     }
 
     pub fn to_rgb8(&self, c: &[u8]) -> [u8; 3] {
+        if let Some(q) = self.quick().filter(|_| c.len() >= 3) {
+            let l = [q.linear[0][c[0] as usize], q.linear[1][c[1] as usize], q.linear[2][c[2] as usize]];
+            return q.m.map(|r| q.encode[((r[0] * l[0] + r[1] * l[1] + r[2] * l[2]).clamp(0.0, 1.0) * 16383.0 + 0.5) as usize & 16383]);
+        }
         let mut f = [0f32; 4];
         for i in 0..self.n.min(4) {
             f[i] = c[i] as f32 / 255.0;
