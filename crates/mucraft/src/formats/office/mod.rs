@@ -1,6 +1,7 @@
 //! Office documents (ECMA-376): Word documents, spreadsheets and
 //! presentations, laid out on the pages they are printed on.
 
+pub mod abw;
 mod bidi;
 mod body;
 mod book;
@@ -63,6 +64,12 @@ pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
     let word = |p, kind| Some(docx::open_made(p, kind).map(|d| Box::new(d) as Box<dyn PagedDocument>));
     if rtf::is_rtf(d) {
         return word(rtf::read(d), "RTF");
+    }
+    // Some are packed as a whole.
+    let packed = abw::gunzip(d);
+    let plain = packed.as_deref().unwrap_or(d);
+    if abw::is_abw(&String::from_utf8_lossy(&plain[..plain.len().min(2048)])) {
+        return word(abw::read(plain.to_vec()), "ABW");
     }
     if xls::is_bare(d) {
         return Some(xls::read(d, Default::default()).and_then(|p| xlsx::open(p, "xl/workbook.xml", "XLS")));
