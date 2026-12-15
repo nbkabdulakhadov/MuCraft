@@ -624,12 +624,14 @@ fn compress_greedy(d: &[u8], bw: &mut BlockWriter, p: &Params) {
                     prev[q & WMASK] = head[h];
                     head[h] = q as i32;
                 }
-            } else if !use_chain && end + 2 <= n && end >= 2 {
-                // Cheap partial insertion keeps level 1 from losing too many matches.
+            } else if end + 2 <= n {
+                // Cheap partial insertion keeps long matches findable.
                 let q = end - 2;
-                if q + 4 <= n {
-                    head[hash4(d, q, shift)] = q as i32;
+                let h = hash4(d, q, shift);
+                if use_chain {
+                    prev[q & WMASK] = head[h];
                 }
+                head[h] = q as i32;
             }
             i = end;
             misses = 0;
@@ -686,7 +688,10 @@ fn compress_lazy(d: &[u8], bw: &mut BlockWriter, p: &Params) {
             // The match covers i-1 .. i-1+prev_len; i-1 and i are already hashed.
             let stop = i - 1 + prev_len;
             let hash_stop = stop.min(n.saturating_sub(MIN_MATCH - 1));
-            for q in i + 1..hash_stop {
+            // In a long run (short period) the later positions repeat the
+            // first ones: only its end is worth finding again.
+            let from = if prev_len >= 64 && prev_dist <= 8 { (stop - 16).max(i + 1) } else { i + 1 };
+            for q in from..hash_stop {
                 let h = hash3(d, q, shift);
                 prev[q & WMASK] = head[h];
                 head[h] = q as i32;
@@ -721,6 +726,13 @@ fn zlib_flg(level: u8) -> u8 {
 
 /// Raw DEFLATE encoding of `input` at `level` (0..=9; larger values are treated as 9).
 pub fn deflate_raw(input: &[u8], level: u8, out: Vec<u8>) -> Vec<u8> {
+    deflate_part(input, level, out, true)
+}
+
+/// DEFLATE blocks for one part of a stream. Parts are compressed on their
+/// own and simply follow each other: all but the `last` end on a byte
+/// boundary (with an empty stored block) and without the final-block mark.
+pub fn deflate_part(input: &[u8], level: u8, out: Vec<u8>, last: bool) -> Vec<u8> {
     let level = level.min(9);
     let mut bw = BlockWriter {
         input,
@@ -732,7 +744,7 @@ pub fn deflate_raw(input: &[u8], level: u8, out: Vec<u8>) -> Vec<u8> {
         covered: 0,
     };
     if level == 0 {
-        bw.write_stored(input, true);
+        bw.write_stored(input, last);
     } else {
         let p = params(level);
         for chunk in input.chunks(CHUNK) {
@@ -742,10 +754,22 @@ pub fn deflate_raw(input: &[u8], level: u8, out: Vec<u8>) -> Vec<u8> {
                 compress_greedy(chunk, &mut bw, &p);
             }
         }
-        bw.flush(true);
+        if last {
+            bw.flush(true);
+        } else {
+            if bw.covered > 0 {
+                bw.flush(false);
+            }
+            bw.stored_block(&[], false);
+        }
     }
     bw.w.align();
     bw.w.out
+}
+
+/// The two bytes a zlib stream of this level starts with.
+pub fn zlib_header(level: u8) -> [u8; 2] {
+    [0x78, zlib_flg(level.min(9))]
 }
 
 /// zlib (RFC 1950) encoding of `input`, `level` 0..=9.
@@ -880,6 +904,14 @@ mod tests {
     fn raw_round_trip() {
         let data = b"hello hello hello hello world".repeat(100);
         let raw = deflate_raw(&data, 6, Vec::new());
-        assert_eq!(inflate_raw(&raw, 0), (data, None));
+        assert_eq!(inflate_raw(&raw, 0), (data.clone(), None));
+        // In parts, including an empty one.
+        for level in 0..=9 {
+            let mut out = Vec::new();
+            for (r, last) in [(0..1000, false), (1000..1000, false), (1000..1700, false), (1700..data.len(), true)] {
+                out = deflate_part(&data[r], level, out, last);
+            }
+            assert_eq!(inflate_raw(&out, 0), (data.clone(), None), "level {level}");
+        }
     }
 }

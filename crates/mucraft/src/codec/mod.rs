@@ -15,7 +15,19 @@ pub mod tiff;
 /// renderers that may be parallel already).
 pub(crate) fn threads() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16))
+    match LIMIT.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => *N.get_or_init(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16)),
+        n => n,
+    }
+}
+
+static LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Sets how many threads one page or image may use (0: one per core, at
+/// most 16). Programs that render pages in parallel themselves set this to
+/// what is left for each page. To be called before anything is decoded.
+pub fn set_threads(n: usize) {
+    LIMIT.store(n.min(64), std::sync::atomic::Ordering::Relaxed);
 }
 
 mod pool {

@@ -1,7 +1,8 @@
 //! Minimal, fast PNG encoder (8-bit gray, gray+alpha, RGB, RGBA).
 
-use crate::filter::checksum::crc32_update;
-use crate::filter::deflate::zlib_encode;
+use crate::codec::par_map;
+use crate::filter::checksum::{adler32, adler32_combine, crc32, crc32_update};
+use crate::filter::deflate::{deflate_part, zlib_header};
 
 fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -11,51 +12,37 @@ fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
+/// Raw bytes per independently compressed part of an image.
+const PART: usize = 1 << 19;
+
 /// `channels`: 1 gray, 2 gray+alpha, 3 RGB, 4 RGBA; rows tightly packed.
+///
+/// The rows are filtered and compressed in parts, on all cores when the
+/// image has more than one; the result does not depend on the core count.
 pub fn encode_png(width: u32, height: u32, channels: u8, pixels: &[u8], level: u8) -> Vec<u8> {
     let bpp = channels.clamp(1, 4) as usize;
     let row_len = width as usize * bpp;
-    let mut filtered = Vec::with_capacity((row_len + 1) * height as usize);
-    let zero = vec![0u8; row_len];
-    let mut cand = [vec![0u8; row_len], vec![0u8; row_len], vec![0u8; row_len], vec![0u8; row_len], vec![0u8; row_len]];
-    for y in 0..height as usize {
-        let cur = pixels.get(y * row_len..(y + 1) * row_len).unwrap_or(&zero);
-        let prev = if y == 0 { &zero[..] } else { pixels.get((y - 1) * row_len..y * row_len).unwrap_or(&zero) };
-        // None, Sub, Up, Average, Paeth; pick the minimum sum of absolute values.
-        for i in 0..row_len {
-            let a = if i >= bpp { cur[i - bpp] } else { 0 };
-            let b = prev[i];
-            let c = if i >= bpp { prev[i - bpp] } else { 0 };
-            let x = cur[i];
-            cand[0][i] = x;
-            cand[1][i] = x.wrapping_sub(a);
-            cand[2][i] = x.wrapping_sub(b);
-            cand[3][i] = x.wrapping_sub(((a as u16 + b as u16) / 2) as u8);
-            let p = a as i16 + b as i16 - c as i16;
-            let (pa, pb, pc) = ((p - a as i16).abs(), (p - b as i16).abs(), (p - c as i16).abs());
-            let pred = if pa <= pb && pa <= pc {
-                a
-            } else if pb <= pc {
-                b
-            } else {
-                c
-            };
-            cand[4][i] = x.wrapping_sub(pred);
+    let rows = height as usize;
+    let per = PART.div_ceil(row_len + 1).max(1);
+    let starts: Vec<usize> = (0..rows.max(1)).step_by(per).collect();
+    let parts = par_map(&starts, |&y0| {
+        let y1 = (y0 + per).min(rows);
+        let mut filtered = Vec::with_capacity((row_len + 1) * (y1 - y0));
+        filter_rows(pixels, row_len, bpp, y0, y1, &mut filtered);
+        // An IDAT chunk: length, type, data, CRC.
+        let mut out = Vec::with_capacity(filtered.len() / 4 + 1024);
+        out.extend_from_slice(b"\0\0\0\0IDAT");
+        if y0 == 0 {
+            out.extend_from_slice(&zlib_header(level));
         }
-        let score = |v: &[u8]| -> u64 { v.iter().map(|&b| (b as i8).unsigned_abs() as u64).sum() };
-        let mut best = 0;
-        let mut best_score = u64::MAX;
-        for (k, c) in cand.iter().enumerate() {
-            let s = score(c);
-            if s < best_score {
-                best_score = s;
-                best = k;
-            }
-        }
-        filtered.push(best as u8);
-        filtered.extend_from_slice(&cand[best]);
-    }
-    let mut out = Vec::with_capacity(filtered.len() / 2 + 64);
+        let mut out = deflate_part(&filtered, level, out, y1 == rows);
+        let len = out.len() as u32 - 8;
+        out[..4].copy_from_slice(&len.to_be_bytes());
+        let crc = crc32(&out[4..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+        (out, adler32(&filtered), filtered.len())
+    });
+    let mut out = Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum::<usize>() + 128);
     out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
@@ -69,10 +56,74 @@ pub fn encode_png(width: u32, height: u32, channels: u8, pixels: &[u8], level: u
     });
     ihdr.extend_from_slice(&[0, 0, 0]);
     chunk(&mut out, b"IHDR", &ihdr);
-    let z = zlib_encode(&filtered, level);
-    chunk(&mut out, b"IDAT", &z);
+    let mut sum = 1;
+    for (data, adler, len) in &parts {
+        out.extend_from_slice(data);
+        sum = adler32_combine(sum, *adler, *len);
+    }
+    chunk(&mut out, b"IDAT", &sum.to_be_bytes());
     chunk(&mut out, b"IEND", &[]);
     out
+}
+
+/// Filters rows `y0..y1`, each with the filter whose output has the
+/// smallest sum of absolute values (missing pixels count as zero).
+fn filter_rows(pixels: &[u8], row_len: usize, bpp: usize, y0: usize, y1: usize, out: &mut Vec<u8>) {
+    let zero = vec![0u8; row_len];
+    let row = |y: usize| pixels.get(y * row_len..(y + 1) * row_len).unwrap_or(&zero);
+    // Candidates: Sub, Up, Average, Paeth.
+    let mut cand = [vec![0u8; row_len], vec![0u8; row_len], vec![0u8; row_len], vec![0u8; row_len]];
+    for y in y0..y1 {
+        let cur = row(y);
+        let up = if y == 0 { &zero[..] } else { row(y - 1) };
+        if cur == up {
+            out.push(2);
+            out.resize(out.len() + row_len, 0);
+            continue;
+        }
+        let k = bpp.min(row_len);
+        {
+            let [sub, above, avg, paeth] = &mut cand;
+            sub[..k].copy_from_slice(&cur[..k]);
+            for ((o, &x), &a) in sub[k..].iter_mut().zip(&cur[k..]).zip(cur) {
+                *o = x.wrapping_sub(a);
+            }
+            for ((o, &x), &b) in above.iter_mut().zip(cur).zip(up) {
+                *o = x.wrapping_sub(b);
+            }
+            for i in 0..k {
+                avg[i] = cur[i].wrapping_sub(up[i] / 2);
+                paeth[i] = cur[i].wrapping_sub(up[i]);
+            }
+            for (((o, &x), &a), &b) in avg[k..].iter_mut().zip(&cur[k..]).zip(cur).zip(&up[k..]) {
+                *o = x.wrapping_sub(((a as u16 + b as u16) / 2) as u8);
+            }
+            for ((((o, &x), &a), &b), &c) in paeth[k..].iter_mut().zip(&cur[k..]).zip(cur).zip(&up[k..]).zip(up) {
+                let (a1, b1, c1) = (a as i16, b as i16, c as i16);
+                let (pa, pb, pc) = ((b1 - c1).abs(), (a1 - c1).abs(), (a1 + b1 - 2 * c1).abs());
+                let bc = if pb <= pc { b } else { c };
+                *o = x.wrapping_sub(if pa <= pb.min(pc) { a } else { bc });
+            }
+        }
+        let (mut best, mut best_score) = (0u8, score(cur));
+        for (i, c) in cand.iter().enumerate() {
+            let s = score(c);
+            if s < best_score {
+                (best, best_score) = (i as u8 + 1, s);
+            }
+        }
+        out.push(best);
+        out.extend_from_slice(if best == 0 { cur } else { &cand[best as usize - 1] });
+    }
+}
+
+/// Sum of the bytes' absolute values, as signed numbers.
+fn score(v: &[u8]) -> u64 {
+    let mut blocks = v.chunks_exact(1024);
+    let one = |b: &[u8]| b.iter().map(|&x| x.min(x.wrapping_neg()) as u32).sum::<u32>() as u64;
+    let mut s: u64 = blocks.by_ref().map(one).sum();
+    s += one(blocks.remainder());
+    s
 }
 
 // ---------------------------------------------------------------------------
@@ -273,5 +324,25 @@ mod tests {
         let img = decode_png(&png).unwrap();
         assert_eq!((img.width, img.height, img.channels), (w, h, 4));
         assert!(img.data == px);
+        // Several parts, every filter, and equal rows.
+        let (w, h) = (700u32, 900u32);
+        for ch in 1..=4u8 {
+            let mut x = 1u32;
+            let px: Vec<u8> = (0..w * h * ch as u32)
+                .map(|i| {
+                    x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    let y = i / (w * ch as u32);
+                    match y % 50 {
+                        0..=9 => 255,
+                        10..=19 => (i % (w * ch as u32) / 7) as u8,
+                        20..=29 => (y * 3) as u8 + (x >> 30) as u8,
+                        _ => (i / 5 + y) as u8 ^ (x >> 29) as u8,
+                    }
+                })
+                .collect();
+            let img = decode_png(&encode_png(w, h, ch, &px, 3)).unwrap();
+            assert_eq!((img.width, img.height, img.channels), (w, h, ch));
+            assert!(img.data == px, "{ch} channels");
+        }
     }
 }

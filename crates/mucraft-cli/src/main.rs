@@ -10,6 +10,8 @@
 
 use mucraft::codec::png::encode_png;
 use mucraft::{Document, Pixmap, RenderOptions};
+use std::borrow::Cow;
+use std::io::{Read, Write};
 use std::process::exit;
 use std::time::Instant;
 
@@ -24,7 +26,8 @@ mucraft fill  [-g [-z]] [-p PASSWORD] IN OUT NAME=VALUE ...  (incremental update
 mucraft sign  -c CERT.p12|CERT.pem [-k KEY.pem] [-P PASS] [-f FIELD | -g PAGE:x0,y0,x1,y1]\n                [-r REASON] [-l LOCATION] [-C CONTACT] [-H sha256|sha384|sha512] [--pss]\n                [--tsa URL] [--certify 1|2|3] [--ltv] IN OUT\n  mucraft timestamp --tsa URL [--ltv] IN OUT   (document time stamp)\n  mucraft ltv   IN OUT               (add certificates and OCSP/CRL data for all signatures)\n  mucraft js    [-r [-o OUT [-g]]] FILE (list JavaScript; -r runs document scripts, -o saves their changes)\n  \
 mucraft redact [-s TEXT]... [-S TEXT]... [-a PAGE:x0,y0,x1,y1]... [-i keep|remove|pixels] [-l keep|covered|touched]\n                [-k] [-n] [-t OVERLAY] [-m] [-z] [-p PASSWORD] IN OUT\n                (applies Redact annotations and the given areas: -s/-S text, case-insensitive with -S;\n                 -k keeps text, -n draws no boxes, -m only marks the areas with Redact annotations)\n\n\
 OUT may contain %d for the page number (default: out%d.png).\n\
-PAGES: e.g. 1,3-5,N (N = last page). -A disables annotations.",
+PAGES: e.g. 1,3-5,N (N = last page). -A disables annotations.\n\
+THREADS: all cores by default.",
         env!("CARGO_PKG_VERSION")
     );
     exit(2)
@@ -51,7 +54,7 @@ fn parse_args(v: &[String]) -> Args {
         out: None,
         format: None,
         password: None,
-        threads: 1,
+        threads: 0,
         rounds: 1,
         annots: true,
         alpha: false,
@@ -136,8 +139,9 @@ fn open(a: &Args) -> Document {
 
 /// Opens non-PDF documents (images, CBZ, SVG, XPS, EPUB); None for PDF.
 fn open_other(file: &str) -> Option<mucraft::AnyDocument> {
-    let head = std::fs::read(file).ok()?;
-    if head[..head.len().min(1024)].windows(5).any(|w| w == b"%PDF-") {
+    let mut head = Vec::new();
+    std::fs::File::open(file).ok()?.take(1024).read_to_end(&mut head).ok()?;
+    if head.windows(5).any(|w| w == b"%PDF-") {
         return None;
     }
     match mucraft::AnyDocument::open(file) {
@@ -170,17 +174,12 @@ fn other_draw(a: &Args, d: &mucraft::AnyDocument, fmt: &str) {
     let pattern = a.out.clone().unwrap_or_else(|| format!("out%d.{fmt}"));
     let opts = RenderOptions { zoom: a.dpi / 72.0, alpha: a.alpha, ..Default::default() };
     let t = Instant::now();
-    for &p in &pages {
-        match d.render(p, &opts) {
-            Ok(pix) => {
-                let name = out_name(&pattern, p + 1, pages.len() > 1);
-                if let Err(e) = write_pixmap(&name, fmt, &pix) {
-                    eprintln!("error: writing {name}: {e}");
-                }
-            }
-            Err(e) => eprintln!("warning: page {}: {e}", p + 1),
+    render_pages(&pages, a.threads, &|p, buf| d.render_in(p, &opts, buf), &|p, pix| {
+        let name = out_name(&pattern, p + 1, pages.len() > 1);
+        if let Err(e) = write_pixmap(&name, fmt, pix) {
+            eprintln!("error: writing {name}: {e}");
         }
-    }
+    });
     eprintln!("rendered {} page(s) in {:.1} ms", pages.len(), t.elapsed().as_secs_f64() * 1000.0);
 }
 
@@ -221,23 +220,29 @@ fn cmd_info(a: &Args) {
     }
 }
 
+/// The pixels as RGB, borrowed when they are stored that way.
+fn rgb(pix: &Pixmap) -> Cow<'_, [u8]> {
+    if pix.n == 3 {
+        Cow::Borrowed(&pix.data)
+    } else {
+        Cow::Owned(pix.to_rgb())
+    }
+}
+
 fn write_pixmap(path: &str, fmt: &str, pix: &Pixmap) -> std::io::Result<()> {
+    let raw = |header: String, data: &[u8]| {
+        let mut f = std::fs::File::create(path)?;
+        f.write_all(header.as_bytes())?;
+        f.write_all(data)
+    };
     match fmt {
-        "ppm" => {
-            let mut v = format!("P6\n{} {}\n255\n", pix.w, pix.h).into_bytes();
-            v.extend_from_slice(&pix.to_rgb());
-            std::fs::write(path, v)
-        }
-        "pam" => {
-            let mut v = format!("P7\nWIDTH {}\nHEIGHT {}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", pix.w, pix.h).into_bytes();
-            v.extend_from_slice(&pix.to_rgba());
-            std::fs::write(path, v)
-        }
+        "ppm" => raw(format!("P6\n{} {}\n255\n", pix.w, pix.h), &rgb(pix)),
+        "pam" => raw(format!("P7\nWIDTH {}\nHEIGHT {}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", pix.w, pix.h), &pix.to_rgba()),
         _ => {
             let png = if pix.alpha {
                 encode_png(pix.w as u32, pix.h as u32, 4, &pix.to_rgba(), 3)
             } else {
-                encode_png(pix.w as u32, pix.h as u32, 3, &pix.to_rgb(), 3)
+                encode_png(pix.w as u32, pix.h as u32, 3, &rgb(pix), 3)
             };
             std::fs::write(path, png)
         }
@@ -257,32 +262,31 @@ fn out_name(pattern: &str, page: usize, multi: bool) -> String {
     }
 }
 
-fn render_pages(doc: &Document, pages: &[usize], opts: RenderOptions, threads: usize, f: &(dyn Fn(usize, Pixmap) + Sync)) {
-    let threads = threads.max(1).min(pages.len().max(1));
-    if threads == 1 {
-        for &p in pages {
-            match doc.page(p).and_then(|pg| mucraft::render::render_page(&pg, &opts)) {
-                Ok(pix) => f(p, pix),
+/// Renders pages on `threads` threads (0: all cores). `render` draws a page
+/// into the memory of one rendered earlier.
+fn render_pages(pages: &[usize], threads: usize, render: &(dyn Fn(usize, Vec<u8>) -> mucraft::Result<Pixmap> + Sync), f: &(dyn Fn(usize, &Pixmap) + Sync)) {
+    let total = if threads > 0 { threads } else { std::thread::available_parallelism().map_or(1, |n| n.get()) };
+    let workers = total.min(pages.len().max(1));
+    // What is left over speeds up the single pages.
+    mucraft::codec::set_threads(total.div_ceil(workers));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut buf = Vec::new();
+        while let Some(&p) = pages.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            match render(p, std::mem::take(&mut buf)) {
+                Ok(pix) => {
+                    f(p, &pix);
+                    buf = pix.data;
+                }
                 Err(e) => eprintln!("warning: page {}: {e}", p + 1),
             }
         }
-        return;
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    };
     std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if i >= pages.len() {
-                    break;
-                }
-                let p = pages[i];
-                match doc.page(p).and_then(|pg| mucraft::render::render_page(&pg, &opts)) {
-                    Ok(pix) => f(p, pix),
-                    Err(e) => eprintln!("warning: page {}: {e}", p + 1),
-                }
-            });
+        for _ in 1..workers {
+            s.spawn(work);
         }
+        work();
     });
 }
 
@@ -321,9 +325,9 @@ fn cmd_draw(a: &Args) {
     let opts = RenderOptions { zoom: a.dpi / 72.0, annotations: a.annots, alpha: a.alpha, overprint, ..Default::default() };
     let multi = pages.len() > 1;
     let t = Instant::now();
-    render_pages(&doc, &pages, opts, a.threads, &|p, pix| {
+    render_pages(&pages, a.threads, &|p, buf| mucraft::render::render_page_in(&doc.page(p)?, &opts, buf), &|p, pix| {
         let name = out_name(&pattern, p + 1, multi);
-        if let Err(e) = write_pixmap(&name, &fmt, &pix) {
+        if let Err(e) = write_pixmap(&name, &fmt, pix) {
             eprintln!("error: writing {name}: {e}");
         }
     });
@@ -349,9 +353,7 @@ fn cmd_bench(a: &Args) {
         let pages = parse_pages(a.pages.as_deref(), d.page_count());
         let opts = RenderOptions { zoom: a.dpi / 72.0, ..Default::default() };
         let t = Instant::now();
-        for &p in &pages {
-            let _ = d.render(p, &opts);
-        }
+        render_pages(&pages, a.threads, &|p, buf| d.render_in(p, &opts, buf), &|_, _| {});
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         println!("{}: {} pages in {:.1} ms ({:.2} ms/page)", d.format(), pages.len(), ms, ms / pages.len().max(1) as f64);
         return;
@@ -361,12 +363,12 @@ fn cmd_bench(a: &Args) {
     let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let pages = parse_pages(a.pages.as_deref(), doc.page_count());
     let opts = RenderOptions { zoom: a.dpi / 72.0, annotations: a.annots, ..Default::default() };
-    println!("open: {open_ms:.2} ms, {} pages, {} dpi, {} thread(s)", doc.page_count(), a.dpi, a.threads);
+    println!("open: {open_ms:.2} ms, {} pages, {} dpi, {} thread(s)", doc.page_count(), a.dpi, if a.threads == 0 { "all".into() } else { a.threads.to_string() });
     let mut best = f64::MAX;
     for round in 0..a.rounds.max(1) {
         let t = Instant::now();
         let times = std::sync::Mutex::new(Vec::new());
-        render_pages(&doc, &pages, opts, a.threads, &|p, pix| {
+        render_pages(&pages, a.threads, &|p, buf| mucraft::render::render_page_in(&doc.page(p)?, &opts, buf), &|p, pix| {
             times.lock().unwrap().push((p, pix.w, pix.h));
         });
         let ms = t.elapsed().as_secs_f64() * 1000.0;

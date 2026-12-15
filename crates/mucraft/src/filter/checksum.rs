@@ -76,11 +76,60 @@ pub fn adler32(data: &[u8]) -> u32 {
     adler32_update(1, data)
 }
 
+/// `adler32(x ++ y)` from the checksums of `x` and `y` and the length of `y`.
+pub fn adler32_combine(x: u32, y: u32, y_len: usize) -> u32 {
+    let m = ADLER_MOD as u64;
+    let (a1, b1, a2, b2) = ((x & 0xFFFF) as u64, (x >> 16) as u64, (y & 0xFFFF) as u64, (y >> 16) as u64);
+    let n = y_len as u64 % m;
+    let a = (a1 + a2 + m - 1) % m;
+    let b = (b1 + b2 + n * (a1 + m - 1)) % m;
+    (b << 16 | a) as u32
+}
+
+/// Sums of a run of 32-byte blocks: `a` gains every byte, `b` gains `a` per
+/// byte; `len` is at most [`ADLER_NMAX`] and a multiple of 32.
+#[cfg(target_arch = "x86_64")]
+fn adler_blocks(a: &mut u32, b: &mut u32, data: &[u8]) {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is part of x86-64; loads are unaligned and inside `data`.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let weights = [
+            _mm_set_epi16(25, 26, 27, 28, 29, 30, 31, 32),
+            _mm_set_epi16(17, 18, 19, 20, 21, 22, 23, 24),
+            _mm_set_epi16(9, 10, 11, 12, 13, 14, 15, 16),
+            _mm_set_epi16(1, 2, 3, 4, 5, 6, 7, 8),
+        ];
+        let (mut s, mut before, mut w) = (zero, zero, zero);
+        for blk in data.chunks_exact(32) {
+            before = _mm_add_epi32(before, s);
+            for k in 0..2 {
+                let v = _mm_loadu_si128(blk.as_ptr().add(16 * k) as *const __m128i);
+                s = _mm_add_epi32(s, _mm_sad_epu8(v, zero));
+                w = _mm_add_epi32(w, _mm_madd_epi16(_mm_unpacklo_epi8(v, zero), weights[2 * k]));
+                w = _mm_add_epi32(w, _mm_madd_epi16(_mm_unpackhi_epi8(v, zero), weights[2 * k + 1]));
+            }
+        }
+        let sum = |v: __m128i| {
+            let v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0b01_00_11_10));
+            _mm_cvtsi128_si32(_mm_add_epi32(v, _mm_shuffle_epi32(v, 0b10_11_00_01))) as u32
+        };
+        *b += *a * data.len() as u32 + 32 * sum(before) + sum(w);
+        *a += sum(s);
+    }
+}
+
 /// Continues an Adler-32 (start value 1): `adler32_update(adler32(a), b) == adler32(a ++ b)`.
 pub fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     let mut a = adler & 0xFFFF;
     let mut b = adler >> 16;
     for chunk in data.chunks(ADLER_NMAX) {
+        #[cfg(target_arch = "x86_64")]
+        let chunk = {
+            let (blocks, rest) = chunk.split_at(chunk.len() & !31);
+            adler_blocks(&mut a, &mut b, blocks);
+            rest
+        };
         let mut blocks = chunk.chunks_exact(16);
         for blk in &mut blocks {
             // Over a 16-byte block: a' = a + Σx_i, b' = b + 16a + Σ(16-i)x_i.
@@ -164,6 +213,7 @@ mod tests {
             let (a, b) = data.split_at(split);
             assert_eq!(crc32_update(crc32(a), b), crc32(&data));
             assert_eq!(adler32_update(adler32(a), b), adler32(&data));
+            assert_eq!(adler32_combine(adler32(a), adler32(b), b.len()), adler32(&data));
         }
     }
 }

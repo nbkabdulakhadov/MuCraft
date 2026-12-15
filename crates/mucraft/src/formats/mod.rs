@@ -122,8 +122,13 @@ impl AnyDocument {
     }
 
     pub fn render(&self, i: usize, opts: &crate::RenderOptions) -> Result<Pixmap> {
+        self.render_in(i, opts, Vec::new())
+    }
+
+    /// [`render`](Self::render) into the memory of an earlier pixmap.
+    pub fn render_in(&self, i: usize, opts: &crate::RenderOptions, buf: Vec<u8>) -> Result<Pixmap> {
         match self {
-            AnyDocument::Pdf(d) => crate::render::render_page(&d.page(i)?, opts),
+            AnyDocument::Pdf(d) => crate::render::render_page_in(&d.page(i)?, opts, buf),
             AnyDocument::Other(d) => {
                 if i >= d.page_count() {
                     return Err(Error::PageRange(i));
@@ -131,7 +136,7 @@ impl AnyDocument {
                 let (w, h) = d.page_size(i);
                 let z = opts.zoom;
                 let ir = IRect::new(0, 0, (w * z).ceil().max(1.0) as i32, (h * z).ceil().max(1.0) as i32);
-                let pix = if opts.alpha { Pixmap::new(ir, 4, true) } else { Pixmap::filled(ir, 3, false, 255) };
+                let pix = if opts.alpha { Pixmap::filled_in(buf, ir, 4, true, 0) } else { Pixmap::filled_in(buf, ir, 3, false, 255) };
                 let mut dev = DrawDevice::new(pix, None);
                 d.run_page(i, &mut dev, &Matrix::scale(z, z));
                 Ok(dev.finish())

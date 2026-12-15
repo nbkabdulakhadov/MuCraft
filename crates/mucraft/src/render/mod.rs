@@ -122,8 +122,14 @@ fn run_annotations(page: &Page, dev: &mut dyn Device, ctm: Matrix, oc: Arc<OcCon
 
 /// Renders a page to a pixmap.
 pub fn render_page(page: &Page, opts: &RenderOptions) -> Result<Pixmap> {
+    render_page_in(page, opts, Vec::new())
+}
+
+/// [`render_page`] into the memory of an earlier pixmap (its `data`), for
+/// rendering many pages in a row.
+pub fn render_page_in(page: &Page, opts: &RenderOptions, buf: Vec<u8>) -> Result<Pixmap> {
     let (ctm, ir) = page_transform(page, opts.zoom, opts.rotate);
-    let pix = if opts.alpha { Pixmap::new(ir, 4, true) } else { Pixmap::filled(ir, 3, false, 255) };
+    let pix = if opts.alpha { Pixmap::filled_in(buf, ir, 4, true, 0) } else { Pixmap::filled_in(buf, ir, 3, false, 255) };
     let caches = &page.doc.inner.resources;
     let mut dev = draw::DrawDevice::new(pix, Some(caches));
     let doc = &page.doc;

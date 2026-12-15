@@ -87,6 +87,21 @@ impl Pixmap {
         Pixmap { x: rect.x0, y: rect.y0, w, h, n, alpha, data: vec![v; w as usize * h as usize * n] }
     }
 
+    /// [`filled`](Self::filled) in memory that is already allocated (a
+    /// finished pixmap's `data`): fresh pages of memory cost more than
+    /// drawing a simple page does.
+    pub fn filled_in(mut buf: Vec<u8>, rect: IRect, n: usize, alpha: bool, v: u8) -> Pixmap {
+        let w = rect.width();
+        let h = rect.height();
+        let len = w as usize * h as usize * n;
+        if buf.capacity() < len {
+            return Pixmap::filled(rect, n, alpha, v);
+        }
+        buf.clear();
+        buf.resize(len, v);
+        Pixmap { x: rect.x0, y: rect.y0, w, h, n, alpha, data: buf }
+    }
+
     pub fn rect(&self) -> IRect {
         IRect::new(self.x, self.y, self.x + self.w, self.y + self.h)
     }
