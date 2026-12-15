@@ -8,7 +8,7 @@ It is a clean-room alternative to MuPDF: written from the public specifications,
 
 ## What it does
 
-- **Opens** PDF, Word, Excel and PowerPoint (new and old formats), RTF, CSV, EPUB, FB2, HTML, XPS, SVG, comic books and images
+- **Opens** PDF, Word, Excel and PowerPoint (new and old formats), OpenDocument and OpenOffice.org 1 files, RTF, CSV, EPUB, FB2, HTML, Markdown, plain text, MathML, XPS, SVG, comic books and images
 - **Draws** pages as images and **extracts** their text
 - **Converts** any of these to PDF, with the text still searchable
 - **Edits** PDF: clean, merge, linearize, fill forms, redact, run JavaScript
@@ -42,10 +42,14 @@ Milliseconds for the whole run at 150 dpi; lower is better.
 
 | | pages | MuPDF | MuCraft, 1 thread | MuCraft, all cores |
 |---|---|---|---|---|
-| RELEASE-NOTES.pdf to PNG | 206 | 4698 | 1231 | 113 |
-| RELEASE-NOTES.pdf to PPM | 206 | 510 | 481 | 91 |
-| colour JPEG scans to PPM | 8 | 575 | 263 | 62 |
-| JPEG 2000 scans to PPM | 4 | 1124 | 1263 | 400 |
+| RELEASE-NOTES.pdf to PNG | 206 | 4529 | 1191 | 102 |
+| RELEASE-NOTES.pdf to PPM | 206 | 494 | 363 | 85 |
+| RELEASE-NOTES.pdf, its text | 206 | 109 | 76 | 15 |
+| colour JPEG scans to PPM | 8 | 565 | 213 | 40 |
+| JPEG 2000 scans to PPM | 4 | 1120 | 636 | 145 |
+| Artifex's own comparison: copy 8 files | | 932 | 559 | 261 |
+| … their text | | 3844 | 2129 | 604 |
+| … every page to PNG | | 180 205 | 76 123 | 6546 |
 
 All measurements, and how they were made: [docs/performance.md](docs/performance.md)
 

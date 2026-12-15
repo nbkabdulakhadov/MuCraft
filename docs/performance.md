@@ -20,57 +20,82 @@ PDF pages at 150 dpi:
 
 | document | pages | PPM: MuPDF | MuCraft, 1 thread | MuCraft | PNG: MuPDF | MuCraft, 1 thread | MuCraft |
 |---|---|---|---|---|---|---|---|
-| RELEASE-NOTES | 206 | 510 | 481 | 91 | 4698 | 1231 | 113 |
-| improvingDisassembly | 111 | 124 | 87 | 17 | 593 | 182 | 21 |
-| manual | 93 | 191 | 181 | 45 | 1988 | 472 | 51 |
-| rfbproto-3.8 | 43 | 114 | 103 | 26 | 885 | 207 | 30 |
-| introduction | 21 | 69 | 56 | 15 | 275 | 105 | 25 |
-| shared-mime-info-spec | 19 | 62 | 57 | 16 | 442 | 132 | 19 |
-| data | 4 | 28 | 20 | 10 | 93 | 30 | 10 |
-| test_document | 2 | 19 | 6.1 | 4.8 | 46 | 8.1 | 4.5 |
-| default-testpage | 1 | 41 | 23 | 23 | 59 | 27 | 24 |
-| form_english | 1 | 45 | 16 | 16 | 61 | 20 | 17 |
-| form_russian | 1 | 24 | 12 | 11 | 42 | 15 | 12 |
-| qoi-specification | 1 | 14 | 7.5 | 7.5 | 41 | 16 | 8.4 |
+| RELEASE-NOTES | 206 | 511 | 392 | 87 | 4492 | 1188 | 101 |
+| improvingDisassembly | 111 | 128 | 75 | 18 | 591 | 170 | 19 |
+| manual | 93 | 195 | 155 | 40 | 1913 | 466 | 46 |
+| rfbproto-3.8 | 43 | 112 | 91 | 23 | 849 | 191 | 28 |
+| introduction | 21 | 70 | 52 | 16 | 280 | 106 | 21 |
+| shared-mime-info-spec | 19 | 60 | 47 | 13 | 429 | 120 | 16 |
+| data | 4 | 27 | 18 | 9.8 | 93 | 27 | 9.7 |
+| test_document | 2 | 17 | 5.7 | 4.2 | 44 | 6.8 | 4.7 |
+| default-testpage | 1 | 41 | 22 | 22 | 57 | 26 | 23 |
+| form_english | 1 | 45 | 16 | 16 | 61 | 19 | 18 |
+| form_russian | 1 | 23 | 11 | 11 | 43 | 14 | 13 |
+| qoi-specification | 1 | 13 | 6.5 | 6.4 | 42 | 15 | 7.3 |
 
-Text of the same documents (`-F txt`): 1.4–2.8 times as fast as MuPDF (RELEASE-NOTES 78 ms against 110, manual 15 against 29), except data.pdf, where the two are about equal (4.8 against 5.0 ms).
+Text of the same documents (`-F txt`) comes out 1.1–2.8 times as fast as from MuPDF on one thread (RELEASE-NOTES 76 ms against 109, manual 15 against 28, data.pdf, the closest, 4.0 against 4.6) and up to 9 times on all cores.
 
 Scanned A4 pages in PDF, generated for the test, at 150 dpi to PPM:
 
 | pages hold | pages | MuPDF | MuCraft, 1 thread | MuCraft |
 |---|---|---|---|---|
-| CCITT G4, 600 dpi | 8 | 364 | 129 | 29 |
-| CCITT G4 stencil mask, 600 dpi | 8 | 397 | 138 | 32 |
-| JPEG grey, 300 dpi | 8 | 310 | 172 | 38 |
-| JPEG colour, 300 dpi | 8 | 575 | 263 | 62 |
-| Flate colour, 300 dpi | 3 | 305 | 172 | 70 |
-| colour with a soft mask, 300 dpi | 4 | 527 | 253 | 81 |
-| JPEG 2000, 300 dpi | 4 | 1124 | **1263** | 400 |
+| CCITT G4, 600 dpi | 8 | 359 | 129 | 27 |
+| CCITT G4 stencil mask, 600 dpi | 8 | 391 | 143 | 30 |
+| JPEG grey, 300 dpi | 8 | 306 | 172 | 30 |
+| JPEG colour, 300 dpi | 8 | 566 | 218 | 41 |
+| Flate colour, 300 dpi | 3 | 306 | 148 | 61 |
+| colour with a soft mask, 300 dpi | 4 | 525 | 244 | 67 |
+| JPEG 2000, 300 dpi | 4 | 1116 | 627 | 125 |
 
 Image files of 3000×2000 pixels to PPM:
 
 | image | MuPDF | MuCraft, 1 thread | MuCraft |
 |---|---|---|---|
-| JPEG 4:2:0 | 74 | 39 | 28 |
-| JPEG 4:4:4 | 88 | 48 | 39 |
-| JPEG progressive | 101 | 66 | 59 |
-| JPEG greyscale | 47 | 26 | 22 |
-| PNG | 168 | 71 | 71 |
-| TIFF, LZW | 144 | 68 | 23 |
-| TIFF, Deflate | 115 | 52 | 20 |
-| JPEG 2000, 9/7 | 185 | **208** | 49 |
-| JPEG 2000, 5/3 lossless | 995 | **1270** | 146 |
+| JPEG 4:2:0 | 74 | 39 | 25 |
+| JPEG 4:4:4 | 92 | 48 | 37 |
+| JPEG progressive | 104 | 63 | 57 |
+| JPEG greyscale | 45 | 32 | 20 |
+| PNG | 169 | 70 | 70 |
+| TIFF, LZW | 146 | 68 | 17 |
+| TIFF, Deflate | 118 | 50 | 14 |
+| JPEG 2000, 9/7 | 185 | 118 | 24 |
+| JPEG 2000, 5/3 lossless | 967 | 713 | 78 |
 
-Office documents cannot be compared page by page: `mutool` pours their text onto A5 pages, while MuCraft lays them out on the document's own pages, as Word, PowerPoint and Excel print them, and so fills more and larger pages. The table gives the size of the PPM output beside the times (150 dpi):
+Office documents cannot be compared page by page: `mutool` pours their text onto A5 pages and leaves out pictures, charts, shapes and the borders of tables, while MuCraft lays them out on the document's own pages, as Word, PowerPoint and Excel print them, and so draws more, on larger pages. The table gives the size of the PPM output beside the times (150 dpi), and what a megabyte of it takes:
 
-| document | MuPDF: pages, MB | MuCraft: pages, MB | PPM: MuPDF | MuCraft, 1 thread | MuCraft | text: MuPDF | MuCraft, 1 thread | MuCraft |
-|---|---|---|---|---|---|---|---|---|
-| long Word document | 365, 1188 | 643, 4199 | 658 | **1908** | 397 | 314 | 160 | 126 |
-| Word contract | 16, 52 | 11, 69 | 35 | **40** | 13 | 10.2 | 6.7 | 5.1 |
-| presentation | 2, 6.5 | 7, 47 | 6.6 | **18** | **9.5** | 2.7 | 2.3 | 2.7 |
-| budget workbook | 3, 9.8 | 4, 26 | 14 | **15** | 8.4 | 9.2 | 3.2 | 3.4 |
-| workbook fitted to pages | 3, 9.8 | 6, 39 | 21 | **23** | 9.7 | 15.0 | 3.2 | 3.2 |
+| document | MuPDF: pages, MB | MuCraft: pages, MB | PPM: MuPDF | MuCraft, 1 thread | MuCraft | ms/MB: MuPDF | MuCraft, 1 thread | text: MuPDF | MuCraft, 1 thread |
+|---|---|---|---|---|---|---|---|---|---|
+| long Word document | 365, 1188 | 643, 4199 | 616 | **1314** | 367 | 0.52 | 0.31 | 308 | 162 |
+| Word document with 47 pictures | 251, 817 | 178, 1123 | 371 | **500** | 98 | 0.45 | 0.45 | 139 | 39 |
+| Word contract | 16, 52 | 11, 69 | 37 | 32 | 12 | 0.70 | 0.46 | 10.3 | 5.3 |
+| Word document in ten scripts | 1, 3.3 | 1, 6.3 | 10.5 | 6.6 | 6.3 | 3.2 | 1.0 | 6.0 | 2.7 |
+| presentation | 2, 6.5 | 7, 47 | 5.9 | **16** | **8.3** | 0.91 | 0.33 | 2.4 | 1.8 |
+| budget workbook | 3, 9.8 | 4, 26 | 14 | 11 | 6.9 | 1.4 | 0.44 | 8.6 | 2.7 |
 
-Bold marks the cases where MuCraft is slower: JPEG 2000 on one thread, and Office pages on one thread (small presentations on all cores too).
+Bold marks where MuCraft takes longer in all, because it fills several times as many pixels; for each megabyte that it draws it is never slower.
 
-A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousands of iterations with no panics.
+## The comparison that Artifex publishes
+
+Artifex, who make MuPDF, compare it with other libraries in three tasks on eight files ([their documentation](https://pymupdf.readthedocs.io/en/latest/app1.html)): copying a file, extracting its text, and drawing every page at 150 dpi to PNG. The same files and tasks, in milliseconds for all eight:
+
+| task | MuPDF | MuCraft, 1 thread | MuCraft |
+|---|---|---|---|
+| copy | 932 | 559 | 261 |
+| text | 3844 | 2129 | 604 |
+| draw | 180 205 | 76 123 | 6546 |
+
+MuCraft is the faster one on each of the eight files in each task, on one thread too.
+
+Other tasks that MuPDF is known for, on those files and the documents of [py-pdf/benchmarks](https://github.com/py-pdf/benchmarks), all together:
+
+| task | files | MuPDF | MuCraft, 1 thread | MuCraft |
+|---|---|---|---|---|
+| extracting images and fonts | 23 | 63.5 s | 33 s | 2.9 s |
+| a watermark on every page | 15 | 2476 ms | 241 ms | 147 ms |
+| making files smaller (what is left of their size) | 19 | 10.2 s (82.7 %) | 9.0 s (76.2 %) with `-s` | 0.5 s (81.2 %) with `-O` |
+
+Each of the 19 files gets smaller than MuPDF makes it, both with `-s` and with `-O`. Extraction takes longer than MuPDF's on one file (3 ms against 6), where MuCraft finds 42 pictures inside page content that `mutool` leaves out.
+
+The text that comes out is closer to the reference of those benchmarks than MuPDF's on all 15 documents that have one.
+
+A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run tens of thousands of iterations over PDF and all other formats with no panics left.
