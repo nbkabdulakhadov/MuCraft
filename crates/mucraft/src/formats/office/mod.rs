@@ -18,6 +18,7 @@ mod escher;
 mod flow;
 mod fonts;
 mod formula;
+mod legacy;
 mod math;
 mod metafile;
 mod numfmt;
@@ -78,6 +79,9 @@ pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
     }
     if xls::is_bare(d) {
         return Some(xls::read(d, Default::default()).and_then(|p| xlsx::open(p, "xl/workbook.xml", "XLS")));
+    }
+    if let Some((kind, p)) = legacy::read(d, ext) {
+        return p.map_or_else(|e| Some(Err(e)), |p| word(p, kind));
     }
     if cfb::is_cfb(d) {
         let c = cfb::Cfb::open(d)?;

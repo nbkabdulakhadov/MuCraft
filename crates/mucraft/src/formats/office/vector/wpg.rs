@@ -1,4 +1,5 @@
-//! WordPerfect graphics (WPG) of the first version.
+//! WordPerfect graphics (WPG) of the first version; [`super::wpg2`] reads
+//! the second.
 
 use super::{arc, polygon, Anchor, Label, Reader, Sketch};
 use crate::formats::office::draw::{Fill, Hatch, Pen};
@@ -14,7 +15,7 @@ pub fn is_wpg(d: &[u8]) -> bool {
 }
 
 /// The first 16 colours; then shades of gray and a cube.
-fn palette() -> Vec<[u8; 3]> {
+pub fn palette() -> Vec<[u8; 3]> {
     let mut v: Vec<[u8; 3]> = vec![
         [0, 0, 0], [0, 0, 127], [0, 127, 0], [0, 127, 127], [127, 0, 0], [127, 0, 127], [127, 63, 0], [191, 191, 191],
         [127, 127, 127], [0, 0, 255], [0, 255, 0], [0, 255, 255], [255, 0, 0], [255, 0, 255], [255, 255, 0], [255, 255, 255],
@@ -43,6 +44,9 @@ const K: f32 = 72.0 / 1200.0;
 pub fn read(d: &[u8], fonts: &Fonts) -> Option<super::Pages> {
     if !is_wpg(d) {
         return None;
+    }
+    if d.get(10) >= Some(&2) {
+        return super::wpg2::read(d, fonts);
     }
     let start = u32::from_le_bytes(d.get(4..8)?.try_into().ok()?) as usize;
     let mut r = Run { k: Sketch::new(fonts), colors: palette(), h: 0.0, fill: (1, [0; 3]), line: (1, [0; 3], 0.5), text: (12.0, 0, 3, [0; 3], 0.0, "Helvetica".into()) };

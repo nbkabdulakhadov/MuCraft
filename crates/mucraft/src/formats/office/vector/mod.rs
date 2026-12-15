@@ -7,6 +7,7 @@ mod met;
 mod pict;
 mod svm;
 mod wpg;
+mod wpg2;
 
 use super::draw::{Draw, Fill, OfficeDocument, Page, Pen, Resources};
 use super::fonts::{symbol_char, Face, Fonts};
