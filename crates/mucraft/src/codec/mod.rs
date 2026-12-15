@@ -47,17 +47,25 @@ mod pool {
     struct Pool {
         queue: Mutex<VecDeque<Task>>,
         ready: Condvar,
+        /// Workers started so far.
+        workers: Mutex<usize>,
     }
 
     fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
         m.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn pool() -> &'static Pool {
+    /// The pool, with a worker for each of `tasks` as far as there are
+    /// cores: small work starts few threads.
+    fn pool(tasks: usize) -> &'static Pool {
         static POOL: OnceLock<&'static Pool> = OnceLock::new();
-        POOL.get_or_init(|| {
-            let p: &'static Pool = Box::leak(Box::new(Pool { queue: Mutex::new(VecDeque::new()), ready: Condvar::new() }));
-            for i in 0..super::threads().saturating_sub(1) {
+        let p: &'static Pool = POOL.get_or_init(|| Box::leak(Box::new(Pool { queue: Mutex::new(VecDeque::new()), ready: Condvar::new(), workers: Mutex::new(0) })));
+        let want = tasks.min(super::threads().saturating_sub(1));
+        let mut n = lock(&p.workers);
+        while *n < want {
+            let i = *n;
+            *n += 1;
+            {
                 let _ = std::thread::Builder::new().name(format!("mucraft-{i}")).spawn(move || loop {
                     let task = {
                         let mut q = lock(&p.queue);
@@ -71,8 +79,8 @@ mod pool {
                     task();
                 });
             }
-            p
-        })
+        }
+        p
     }
 
     struct Done {
@@ -90,7 +98,7 @@ mod pool {
             first();
             return;
         }
-        let p = pool();
+        let p = pool(rest);
         let done = Arc::new(Done { state: Mutex::new((0, None)), cv: Condvar::new() });
         for t in tasks {
             let d = done.clone();

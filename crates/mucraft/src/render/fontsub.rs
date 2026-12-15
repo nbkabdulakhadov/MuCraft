@@ -262,13 +262,14 @@ pub(crate) fn font_index() -> &'static HashMap<String, PathBuf> {
             }
             let Ok(entries) = std::fs::read_dir(d) else { return };
             for e in entries.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    walk(&p, depth + 1, map);
-                } else if let Some(n) = p.file_name().and_then(|n| n.to_str()) {
+                // The kind comes with the entry; only links need a look.
+                let Ok(kind) = e.file_type() else { continue };
+                if kind.is_dir() || kind.is_symlink() && e.path().is_dir() {
+                    walk(&e.path(), depth + 1, map);
+                } else if let Some(n) = e.file_name().to_str() {
                     let l = n.to_lowercase();
                     if l.ends_with(".ttf") || l.ends_with(".otf") || l.ends_with(".ttc") || l.ends_with(".otc") {
-                        map.entry(l).or_insert(p);
+                        map.entry(l).or_insert_with(|| e.path());
                     }
                 }
             }

@@ -197,13 +197,9 @@ fn extra_files() -> &'static HashMap<String, PathBuf> {
     })
 }
 
-fn find_file(name: &str, deep: bool) -> Option<PathBuf> {
+fn find_file(name: &str) -> Option<PathBuf> {
     let lower = name.to_lowercase();
-    extra_files()
-        .get(&lower)
-        .cloned()
-        .or_else(|| fontsub::find_file(name))
-        .or_else(|| if deep { fontsub::font_index().get(&lower).cloned() } else { None })
+    extra_files().get(&lower).or_else(|| fontsub::font_index().get(&lower)).cloned()
 }
 
 /// Every installed face by its normalised family name, read from the files'
@@ -325,10 +321,10 @@ fn program(path: &Path, index: u32) -> Option<Arc<FontProgram>> {
 }
 
 /// The first of `files` that is installed, in the style if it has it.
-fn pick(files: &[(&str, Suffixes)], (bold, italic): Style, deep: bool) -> Option<Found> {
+fn pick(files: &[(&str, Suffixes)], (bold, italic): Style) -> Option<Found> {
     for (stem, suffix) in files {
         for (i, style) in [(bold as usize + 2 * italic as usize, (bold, italic)), (bold as usize, (bold, false)), (2 * italic as usize, (false, italic)), (0, (false, false))] {
-            if let Some(p) = find_file(&format!("{stem}{}", suffix[i]), deep) {
+            if let Some(p) = find_file(&format!("{stem}{}", suffix[i])) {
                 // Families without a style of their own repeat a file.
                 let real = suffix.iter().position(|s| s == &suffix[i]).unwrap_or(i);
                 return Some(Found::new(p, (style.0 && real & 1 != 0, style.1 && real & 2 != 0)));
@@ -386,7 +382,7 @@ impl Fonts {
                 Family::Mono => MONO,
                 _ => SANS,
             };
-            let mut f = pick(files, style, true)?;
+            let mut f = pick(files, style)?;
             if let Some((m, squeeze)) = known_metrics(&name) {
                 (f.metrics, f.squeeze) = (Some(m), squeeze);
             }
@@ -404,11 +400,15 @@ impl Fonts {
     }
 
     fn installed(name: &str, style: Style) -> Option<Found> {
-        if let Some(f) = pick(files_of(name), style, false).or_else(|| pick(files_of(name), style, true)) {
+        if let Some(f) = pick(files_of(name), style) {
             return Some(f);
         }
         if !files_of(name).is_empty() || known_metrics(name).is_some() || name.is_empty() {
             return None;
+        }
+        // Most files are named like the family.
+        if let Some(f) = pick(&[(name, DASH), (name, DASH_OTF), (name, DEJAVU)], style) {
+            return Some(f);
         }
         let v = by_name().get(name)?;
         let (p, i, b, it) = v.iter().max_by_key(|(p, _, b, i)| (*b == style.0) as u8 * 2 + (*i == style.1) as u8 * 2 + p.to_string_lossy().contains("Regular") as u8)?;
@@ -479,25 +479,25 @@ fn spare_faces(script: Script, style: Style, serif: bool) -> Vec<Arc<Face>> {
         }
         Script::Named(n) => {
             for stem in [format!("Noto{}{n}", if serif { "Serif" } else { "Sans" }), format!("NotoSans{n}"), format!("NotoNaskh{n}"), format!("NotoSerif{n}")] {
-                add(pick(&[(&stem, DASH), (&stem, DASH_OTF)], style, true));
+                add(pick(&[(&stem, DASH), (&stem, DASH_OTF)], style));
             }
             for f in ["Lohit-Devanagari.ttf", "Loma.otf", "Garuda.ttf", "KhmerOS.ttf", "LohitDevanagari.ttf"] {
-                add(find_file(f, true).map(|p| Found::new(p, (false, false))));
+                add(find_file(f).map(|p| Found::new(p, (false, false))));
             }
         }
         Script::Emoji => {
             for f in ["Symbola.ttf", "NotoEmoji-Regular.ttf", "NotoSansSymbols2-Regular.ttf", "NotoSansSymbols-Regular.ttf", "seguisym.ttf"] {
-                add(find_file(f, true).map(|p| Found::new(p, (false, false))));
+                add(find_file(f).map(|p| Found::new(p, (false, false))));
             }
         }
         Script::Common => {}
     }
     let (a, b) = if serif { (SERIF, SANS) } else { (SANS, SERIF) };
-    add(pick(&a[..1], style, true));
-    add(pick(&[("DejaVuSans", DEJAVU)], style, true));
-    add(pick(&b[..1], style, true));
+    add(pick(&a[..1], style));
+    add(pick(&[("DejaVuSans", DEJAVU)], style));
+    add(pick(&b[..1], style));
     for f in ["NotoSansMath-Regular.ttf", "NotoSansSymbols2-Regular.ttf", "NotoSansSymbols-Regular.ttf", "FreeSerif.ttf", "FreeSans.ttf", "Symbola.ttf"] {
-        add(find_file(f, true).map(|p| Found::new(p, (false, false))));
+        add(find_file(f).map(|p| Found::new(p, (false, false))));
     }
     out
 }

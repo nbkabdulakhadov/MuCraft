@@ -14,7 +14,6 @@ use crate::geom::Matrix;
 use crate::pdf::document::Document;
 use crate::pdf::object::{Dict, Object};
 use crate::raster::path::Path;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -23,8 +22,6 @@ use std::sync::{Arc, Mutex};
 
 pub struct Type1Program {
     pub font: Type1Font,
-    names: Vec<String>,
-    index: HashMap<String, u32>,
 }
 
 pub enum FontProgram {
@@ -65,9 +62,7 @@ impl FontProgram {
 
     fn from_type1(data: &[u8]) -> Option<FontProgram> {
         let font = Type1Font::parse(data).ok()?;
-        let names = font.glyph_names();
-        let index = names.iter().enumerate().map(|(i, n)| (n.clone(), i as u32)).collect();
-        Some(FontProgram::Type1(Type1Program { font, names, index }))
+        Some(FontProgram::Type1(Type1Program { font }))
     }
 
     /// The family name of an sfnt font.
@@ -109,7 +104,7 @@ impl FontProgram {
         match self {
             FontProgram::Sfnt(s) => gid <= u16::MAX as u32 && s.glyph_outline(gid as u16, sink),
             FontProgram::OpenTypeCff(_, c) | FontProgram::Cff(c) => gid <= u16::MAX as u32 && c.glyph_outline(gid as u16, sink),
-            FontProgram::Type1(t) => match t.names.get(gid as usize) {
+            FontProgram::Type1(t) => match t.font.glyph_name(gid) {
                 Some(n) => t.font.glyph_outline(n, sink),
                 None => false,
             },
@@ -122,7 +117,7 @@ impl FontProgram {
             FontProgram::Sfnt(s) => s.advance_width(gid.min(65535) as u16).map(|v| v as f32),
             FontProgram::OpenTypeCff(s, c) => s.advance_width(gid.min(65535) as u16).map(|v| v as f32).or_else(|| c.advance_width(gid.min(65535) as u16)),
             FontProgram::Cff(c) => c.advance_width(gid.min(65535) as u16),
-            FontProgram::Type1(t) => t.names.get(gid as usize).and_then(|n| t.font.advance_width(n)),
+            FontProgram::Type1(t) => t.font.glyph_name(gid).and_then(|n| t.font.advance_width(n)),
         }
     }
 
@@ -131,7 +126,7 @@ impl FontProgram {
             FontProgram::Sfnt(s) => s.glyph_by_name(name).map(|g| g as u32),
             FontProgram::OpenTypeCff(s, c) => c.gid_for_name(name).or_else(|| s.glyph_by_name(name)).map(|g| g as u32),
             FontProgram::Cff(c) => c.gid_for_name(name).map(|g| g as u32),
-            FontProgram::Type1(t) => t.index.get(name).copied(),
+            FontProgram::Type1(t) => t.font.glyph_index(name),
         }
     }
 
@@ -155,7 +150,7 @@ impl FontProgram {
             }
             FontProgram::Type1(t) => {
                 let e = t.font.encoding();
-                Some(std::array::from_fn(|i| e[i].as_ref().and_then(|n| t.index.get(n).copied())))
+                Some(std::array::from_fn(|i| e[i].as_ref().and_then(|n| t.font.glyph_index(n))))
             }
             FontProgram::Sfnt(_) => None,
         }

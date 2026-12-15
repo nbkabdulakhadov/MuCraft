@@ -4,7 +4,7 @@
 use super::cff::FontError;
 use super::outline::OutlineSink;
 use super::std_strings::STANDARD_ENCODING;
-use std::collections::HashMap;
+use std::ops::Range;
 
 const EEXEC_R: u16 = 55665;
 const CHARSTRING_R: u16 = 4330;
@@ -45,7 +45,17 @@ fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     if from >= hay.len() || needle.is_empty() || hay.len() < needle.len() {
         return None;
     }
-    (from..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+    // From one first byte to the next.
+    let (first, last) = (needle[0], hay.len() - needle.len());
+    let mut i = from;
+    while i <= last {
+        i += hay[i..=last].iter().position(|&c| c == first)?;
+        if &hay[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Simple PostScript-ish tokenizer over (possibly binary-laden) text.
@@ -120,14 +130,21 @@ pub struct Type1Font {
     matrix: [f32; 6],
     name: Option<String>,
     encoding: Vec<Option<String>>,
-    charstrings: HashMap<String, Vec<u8>>,
-    order: Vec<String>,
-    subrs: Vec<Vec<u8>>,
+    /// The decrypted private part, which the following point into. Glyphs
+    /// and subroutines are decrypted (with this many random bytes before
+    /// them, unless negative) when they are run.
+    private: Vec<u8>,
+    len_iv: i64,
+    /// Name and program of every glyph.
+    glyphs: Vec<(Range<usize>, Range<usize>)>,
+    /// The glyphs in the order of their names.
+    by_name: Vec<u32>,
+    subrs: Vec<Range<usize>>,
 }
 
 impl std::fmt::Debug for Type1Font {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Type1Font({:?}, {} glyphs)", self.name, self.charstrings.len())
+        write!(f, "Type1Font({:?}, {} glyphs)", self.name, self.glyphs.len())
     }
 }
 
@@ -277,7 +294,7 @@ fn parse_encoding(clear: &[u8]) -> Vec<Option<String>> {
 }
 
 /// Reads `<len> <RD-token> <binary>` at the tokenizer position.
-fn read_binary<'a>(t: &mut Tok<'a>, len: usize) -> Option<&'a [u8]> {
+fn read_binary(t: &mut Tok, len: usize) -> Option<Range<usize>> {
     let _rd = t.next()?;
     // Exactly one space separates the RD token from the binary data.
     let s = t.p + 1;
@@ -286,7 +303,7 @@ fn read_binary<'a>(t: &mut Tok<'a>, len: usize) -> Option<&'a [u8]> {
         return None;
     }
     t.p = e;
-    Some(&t.d[s..e])
+    Some(s..e)
 }
 
 impl Type1Font {
@@ -301,19 +318,12 @@ impl Type1Font {
             Some(p) => Tok { d: &private, p: p + 6 }.int().unwrap_or(4),
             None => 4,
         };
-        let dec = |cs: &[u8]| -> Vec<u8> {
-            if len_iv < 0 {
-                cs.to_vec()
-            } else {
-                decrypt(cs, CHARSTRING_R, len_iv as usize)
-            }
-        };
         // Subrs
-        let mut subrs: Vec<Vec<u8>> = Vec::new();
+        let mut subrs: Vec<Range<usize>> = Vec::new();
         if let Some(p) = find(&private, b"/Subrs", 0) {
             let mut t = Tok { d: &private, p: p + 6 };
             let count = t.int().unwrap_or(0).clamp(0, 65536) as usize;
-            subrs.resize(count, Vec::new());
+            subrs.resize(count, 0..0);
             let mut found = 0;
             let mut guard = 0;
             while found < count && guard < count * 8 + 16 {
@@ -327,7 +337,7 @@ impl Type1Font {
                     }
                     let Some(b) = read_binary(&mut t, len as usize) else { break };
                     if (0..count as i64).contains(&idx) {
-                        subrs[idx as usize] = dec(b);
+                        subrs[idx as usize] = b;
                     }
                     found += 1;
                 } else if tok == b"/CharStrings" {
@@ -336,16 +346,15 @@ impl Type1Font {
             }
         }
         // CharStrings
-        let mut charstrings = HashMap::new();
-        let mut order = Vec::new();
+        let mut glyphs: Vec<(Range<usize>, Range<usize>)> = Vec::new();
         let start = find(&private, b"/CharStrings", 0).ok_or_else(|| FontError("no CharStrings".into()))?;
         let mut t = Tok { d: &private, p: start + 12 };
         let count = t.int().unwrap_or(0).clamp(0, 65536) as usize;
         let mut guard = 0usize;
-        while charstrings.len() < count.max(1) * 2 && guard < 1_000_000 {
+        while glyphs.len() < count.max(1) * 2 && guard < 1_000_000 {
             guard += 1;
             let Some(tok) = t.next() else { break };
-            if tok == b"end" && charstrings.len() >= count {
+            if tok == b"end" && glyphs.len() >= count {
                 break;
             }
             if tok.first() != Some(&b'/') || tok.len() < 2 {
@@ -360,16 +369,37 @@ impl Type1Font {
                 continue;
             }
             let Some(b) = read_binary(&mut t, len as usize) else { break };
-            let name = String::from_utf8_lossy(&tok[1..]).into_owned();
-            if !charstrings.contains_key(&name) {
-                order.push(name.clone());
-            }
-            charstrings.insert(name, dec(b));
+            glyphs.push((save - tok.len() + 1..save, b));
         }
-        if charstrings.is_empty() {
+        if glyphs.is_empty() {
             return Err(FontError("empty CharStrings".into()));
         }
-        Ok(Type1Font { matrix, name, encoding, charstrings, order, subrs })
+        let mut by_name: Vec<u32> = (0..glyphs.len() as u32).collect();
+        let key = |i: u32| &private[glyphs[i as usize].0.clone()];
+        // Of two with the same name the later one counts.
+        by_name.sort_by(|a, b| key(*a).cmp(key(*b)).then(b.cmp(a)));
+        by_name.dedup_by(|a, b| key(*a) == key(*b));
+        Ok(Type1Font { matrix, name, encoding, private, len_iv, glyphs, by_name, subrs })
+    }
+
+    /// A program in the private part, ready to run.
+    fn program(&self, r: &Range<usize>) -> Vec<u8> {
+        let cs = &self.private[r.clone()];
+        if self.len_iv < 0 { cs.to_vec() } else { decrypt(cs, CHARSTRING_R, self.len_iv as usize) }
+    }
+
+    fn charstring(&self, name: &str) -> Option<Vec<u8>> {
+        Some(self.program(&self.glyphs[self.glyph_index(name)? as usize].1))
+    }
+
+    /// The number of a glyph, in the order of the file.
+    pub fn glyph_index(&self, name: &str) -> Option<u32> {
+        let key = |i: &u32| &self.private[self.glyphs[*i as usize].0.clone()];
+        self.by_name.binary_search_by(|i| key(i).cmp(name.as_bytes())).ok().map(|k| self.by_name[k])
+    }
+
+    pub fn glyph_name(&self, i: u32) -> Option<&str> {
+        std::str::from_utf8(&self.private[self.glyphs.get(i as usize)?.0.clone()]).ok()
     }
 
     pub fn font_matrix(&self) -> [f32; 6] {
@@ -385,26 +415,26 @@ impl Type1Font {
     }
 
     pub fn glyph_names(&self) -> Vec<String> {
-        self.order.clone()
+        self.glyphs.iter().map(|g| String::from_utf8_lossy(&self.private[g.0.clone()]).into_owned()).collect()
     }
 
     pub fn has_glyph(&self, name: &str) -> bool {
-        self.charstrings.contains_key(name)
+        self.glyph_index(name).is_some()
     }
 
     pub fn advance_width(&self, name: &str) -> Option<f32> {
-        let cs = self.charstrings.get(name)?;
+        let cs = self.charstring(name)?;
         let mut sink = NullSink;
         let mut it = T1::new(self, &mut sink);
-        it.run(cs, 0);
+        it.run(&cs, 0);
         it.width_set.then_some(it.width)
     }
 
     pub fn glyph_outline(&self, name: &str, sink: &mut dyn OutlineSink) -> bool {
-        let Some(cs) = self.charstrings.get(name) else { return false };
+        let Some(cs) = self.charstring(name) else { return false };
         let mut rec = Recorder { sink, any: false };
         let mut it = T1::new(self, &mut rec);
-        it.run(cs, 0);
+        it.run(&cs, 0);
         it.close();
         rec.any
     }
@@ -619,7 +649,7 @@ impl<'a, 's> T1<'a, 's> {
                     let n = self.pop() as i64;
                     if n >= 0 && (n as usize) < self.font.subrs.len() {
                         let font = self.font;
-                        self.run(&font.subrs[n as usize], depth + 1);
+                        self.run(&font.program(&font.subrs[n as usize]), depth + 1);
                     }
                 }
                 11 => return,
@@ -775,13 +805,13 @@ impl<'a, 's> T1<'a, 's> {
         let font = self.font;
         let width = self.width;
         let width_set = self.width_set;
-        if let Some(cs) = font.charstrings.get(bn) {
+        if let Some(cs) = &font.charstring(bn) {
             self.reset_glyph(0.0, 0.0);
             self.seac_depth = 1;
             self.run(cs, 1);
             self.close();
         }
-        if let Some(cs) = font.charstrings.get(an) {
+        if let Some(cs) = &font.charstring(an) {
             self.reset_glyph(adx - asb, ady);
             self.seac_depth = 1;
             self.run(cs, 1);
@@ -813,8 +843,8 @@ mod tests {
     use super::*;
     use crate::font::outline::RecordingSink;
 
-    fn afm_widths(path: &str) -> HashMap<String, f32> {
-        let mut m = HashMap::new();
+    fn afm_widths(path: &str) -> std::collections::HashMap<String, f32> {
+        let mut m = std::collections::HashMap::new();
         let Ok(t) = std::fs::read_to_string(path) else { return m };
         for line in t.lines() {
             if !line.starts_with("C ") {
