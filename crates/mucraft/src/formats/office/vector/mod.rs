@@ -1,6 +1,7 @@
 //! Drawings in formats other than the Windows metafiles, each read into a
 //! list of drawings in points with y down.
 
+mod dxf;
 mod pict;
 mod svm;
 
@@ -44,6 +45,9 @@ pub fn read(d: &[u8], ext: &str, fonts: &Fonts) -> Option<(&'static str, Pages)>
     if let Some(p) = svm::read(d, fonts) {
         return Some(("SVM", vec![p]));
     }
+    if let Some(p) = dxf::read(d, fonts) {
+        return Some(("DXF", p));
+    }
     if matches!(ext, "pct" | "pict" | "pic") || pict::is_pict(d) {
         if let Some(p) = pict::read(d, fonts) {
             return Some(("PICT", vec![p]));
@@ -53,7 +57,7 @@ pub fn read(d: &[u8], ext: &str, fonts: &Fonts) -> Option<(&'static str, Pages)>
 }
 
 /// How a piece of text is to look.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Label {
     pub family: String,
     /// Size of the em.
