@@ -4,6 +4,8 @@
 //! mucraft info  FILE [-p PASSWORD]
 //! mucraft draw  [-r DPI] [-o OUT] [-F png|ppm|pam|txt|pdf] [-A] [--[no-]overprint] [-T THREADS] [-p PASSWORD] FILE [PAGES]
 //! mucraft text  [-p PASSWORD] FILE [PAGES]
+//! mucraft extract [-o DIR] FILE [PAGES]
+//! mucraft overlay -o OUT.pdf [-u] [-z] FILE STAMP.pdf [PAGES]
 //! mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]
 //! ```
 //! PAGES: comma separated list of numbers or ranges ("1,3-5,N" where N = last).
@@ -24,7 +26,7 @@ fn usage() -> ! {
     eprintln!(
         "MuCraft {} — fast MIT-licensed PDF/XPS/EPUB/SVG/CBZ toolkit\n\n\
 usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft draw  [-r DPI] [-o OUT] [-F png|ppm|pam|txt|pdf] [-A] [--[no-]overprint] [-T THREADS] [-p PASSWORD] FILE [PAGES]\n  \
-mucraft convert [-o OUT.pdf] [-T THREADS] [-p PASSWORD] FILE [PAGES]   (a document of any kind as a PDF file)\n  mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n  \
+mucraft convert [-o OUT.pdf] [-T THREADS] [-p PASSWORD] FILE [PAGES]   (a document of any kind as a PDF file)\n  mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft extract [-o DIR] FILE [PAGES]   (images and fonts)\n  mucraft overlay -o OUT.pdf [-u] [-z] FILE STAMP.pdf [PAGES]   (STAMP over the pages; -u: under them)\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n  \
 mucraft clean [-d] [-z] [-O] [-L] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -d decompress, -z compress, -O object streams,\n                -L linearize; drops encryption)\n  \
 mucraft merge [-z] [-O] [-L] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft form  FILE                 (list form fields)\n  \
 mucraft fill  [-g [-z]] [-p PASSWORD] IN OUT NAME=VALUE ...  (incremental update; -g rewrites the file)\n  mucraft verify [-t CA.pem]... [-T] [-o] FILE   (signatures, time stamps, trust, revocation; -T: no system CAs, -o: online revocation)\n  \
@@ -410,6 +412,30 @@ fn cmd_text(a: &Args) {
     write_texts(&pages, a, &|p| doc.page(p).ok().map(|p| mucraft::text::extract_text(&p)));
 }
 
+/// Writes the images and fonts of a document into files.
+fn cmd_extract(a: &Args) {
+    let doc = open(a);
+    let pages = a.pages.as_deref().map(|p| parse_pages(Some(p), doc.page_count()));
+    let dir = std::path::PathBuf::from(a.out.as_deref().unwrap_or("."));
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("error: {}: {e}", dir.display());
+        exit(1)
+    }
+    let t = Instant::now();
+    let (images, fonts, bad) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicBool::new(false));
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    mucraft::pdf::extract::extract(&doc, pages.as_deref(), &|i| {
+        let name = dir.join(i.name());
+        if let Err(e) = std::fs::write(&name, &i.data) {
+            eprintln!("error: writing {}: {e}", name.display());
+            bad.store(true, relaxed);
+        }
+        if i.kind == "font" { &fonts } else { &images }.fetch_add(1, relaxed);
+    });
+    eprintln!("{} image(s) and {} font(s) in {:.1} ms", images.load(relaxed), fonts.load(relaxed), t.elapsed().as_secs_f64() * 1000.0);
+    exit(bad.load(relaxed) as i32)
+}
+
 fn cmd_bench(a: &Args) {
     if let Some(d) = open_other(&a.file) {
         let pages = parse_pages(a.pages.as_deref(), d.page_count());
@@ -534,6 +560,17 @@ fn cmd_merge(argv: &[String]) {
         })
         .collect();
     write_parts(&out, mucraft::pdf::writer::merge_parts(&list, write_opts(argv)));
+}
+
+/// Puts the pages of one document over or under those of another.
+fn cmd_overlay(argv: &[String]) {
+    let a = parse_args(&argv.iter().filter(|x| !matches!(x.as_str(), "-d" | "-z" | "-u")).cloned().collect::<Vec<_>>());
+    let (Some(out), Some(stamp)) = (a.out.clone(), a.pages.clone()) else { usage() };
+    let rest: Vec<&String> = argv.iter().filter(|x| !x.starts_with('-') && **x != out).collect();
+    let doc = open(&a);
+    let over = open(&parse_args(&[stamp]));
+    let pages = rest.get(2).map(|p| parse_pages(Some(p), doc.page_count()));
+    write_parts(&out, mucraft::pdf::overlay::overlay(&doc, &over, pages.as_deref(), argv.iter().any(|x| x == "-u"), write_opts(argv)));
 }
 
 fn cmd_form(argv: &[String]) {
@@ -937,6 +974,7 @@ fn main() {
     match cmd {
         "clean" => return cmd_clean(&argv[1..]),
         "merge" => return cmd_merge(&argv[1..]),
+        "overlay" => return cmd_overlay(&argv[1..]),
         "form" => return cmd_form(&argv[1..]),
         "fill" => return cmd_fill(&argv[1..]),
         "verify" => return cmd_verify(&argv[1..]),
@@ -951,6 +989,7 @@ fn main() {
             return write_out(&pos[1], mucraft::pdf::sign::add_validation_data(&doc, &mucraft::crypt::x509::system_anchors()));
         }
         "js" => return cmd_js(&argv[1..]),
+        "extract" => return cmd_extract(&parse_args(&argv[1..])),
         "redact" => return cmd_redact(&argv[1..]),
         _ => {}
     }

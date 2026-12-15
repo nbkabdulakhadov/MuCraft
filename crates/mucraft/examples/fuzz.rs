@@ -116,6 +116,13 @@ fn main() {
             }
             if let Ok(doc) = mucraft::Document::from_bytes(d.clone()) {
                 let n = doc.page_count().min(3);
+                if it % 4 == 0 {
+                    let o = mucraft::pdf::writer::WriteOptions::default();
+                    let v = mucraft::pdf::writer::clean(&doc, None, o).unwrap_or_default();
+                    let _ = mucraft::pdf::overlay::overlay(&doc, &doc, None, false, o).map(|o| o.into_vec());
+                    mucraft::pdf::extract::extract(&doc, None, &|i| drop(i.name()));
+                    let _ = mucraft::Document::from_bytes(v).map(|d| d.page_count());
+                }
                 for i in 0..n {
                     if let Ok(p) = doc.page(i) {
                         let _ = mucraft::render::render_page(&p, &mucraft::RenderOptions { zoom: 0.5, ..Default::default() });

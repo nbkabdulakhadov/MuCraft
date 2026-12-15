@@ -1174,121 +1174,11 @@ impl<'a> Interp<'a> {
     // Inline images
 
     fn inline_image(&mut self, lex: &mut Lexer<'_>, res: Option<&Arc<Dict>>) {
-        let mut d = Dict::new();
-        loop {
-            match lex.next_token() {
-                Token::Keyword(b"ID") => break,
-                Token::Eof => return,
-                Token::Name(k) => {
-                    let key = Name::new(&k);
-                    let v = match lex.next_token() {
-                        Token::Int(i) => Object::Int(i),
-                        Token::Real(r) => Object::Real(r),
-                        Token::Name(n) => Object::Name(Name::new(&n)),
-                        Token::String(s) => Object::String(Arc::from(s)),
-                        Token::ArrayOpen => parse_array(lex, 0),
-                        Token::DictOpen => parse_dict_body(lex, 0).map(Object::from).unwrap_or(Object::Null),
-                        Token::Keyword(b"true") => Object::Bool(true),
-                        Token::Keyword(b"false") => Object::Bool(false),
-                        Token::Keyword(b"ID") => break,
-                        _ => Object::Null,
-                    };
-                    d.insert(key, v);
-                }
-                _ => {}
-            }
-        }
-        // Expand abbreviations.
-        let expand = |n: &[u8]| -> Option<&'static [u8]> {
-            Some(match n {
-                b"G" => b"DeviceGray",
-                b"RGB" => b"DeviceRGB",
-                b"CMYK" => b"DeviceCMYK",
-                b"I" => b"Indexed",
-                b"AHx" => b"ASCIIHexDecode",
-                b"A85" => b"ASCII85Decode",
-                b"LZW" => b"LZWDecode",
-                b"Fl" => b"FlateDecode",
-                b"RL" => b"RunLengthDecode",
-                b"CCF" => b"CCITTFaxDecode",
-                b"DCT" => b"DCTDecode",
-                _ => return None,
-            })
-        };
-        let mut dd = Dict::new();
-        // Where both names of a key are given the short one counts, so it
-        // comes last.
-        let short = |k: &Name| matches!(k.as_bytes(), b"BPC" | b"CS" | b"D" | b"DP" | b"F" | b"H" | b"IM" | b"I" | b"W" | b"L");
-        for (k, v) in d.iter().filter(|e| !short(&e.0)).chain(d.iter().filter(|e| short(&e.0))) {
-            let key: &[u8] = match k.as_bytes() {
-                b"L" => b"Length",
-                b"BPC" => b"BitsPerComponent",
-                b"CS" => b"ColorSpace",
-                b"D" => b"Decode",
-                b"DP" => b"DecodeParms",
-                b"F" => b"Filter",
-                b"H" => b"Height",
-                b"IM" => b"ImageMask",
-                b"I" => b"Interpolate",
-                b"W" => b"Width",
-                other => other,
-            };
-            let v = match v {
-                Object::Name(n) => expand(n.as_bytes()).map(Object::name).unwrap_or_else(|| v.clone()),
-                Object::Array(a) => Object::Array(Arc::new(
-                    a.iter().map(|x| match x {
-                        Object::Name(n) => expand(n.as_bytes()).map(Object::name).unwrap_or_else(|| x.clone()),
-                        _ => x.clone(),
-                    }).collect(),
-                )),
-                _ => v.clone(),
-            };
-            dd.insert(Name::new(key), v);
-        }
-        // Resource-named colour space.
-        if let Some(Object::Name(n)) = dd.get(b"ColorSpace").cloned() {
-            if !matches!(n.as_bytes(), b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK" | b"Indexed" | b"Pattern") {
-                let cs = self.resource(res, b"ColorSpace", n.as_bytes());
-                if !cs.is_null() {
-                    dd.set(b"ColorSpace", cs);
-                }
-            }
-        }
-        // Data.
-        let data = lex.data;
-        let start = (lex.pos + 1).min(data.len());
-        let has_filter = dd.contains(b"Filter");
-        let mut end = None;
-        if !has_filter {
-            let w = dd.get_int(b"Width").unwrap_or(0).max(0) as usize;
-            let h = dd.get_int(b"Height").unwrap_or(0).max(0) as usize;
-            let is_mask = dd.get_bool(b"ImageMask").unwrap_or(false);
-            let bpc = if is_mask { 1 } else { dd.get_int(b"BitsPerComponent").unwrap_or(8).max(1) as usize };
-            let ncomp = if is_mask {
-                1
-            } else {
-                dd.get(b"ColorSpace").and_then(|c| ColorSpace::load(self.doc, c, res.map(|r| &**r))).map(|c| c.n()).unwrap_or(1)
-            };
-            let len = h * (w * ncomp * bpc).div_ceil(8);
-            if start + len <= data.len() {
-                end = Some(start + len);
-            }
-        }
-        let data_end = match end {
-            Some(e) => e,
-            None => find_ei(data, start).unwrap_or(data.len()),
-        };
-        let raw = data[start..data_end].to_vec();
-        // Skip past EI.
-        let mut p = data_end;
-        if let Some(e) = find_ei(data, data_end.saturating_sub(1).max(start)) {
-            p = e + 2;
-        }
-        lex.pos = p.min(data.len());
+        let Some((d, raw)) = read_inline(self.doc, lex, res.map(|r| &**r)) else { return };
         if self.hidden > 0 || !self.dev.wants_graphics() {
             return;
         }
-        if let Some(img) = Image::load_inline(self.doc, &dd, raw, res.map(|r| &**r)) {
+        if let Some(img) = Image::load_inline(self.doc, &d, raw, res.map(|r| &**r)) {
             self.paint_image(&img);
         }
     }
@@ -1427,6 +1317,123 @@ fn text_bounds(run: &TextRun) -> Rect {
         r = r.union(&b);
     }
     r
+}
+
+/// Reads an inline image after its `BI`: its dictionary with the full names
+/// of keys and values, and its data.
+pub(crate) fn read_inline(doc: &Document, lex: &mut Lexer<'_>, res: Option<&Dict>) -> Option<(Dict, Vec<u8>)> {
+    let mut d = Dict::new();
+    loop {
+        match lex.next_token() {
+            Token::Keyword(b"ID") => break,
+            Token::Eof => return None,
+            Token::Name(k) => {
+                let key = Name::new(&k);
+                let v = match lex.next_token() {
+                    Token::Int(i) => Object::Int(i),
+                    Token::Real(r) => Object::Real(r),
+                    Token::Name(n) => Object::Name(Name::new(&n)),
+                    Token::String(s) => Object::String(Arc::from(s)),
+                    Token::ArrayOpen => parse_array(lex, 0),
+                    Token::DictOpen => parse_dict_body(lex, 0).map(Object::from).unwrap_or(Object::Null),
+                    Token::Keyword(b"true") => Object::Bool(true),
+                    Token::Keyword(b"false") => Object::Bool(false),
+                    Token::Keyword(b"ID") => break,
+                    _ => Object::Null,
+                };
+                d.insert(key, v);
+            }
+            _ => {}
+        }
+    }
+    // Expand abbreviations.
+    let expand = |n: &[u8]| -> Option<&'static [u8]> {
+        Some(match n {
+            b"G" => b"DeviceGray",
+            b"RGB" => b"DeviceRGB",
+            b"CMYK" => b"DeviceCMYK",
+            b"I" => b"Indexed",
+            b"AHx" => b"ASCIIHexDecode",
+            b"A85" => b"ASCII85Decode",
+            b"LZW" => b"LZWDecode",
+            b"Fl" => b"FlateDecode",
+            b"RL" => b"RunLengthDecode",
+            b"CCF" => b"CCITTFaxDecode",
+            b"DCT" => b"DCTDecode",
+            _ => return None,
+        })
+    };
+    let mut dd = Dict::new();
+    // Where both names of a key are given the short one counts, so it
+    // comes last.
+    let short = |k: &Name| matches!(k.as_bytes(), b"BPC" | b"CS" | b"D" | b"DP" | b"F" | b"H" | b"IM" | b"I" | b"W" | b"L");
+    for (k, v) in d.iter().filter(|e| !short(&e.0)).chain(d.iter().filter(|e| short(&e.0))) {
+        let key: &[u8] = match k.as_bytes() {
+            b"L" => b"Length",
+            b"BPC" => b"BitsPerComponent",
+            b"CS" => b"ColorSpace",
+            b"D" => b"Decode",
+            b"DP" => b"DecodeParms",
+            b"F" => b"Filter",
+            b"H" => b"Height",
+            b"IM" => b"ImageMask",
+            b"I" => b"Interpolate",
+            b"W" => b"Width",
+            other => other,
+        };
+        let v = match v {
+            Object::Name(n) => expand(n.as_bytes()).map(Object::name).unwrap_or_else(|| v.clone()),
+            Object::Array(a) => Object::Array(Arc::new(
+                a.iter().map(|x| match x {
+                    Object::Name(n) => expand(n.as_bytes()).map(Object::name).unwrap_or_else(|| x.clone()),
+                    _ => x.clone(),
+                }).collect(),
+            )),
+            _ => v.clone(),
+        };
+        dd.insert(Name::new(key), v);
+    }
+    // Resource-named colour space.
+    if let Some(Object::Name(n)) = dd.get(b"ColorSpace").cloned() {
+        if !matches!(n.as_bytes(), b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK" | b"Indexed" | b"Pattern") {
+            let cs = res.map(|r| doc.dict_get(r, b"ColorSpace")).and_then(|c| c.as_dict().map(|c| doc.dict_get(c, n.as_bytes()))).unwrap_or(Object::Null);
+            if !cs.is_null() {
+                dd.set(b"ColorSpace", cs);
+            }
+        }
+    }
+    // Data.
+    let data = lex.data;
+    let start = (lex.pos + 1).min(data.len());
+    let has_filter = dd.contains(b"Filter");
+    let mut end = None;
+    if !has_filter {
+        let w = dd.get_int(b"Width").unwrap_or(0).max(0) as usize;
+        let h = dd.get_int(b"Height").unwrap_or(0).max(0) as usize;
+        let is_mask = dd.get_bool(b"ImageMask").unwrap_or(false);
+        let bpc = if is_mask { 1 } else { dd.get_int(b"BitsPerComponent").unwrap_or(8).max(1) as usize };
+        let ncomp = if is_mask {
+            1
+        } else {
+            dd.get(b"ColorSpace").and_then(|c| ColorSpace::load(doc, c, res)).map(|c| c.n()).unwrap_or(1)
+        };
+        let len = h * (w * ncomp * bpc).div_ceil(8);
+        if start + len <= data.len() {
+            end = Some(start + len);
+        }
+    }
+    let data_end = match end {
+        Some(e) => e,
+        None => find_ei(data, start).unwrap_or(data.len()),
+    };
+    let raw = data[start..data_end].to_vec();
+    // Skip past EI.
+    let mut p = data_end;
+    if let Some(e) = find_ei(data, data_end.saturating_sub(1).max(start)) {
+        p = e + 2;
+    }
+    lex.pos = p.min(data.len());
+    Some((dd, raw))
 }
 
 /// Finds an "EI" end-of-inline-image marker delimited by whitespace.

@@ -215,10 +215,20 @@ fn refs(o: &Object, out: &mut Vec<ObjRef>, depth: u32) {
     }
 }
 
+/// Objects put in the place of others, or added, by their numbers.
+pub type Changes = std::collections::HashMap<u32, Object>;
+
 /// All that the catalog leads to, as a file of its own.
 pub fn whole(doc: &Document, opts: WriteOptions) -> Output {
+    edited(doc, &Changes::new(), opts)
+}
+
+/// The same with objects changed. New ones have numbers from the document's
+/// count of objects on, and streams of them are as they are to be written.
+pub fn edited(doc: &Document, changes: &Changes, opts: WriteOptions) -> Output {
     doc.load_all_object_streams();
-    let mut seen = vec![0u32; doc.object_count()];
+    let get = |r: ObjRef| changes.get(&r.num).cloned().unwrap_or_else(|| doc.get(r));
+    let mut seen = vec![0u32; changes.keys().map(|k| *k as usize + 1).max().unwrap_or(0).max(doc.object_count())];
     let mut found: Vec<Object> = Vec::new();
     let mut next: Vec<ObjRef> = Vec::new();
     let mut visit = |r: ObjRef, next: &mut Vec<ObjRef>, count: &mut u32| {
@@ -242,7 +252,7 @@ pub fn whole(doc: &Document, opts: WriteOptions) -> Output {
         let parts: Vec<&[ObjRef]> = now.chunks(128).collect();
         for part in par_map(&parts, |p| {
             let mut to = Vec::new();
-            let objs: Vec<Object> = p.iter().map(|r| doc.get(*r)).collect();
+            let objs: Vec<Object> = p.iter().map(|r| get(*r)).collect();
             objs.iter().for_each(|o| refs(o, &mut to, 0));
             (objs, to)
         }) {

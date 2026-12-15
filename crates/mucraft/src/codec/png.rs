@@ -22,7 +22,42 @@ const PART: usize = 1 << 19;
 /// image has more than one; the result does not depend on the core count.
 pub fn encode_png(width: u32, height: u32, channels: u8, pixels: &[u8], level: u8) -> Vec<u8> {
     let bpp = channels.clamp(1, 4) as usize;
-    let parts = compress(width as usize, height as usize, bpp, pixels, level, &|out, start| {
+    encode(width, height, 8, [0, 4, 2, 6][bpp - 1], None, pixels, width as usize * bpp, bpp, level)
+}
+
+/// Samples as a PNG file holds them: `bits` for each, the colour type (0
+/// gray, 2 RGB, 3 with a palette), and rows that start at whole bytes.
+pub fn encode_rows(width: u32, height: u32, bits: u8, kind: u8, palette: Option<&[u8]>, rows: &[u8]) -> Vec<u8> {
+    let n = if kind == 2 { 3 } else { 1 };
+    let len = (width as usize * n * bits as usize).div_ceil(8);
+    encode(width, height, bits, kind, palette, rows, len, (n * bits as usize).div_ceil(8), 3)
+}
+
+/// A PNG file around data that is compressed already.
+pub fn wrap(width: u32, height: u32, bits: u8, kind: u8, palette: Option<&[u8]>, data: &[u8]) -> Vec<u8> {
+    let mut out = head(width, height, bits, kind, palette, data.len());
+    chunk(&mut out, b"IDAT", data);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn head(width: u32, height: u32, bits: u8, kind: u8, palette: Option<&[u8]>, size: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(size + 1024);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[bits, kind, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    if let Some(p) = palette {
+        chunk(&mut out, b"PLTE", p);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode(width: u32, height: u32, bits: u8, kind: u8, palette: Option<&[u8]>, pixels: &[u8], row_len: usize, bpp: usize, level: u8) -> Vec<u8> {
+    let parts = compress(row_len, height as usize, bpp, pixels, level, &|out, start| {
         // An IDAT chunk: length, type, data, CRC.
         if start {
             out.extend_from_slice(b"\0\0\0\0IDAT");
@@ -33,20 +68,7 @@ pub fn encode_png(width: u32, height: u32, channels: u8, pixels: &[u8], level: u
             out.extend_from_slice(&crc.to_be_bytes());
         }
     });
-    let mut out = Vec::with_capacity(parts.0.iter().map(|p| p.len()).sum::<usize>() + 128);
-    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.push(8);
-    ihdr.push(match bpp {
-        1 => 0,
-        2 => 4,
-        3 => 2,
-        _ => 6,
-    });
-    ihdr.extend_from_slice(&[0, 0, 0]);
-    chunk(&mut out, b"IHDR", &ihdr);
+    let mut out = head(width, height, bits, kind, palette, parts.0.iter().map(|p| p.len()).sum());
     parts.0.iter().for_each(|p| out.extend_from_slice(p));
     chunk(&mut out, b"IDAT", &parts.1.to_be_bytes());
     chunk(&mut out, b"IEND", &[]);
@@ -56,7 +78,7 @@ pub fn encode_png(width: u32, height: u32, channels: u8, pixels: &[u8], level: u
 /// Pixels as the zlib stream of a PNG: rows with their filters, as PDF's
 /// FlateDecode reads them with a PNG predictor.
 pub fn flate_rows(width: usize, height: usize, bpp: usize, pixels: &[u8], level: u8) -> Vec<u8> {
-    let (parts, sum) = compress(width, height, bpp, pixels, level, &|_, _| {});
+    let (parts, sum) = compress(width * bpp, height, bpp, pixels, level, &|_, _| {});
     let mut out = parts.concat();
     out.extend_from_slice(&sum.to_be_bytes());
     out
@@ -64,8 +86,7 @@ pub fn flate_rows(width: usize, height: usize, bpp: usize, pixels: &[u8], level:
 
 /// The parts of the zlib stream of an image, without the checksum, which
 /// is returned beside them; `wrap` is called at the start and end of each.
-fn compress(width: usize, rows: usize, bpp: usize, pixels: &[u8], level: u8, wrap: &(dyn Fn(&mut Vec<u8>, bool) + Sync)) -> (Vec<Vec<u8>>, u32) {
-    let row_len = width * bpp;
+fn compress(row_len: usize, rows: usize, bpp: usize, pixels: &[u8], level: u8, wrap: &(dyn Fn(&mut Vec<u8>, bool) + Sync)) -> (Vec<Vec<u8>>, u32) {
     let per = PART.div_ceil(row_len + 1).max(1);
     let starts: Vec<usize> = (0..rows.max(1)).step_by(per).collect();
     let parts = par_map(&starts, |&y0| {
