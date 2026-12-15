@@ -917,6 +917,10 @@ pub fn apply(filter: &Element, prims: &Element, source: Buf, background: Option<
                             o.px[y * w + x] = match n {
                                 4 => [data[i] as f32 / 255.0, data[i + 1] as f32 / 255.0, data[i + 2] as f32 / 255.0, data[i + 3] as f32 / 255.0],
                                 3 => [data[i] as f32 / 255.0, data[i + 1] as f32 / 255.0, data[i + 2] as f32 / 255.0, 1.0],
+                                _ if img.gray => {
+                                    let v = data[i] as f32 / 255.0;
+                                    [v, v, v, 1.0]
+                                }
                                 _ => [data[i] as f32 / 255.0; 4],
                             };
                         }

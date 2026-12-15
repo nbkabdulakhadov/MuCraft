@@ -517,6 +517,7 @@ fn blank_pixels(img: &mut Image, ctm: &Matrix, regions: &Regions) -> bool {
                 let o = (py * w + px) * n;
                 match n {
                     // A stencil mask: no longer painted here.
+                    // (gray: black).
                     1 => data[o] = 0,
                     3 => data[o..o + 3].fill(0),
                     _ => {
@@ -543,6 +544,11 @@ fn image_object(ctx: &mut Ctx, img: &Image) -> Object {
         d.set(b"Interpolate", Object::Bool(true));
     }
     match img.n {
+        1 if img.gray => {
+            d.set(b"ColorSpace", Object::name(b"DeviceGray"));
+            d.set(b"BitsPerComponent", Object::Int(8));
+            Object::Ref(ctx.stream(d, img.data.to_vec()))
+        }
         1 => {
             // Stencil mask: 1 bit, 0 paints.
             let stride = w.div_ceil(8);

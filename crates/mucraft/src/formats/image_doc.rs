@@ -84,7 +84,7 @@ pub fn decode_image_file(d: &[u8]) -> Option<Image> {
             for (c, &al) in colour.chunks_exact(3).zip(&a) {
                 px.extend_from_slice(&[c[0].min(al), c[1].min(al), c[2].min(al), al]);
             }
-            return Some(Image { w: j.width, h: j.height, n: 4, data: Arc::new(px), interpolate: true });
+            return Some(Image { w: j.width, h: j.height, n: 4, gray: false, data: Arc::new(px), interpolate: true });
         }
         let px: Vec<u8> = colour.chunks_exact(ch as usize).zip(&a).flat_map(|(c, &al)| c.iter().copied().chain(std::iter::once(al))).collect();
         return Some(image_from_pixels(j.width, j.height, ch + 1, px));

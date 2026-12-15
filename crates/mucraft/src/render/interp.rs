@@ -1021,11 +1021,19 @@ impl<'a> Interp<'a> {
         let iw = self.doc.dict_get_int(&s.dict, b"Width").unwrap_or(0) as f32;
         let ih = self.doc.dict_get_int(&s.dict, b"Height").unwrap_or(0) as f32;
         let reduced = want.0 * 10.0 <= iw && want.1 * 10.0 <= ih;
-        let want_arg = if reduced { want } else { (0.0, 0.0) };
+        let bilevel = self.doc.dict_get(&s.dict, b"ImageMask").as_bool() == Some(true) || self.doc.dict_get_int(&s.dict, b"BitsPerComponent") == Some(1);
+        let want_arg = if reduced || bilevel { want } else { (0.0, 0.0) };
+        // What the decoded image depends on besides the object.
+        let scale = if bilevel {
+            let (fx, fy) = super::image::bilevel_shrink(iw as usize, ih as usize, want);
+            (fx << 16 | fy << 1) as u32
+        } else {
+            reduced as u32
+        };
         let caches = &self.doc.inner.resources;
         let img = match id {
             Some(r) => {
-                let key = (r, reduced as u32);
+                let key = (r, scale);
                 let hit = caches.images.lock().unwrap().get(&key).cloned();
                 match hit {
                     Some(i) => i,
@@ -1052,7 +1060,7 @@ impl<'a> Interp<'a> {
 
     fn paint_image(&mut self, img: &Image) {
         let ctm = self.gs.ctm;
-        if img.n == 1 {
+        if img.is_stencil() {
             if self.gs.fill_pat.is_some() && !self.forced_color {
                 let pat = self.gs.fill_pat.clone().unwrap();
                 self.dev.clip_image_mask(img, &ctm);

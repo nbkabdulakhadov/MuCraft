@@ -4,7 +4,7 @@
 use super::cache::{DocCaches, GlyphBitmap, GlyphKey};
 use super::device::{CmykConv, Device, Ink, Paint, PaintState, TextRun};
 use super::image::Image;
-use super::sample::Sampler;
+use super::sample::{grid_fit, Sampler};
 use super::shading::{ShadeKind, Shading};
 use crate::codec::par_bands;
 use crate::geom::{IRect, Matrix, Rect};
@@ -712,7 +712,7 @@ impl<'a> DrawDevice<'a> {
         let plain = layer.shape.is_none() && layer.galpha.is_none() && layer.ink.is_none();
         let masked = self.clips.last().unwrap().mask.is_some();
         let dst = &mut layer.pix;
-        if s.n != 3 || dst.n < 3 || alpha < 1.0 || blend != BlendMode::Normal || masked || !plain || area.intersect(&dst.rect()) != area {
+        if s.n == 4 || dst.n < 3 || alpha < 1.0 || blend != BlendMode::Normal || masked || !plain || area.intersect(&dst.rect()) != area {
             return false;
         }
         let (n, stride) = (dst.n, dst.stride());
@@ -720,17 +720,20 @@ impl<'a> DrawDevice<'a> {
         let rows = (area.y0 - dst.y) as usize * stride..(area.y1 - dst.y) as usize * stride;
         let min = (1usize << 15).div_ceil(area.width() as usize);
         par_bands(&mut dst.data[rows], stride, min, |first, band| {
-            let (mut tmp, mut rgb) = (Vec::new(), vec![0u8; if n == 3 { 0 } else { area.width() as usize * 3 }]);
+            let direct = s.n == n;
+            let (mut tmp, mut px) = (Vec::new(), vec![0u8; if direct { 0 } else { area.width() as usize * s.n }]);
             for (k, row) in band.chunks_exact_mut(stride).enumerate() {
                 let cols = s.span(first + k);
                 let out = &mut row[left + cols.start * n..left + cols.end * n];
-                if n == 3 {
+                if direct {
                     s.row(first + k, cols, out, &mut tmp);
-                } else {
-                    s.row(first + k, cols, &mut rgb, &mut tmp);
-                    for (o, p) in out.chunks_exact_mut(4).zip(rgb.chunks_exact(3)) {
-                        o.copy_from_slice(&[p[0], p[1], p[2], 255]);
-                    }
+                    continue;
+                }
+                s.row(first + k, cols, &mut px, &mut tmp);
+                match (s.n, n) {
+                    (1, 3) => out.chunks_exact_mut(3).zip(&px).for_each(|(o, &v)| o.copy_from_slice(&[v; 3])),
+                    (1, _) => out.chunks_exact_mut(4).zip(&px).for_each(|(o, &v)| o.copy_from_slice(&[v, v, v, 255])),
+                    _ => out.chunks_exact_mut(4).zip(px.chunks_exact(3)).for_each(|(o, p)| o.copy_from_slice(&[p[0], p[1], p[2], 255])),
                 }
             }
         });
@@ -893,6 +896,7 @@ impl Device for DrawDevice<'_> {
     }
 
     fn fill_image(&mut self, img: &Image, ctm: &Matrix, alpha: f32, blend: BlendMode) {
+        let ctm = &grid_fit(img, ctm);
         let area = ctm.transform_rect(&Rect::new(0.0, 0.0, 1.0, 1.0)).round_out().intersect(&self.scissor());
         if area.is_empty() {
             return;
@@ -900,7 +904,7 @@ impl Device for DrawDevice<'_> {
         self.cur_ink = None;
         let ko = self.ko_begin(area.to_rect());
         if let Some(s) = Sampler::new(img, ctm, area) {
-            if !self.copy_image(&s, area, alpha, blend) {
+            if img.is_stencil() || !self.copy_image(&s, area, alpha, blend) {
                 let mut rgba = std::mem::take(&mut self.rowbuf);
                 s.rows(|j, cols, px| {
                     let src = match s.n {
@@ -909,6 +913,7 @@ impl Device for DrawDevice<'_> {
                             rgba.clear();
                             match n {
                                 3 => rgba.extend(px.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255])),
+                                _ if img.gray => rgba.extend(px.iter().flat_map(|&v| [v, v, v, 255])),
                                 _ => rgba.extend(px.iter().flat_map(|&a| [a; 4])),
                             }
                             &rgba[..]
@@ -926,6 +931,7 @@ impl Device for DrawDevice<'_> {
 
     fn fill_image_mask(&mut self, img: &Image, ctm: &Matrix, ps: &PaintState) {
         let Paint::Solid(rgb) = ps.paint else { return };
+        let ctm = &grid_fit(img, ctm);
         let area = ctm.transform_rect(&Rect::new(0.0, 0.0, 1.0, 1.0)).round_out().intersect(&self.scissor());
         if area.is_empty() {
             return;
@@ -954,6 +960,7 @@ impl Device for DrawDevice<'_> {
 
     fn clip_image_mask(&mut self, img: &Image, ctm: &Matrix) {
         let prev = self.clip().clone();
+        let ctm = &grid_fit(img, ctm);
         let area = ctm.transform_rect(&Rect::new(0.0, 0.0, 1.0, 1.0)).round_out().intersect(&prev.scissor);
         if area.is_empty() {
             self.push_clip(Clip { scissor: IRect::EMPTY, mask: None });
