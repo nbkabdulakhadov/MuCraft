@@ -72,7 +72,9 @@ impl<'a> Cfb<'a> {
             let v: Vec<u32> = (0..sector / 4).map(|i| if s.is_empty() { u32::MAX } else { u32_at(s, 4 * i) }).collect();
             f.fat.extend(v);
         }
-        let dir = f.chain(u32_at(d, 48), usize::MAX);
+        let mut dir = f.chain(u32_at(d, 48), usize::MAX);
+        // The last entry of a file that was cut off.
+        dir.resize(dir.len().next_multiple_of(128), 0);
         for e in dir.chunks_exact(128) {
             let n = (u16_at(e, 64) as usize).min(64) / 2;
             let name: Vec<u16> = (0..n).map(|i| u16_at(e, 2 * i)).take_while(|c| *c != 0).collect();
@@ -195,4 +197,55 @@ impl<'a> Cfb<'a> {
         let [t, a] = out;
         (t, a)
     }
+}
+
+/// A file with these streams in its root, for tests.
+#[cfg(test)]
+pub(super) fn make(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut d = MAGIC.to_vec();
+    d.resize(512, 0);
+    d[26..34].copy_from_slice(&[3, 0, 0xFE, 0xFF, 9, 0, 6, 0]);
+    d[60..64].copy_from_slice(&END.to_le_bytes());
+    d[68..72].copy_from_slice(&END.to_le_bytes());
+    d[44] = 1;
+    (1..109).for_each(|i| d[76 + 4 * i..80 + 4 * i].fill(0xFF));
+    // Sector 0 is the allocation table, then comes the directory.
+    let dir_sectors = (files.len() + 1).div_ceil(4);
+    let mut fat = vec![0xFFFF_FFFDu32];
+    let chain = |fat: &mut Vec<u32>, n: usize| {
+        let at = fat.len() as u32;
+        (1..n as u32).for_each(|i| fat.push(at + i));
+        fat.push(END);
+        at
+    };
+    let dir = chain(&mut fat, dir_sectors);
+    d[48..52].copy_from_slice(&dir.to_le_bytes());
+    let mut names = Vec::new();
+    let mut body = Vec::new();
+    let mut entry = |name: &str, kind: u8, right: u32, child: u32, start: u32, size: usize| {
+        let mut e = vec![0u8; 128];
+        for (i, c) in name.encode_utf16().enumerate() {
+            e[2 * i..2 * i + 2].copy_from_slice(&c.to_le_bytes());
+        }
+        e[64] = 2 * name.encode_utf16().count() as u8 + 2;
+        e[66] = kind;
+        for (p, v) in [(68, u32::MAX), (72, right), (76, child), (116, start), (120, size as u32)] {
+            e[p..p + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        names.extend(e);
+    };
+    entry("Root Entry", 5, u32::MAX, 1, END, 0);
+    for (i, (name, data)) in files.iter().enumerate() {
+        let start = chain(&mut fat, data.len().div_ceil(512).max(1));
+        entry(name, 2, if i + 1 < files.len() { i as u32 + 2 } else { u32::MAX }, u32::MAX, start, data.len());
+        body.extend_from_slice(data);
+        body.resize(body.len().next_multiple_of(512).max(512 * (start as usize - dir_sectors)), 0);
+    }
+    assert!(fat.len() <= 128);
+    fat.resize(128, u32::MAX);
+    d.extend(fat.iter().flat_map(|v| v.to_le_bytes()));
+    names.resize(512 * dir_sectors, 0);
+    d.extend(names);
+    d.extend(body);
+    d
 }

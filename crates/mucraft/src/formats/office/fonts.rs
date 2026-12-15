@@ -7,7 +7,7 @@
 
 use crate::font::{encodings, glyphlist};
 use crate::render::font::{FontProgram, PdfFont};
-use crate::render::fontsub::{self, classify, load_cjk, Cjk, Family};
+use crate::render::fontsub::{self, classify, load_cjk, load_cjk_style, Cjk, Family};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -29,6 +29,8 @@ pub struct Face {
     pub gap: f32,
     /// The style is imitated: the file has no bold or no italic.
     pub fake_bold: bool,
+    /// Bold is what was asked for.
+    pub bold: bool,
     pub fake_italic: bool,
     direct: OnceLock<Vec<(u32, f32)>>,
     others: RwLock<HashMap<char, Option<(u32, f32)>>>,
@@ -47,6 +49,7 @@ impl Face {
             descent,
             gap,
             fake_bold: bold && !sub.style.0,
+            bold,
             fake_italic: italic && !sub.style.1,
             direct: OnceLock::new(),
             others: RwLock::default(),
@@ -422,7 +425,7 @@ impl Fonts {
             return Some((face.clone(), g, a));
         }
         let script = script_of(c);
-        let style = (face.fake_bold || face.font.name.contains("Bold"), false);
+        let style = (face.bold, false);
         let key = (script, style, serif);
         let known = self.spare.read().unwrap().get(&key).cloned();
         let list = match known {
@@ -472,8 +475,11 @@ fn spare_faces(script: Script, style: Style, serif: bool) -> Vec<Arc<Face>> {
     };
     match script {
         Script::Cjk(c) => {
+            let bold = style.0.then(|| load_cjk_style(c, serif, true)).flatten();
+            if let Some(p) = bold {
+                return vec![Arc::new(Face::new(p, &Found::new(PathBuf::new(), (true, false)), true, false))];
+            }
             if let Some(p) = load_cjk(c, serif) {
-                add(None);
                 return vec![Arc::new(Face::new(p, &Found::new(PathBuf::new(), (false, false)), style.0, style.1))];
             }
         }

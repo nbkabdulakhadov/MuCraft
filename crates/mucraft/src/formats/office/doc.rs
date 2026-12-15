@@ -1527,7 +1527,7 @@ impl Doc {
                 }
                 if file.is_none() && s.kind != 75 {
                     // A drawing of its own, such as text art.
-                    let drawing = escher::word_drawing(&s, [0.0, 0.0, fw, fh], 1.0 / 12700.0, w, &[], &mut |_, _| None);
+                    let drawing = escher::word_drawing(&s, [0.0, 0.0, fw, fh], w, &[], &mut |_, _| None);
                     return w.inline(fw, fh, &drawing);
                 }
             }
@@ -1573,7 +1573,7 @@ impl Doc {
         let (bw, bh) = ((b[2] - b[0]).max(0.01), (b[3] - b[1]).max(0.01));
         let pics = std::mem::take(&mut self.pictures);
         let cps = self.d.plc(place, 22).0;
-        let drawing = escher::word_drawing(s, [0.0, 0.0, bw, bh], 1.0 / 12700.0, w, &pics, &mut |w, s| {
+        let drawing = escher::word_drawing(s, [0.0, 0.0, bw, bh], w, &pics, &mut |w, s| {
             if let Some((t, font, size, bold, italic)) = escher::art_text(s) {
                 w.open();
                 let color = s.props.get(0x181).map(|v| [v as u8, (v >> 8) as u8, (v >> 16) as u8]);

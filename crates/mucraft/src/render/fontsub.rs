@@ -284,14 +284,19 @@ pub(crate) fn font_index() -> &'static HashMap<String, PathBuf> {
 /// A system font covering a CJK collection (serif or sans), picking the
 /// matching face of a collection.
 pub fn load_cjk(cjk: Cjk, serif: bool) -> Option<Arc<FontProgram>> {
-    type CjkCache = Mutex<HashMap<(Cjk, bool), Option<Arc<FontProgram>>>>;
+    load_cjk_style(cjk, serif, false)
+}
+
+/// The same; `bold` looks for the bold files only.
+pub fn load_cjk_style(cjk: Cjk, serif: bool, bold: bool) -> Option<Arc<FontProgram>> {
+    type CjkCache = Mutex<HashMap<(Cjk, bool, bool), Option<Arc<FontProgram>>>>;
     static C: OnceLock<CjkCache> = OnceLock::new();
     let cache = C.get_or_init(Default::default);
-    if let Some(v) = cache.lock().unwrap().get(&(cjk, serif)) {
+    if let Some(v) = cache.lock().unwrap().get(&(cjk, serif, bold)) {
         return v.clone();
     }
     let mut found = None;
-    if let Ok(p) = std::env::var("MUCRAFT_CJK_FONT") {
+    if let Some(p) = std::env::var("MUCRAFT_CJK_FONT").ok().filter(|_| !bold) {
         if let Ok(d) = std::fs::read(&p) {
             found = FontProgram::from_file_bytes(d).map(Arc::new);
         }
@@ -301,7 +306,15 @@ pub fn load_cjk(cjk: Cjk, serif: bool) -> Option<Arc<FontProgram>> {
         if found.is_some() {
             break;
         }
-        let Some(path) = index.get(&name.to_lowercase()) else { continue };
+        let mut name = name.to_lowercase();
+        if bold {
+            // The sans or serif one, not a file of the other kind.
+            if !name.contains("-regular") || name.contains("serif") != serif {
+                continue;
+            }
+            name = name.replace("-regular", "-bold");
+        }
+        let Some(path) = index.get(&name) else { continue };
         let Ok(data) = std::fs::read(path) else { continue };
         let data: Arc<[u8]> = Arc::from(data);
         let faces = if data.get(0..4) == Some(b"ttcf") { u32::from_be_bytes(data[8..12].try_into().unwrap()).min(64) } else { 1 };
@@ -319,7 +332,7 @@ pub fn load_cjk(cjk: Cjk, serif: bool) -> Option<Arc<FontProgram>> {
             found = first.map(Arc::new);
         }
     }
-    cache.lock().unwrap().insert((cjk, serif), found.clone());
+    cache.lock().unwrap().insert((cjk, serif, bold), found.clone());
     found
 }
 

@@ -6,6 +6,7 @@ mod body;
 mod book;
 mod cfb;
 mod chart;
+mod deck;
 mod doc;
 mod doc6;
 mod docx;
@@ -20,6 +21,8 @@ mod math;
 mod metafile;
 mod numfmt;
 mod package;
+mod ppt;
+mod ppt95;
 mod preset;
 mod props;
 mod rtf;
@@ -73,6 +76,10 @@ pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
         if let Some(s) = c.stream("Workbook").or_else(|| c.stream("Book")) {
             return Some(xls::read(&s, c.summary()).and_then(|p| xlsx::open(p, "xl/workbook.xml", "XLS")));
         }
+        if let Some(s) = c.stream("PowerPoint Document") {
+            let p = if ppt95::is_old(&s) { ppt95::read(&c, &s) } else { ppt::read(&c) };
+            return Some(p.and_then(|p| slides::open(p, "ppt/presentation.xml", "PPT")).map(|d| Box::new(d) as Box<dyn PagedDocument>));
+        }
         return None;
     }
     if let Some((kind, p)) = tabular::read(d, ext) {
@@ -90,7 +97,7 @@ pub fn open(z: Zip) -> Result<Box<dyn PagedDocument>> {
     let root = p.xml(&main).map(|d| d.root().name().to_string()).unwrap_or_default();
     match root.as_str() {
         "document" => Ok(Box::new(docx::open(p, &main)?)),
-        "presentation" => Ok(Box::new(slides::open(p, &main)?)),
+        "presentation" => Ok(Box::new(slides::open(p, &main, "PPTX")?)),
         "workbook" => xlsx::open(p, &main, "XLSX"),
         _ => Err(Error::Unsupported("this kind of Office document".into())),
     }
@@ -263,7 +270,7 @@ mod tests {
             ("ppt/m1.xml", sheet("sldMaster", master).replace("</p:sldMaster>", "<p:txStyles><p:titleStyle><a:lvl1pPr algn='r'><a:defRPr sz='2000'/></a:lvl1pPr></p:titleStyle></p:txStyles></p:sldMaster>")),
         ];
         let files: Vec<(&str, &str)> = files.iter().map(|f| (f.0, f.1.as_str())).collect();
-        slides::open(package::Package::new(zip(&files)), "ppt/presentation.xml").unwrap()
+        slides::open(package::Package::new(zip(&files)), "ppt/presentation.xml", "PPTX").unwrap()
     }
 
     #[test]

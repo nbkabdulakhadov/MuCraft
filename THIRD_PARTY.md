@@ -50,8 +50,10 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## Office preset shapes
+## Office preset shapes, PowerPoint 95
 
+`crates/mucraft/src/formats/office/ppt95.rs` follows the notes on the records
+of PowerPoint 95 in `craft-ppt-binary`, and
 `crates/mucraft/src/formats/office/preset/` (all but `geo.rs` and `mod.rs`)
 is adapted from `craft-drawingml` of
 [craft-libs](https://github.com/storytold/craft-libs), which is licensed under

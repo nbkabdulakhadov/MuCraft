@@ -483,7 +483,9 @@ fn sheet(s: &Sheet, rels: &mut String) -> String {
     for (n, list) in [("rowBreaks", &s.row_breaks), ("colBreaks", &s.col_breaks)] {
         if !list.is_empty() {
             let _ = write!(x, "<{n}>");
-            list.iter().for_each(|b| drop(write!(x, "<brk id=\"{b}\"/>")));
+            for b in list {
+                let _ = write!(x, "<brk id=\"{b}\"/>");
+            }
             let _ = write!(x, "</{n}>");
         }
     }

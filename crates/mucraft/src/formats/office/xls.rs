@@ -745,14 +745,20 @@ impl Reader {
             if matches!(kind, 0x19 | 0x14) {
                 continue;
             }
-            let at = [0.0, 0.0, 0.0, 0.0];
+            // About the size that the cells give: groups scale to it, but the
+            // text in them does not.
+            let v = |i: usize| u16_at(a, 2 * i) as u32;
+            let width = |c: u32| s.columns.iter().find(|k| (k.first..=k.last).contains(&c)).map_or(s.usual.0, |k| k.width).unwrap_or(8.43) * 5.25 + 3.0;
+            let height = |r: u32| s.rows.get(&r).and_then(|r| r.height).or(s.usual.1).unwrap_or(12.75);
+            let across = (v(1)..v(5).min(v(1) + 300)).map(width).sum::<f32>() + v(6) as f32 / 1024.0 * width(v(5)) - v(2) as f32 / 1024.0 * width(v(1));
+            let down = (v(3)..v(7).min(v(3) + 3000)).map(height).sum::<f32>() + v(8) as f32 / 256.0 * height(v(7)) - v(4) as f32 / 256.0 * height(v(3));
+            let at = if x.group.is_some() { [0.0, 0.0, across.max(1.0), down.max(1.0)] } else { [0.0; 4] };
             let mut body = |x: &Shape| {
                 let t = texts.get(find.text(x)?)?;
                 Some(format!("<txBody>{}{t}</txBody>", escher::body_props(x)))
             };
             let mut object = |x: &Shape| objects.get(find.object(x)?)?.1.as_ref().map(|id| book::chart_frame(id));
-            let d = escher::plain_drawing(x, at, 1.0 / 12700.0, &look, &mut body, &mut object);
-            let v = |i: usize| u16_at(a, 2 * i);
+            let d = escher::plain_drawing(x, at, &look, &mut body, &mut object);
             let corner = |n: &str, i: usize| format!("<{n}><col>{}</col><colPart>{}</colPart><row>{}</row><rowPart>{}</rowPart></{n}>", v(i), v(i + 1) as f32 / 1024.0, v(i + 2), v(i + 3) as f32 / 256.0);
             let _ = write!(s.drawing, "<twoCellAnchor>{}{}{d}</twoCellAnchor>", corner("from", 1), corner("to", 5));
         }

@@ -54,7 +54,7 @@ struct Slide<'a> {
     master: Option<&'a Sheet>,
 }
 
-pub fn open(package: Package, main: &str) -> Result<OfficeDocument> {
+pub fn open(package: Package, main: &str, kind: &'static str) -> Result<OfficeDocument> {
     let dom = package.xml(main).ok_or_else(|| Error::Syntax("no presentation part".into()))?;
     let rels = package.rels(main);
     let root = dom.root();
@@ -100,7 +100,7 @@ pub fn open(package: Package, main: &str) -> Result<OfficeDocument> {
     if pages.is_empty() {
         return Err(Error::Syntax("presentation without slides".into()));
     }
-    Ok(OfficeDocument::new("PPTX", pages, Resources::new(package, fonts)))
+    Ok(OfficeDocument::new(kind, pages, Resources::new(package, fonts)))
 }
 
 /// What a placeholder is: its kind and number.
