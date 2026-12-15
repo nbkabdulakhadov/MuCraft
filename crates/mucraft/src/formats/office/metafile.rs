@@ -3,11 +3,12 @@
 //! in Office documents are often kept in them.
 
 use super::draw::{Draw, Fill, Pen};
-use super::fonts::{symbol_char, Fonts};
-use super::text::{CharStyle, Frag};
+use super::fonts::Fonts;
+use super::text::CharStyle;
 use crate::geom::{Matrix, Rect};
 use crate::raster::path::Path;
 use crate::raster::stroke::LineCap;
+use crate::util::codepage;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -79,6 +80,8 @@ struct State {
     winding: bool,
     pos: (f32, f32),
     clip: Option<Rect>,
+    /// The clip's shape, where it is more than a rectangle.
+    within: Option<Arc<Path>>,
 }
 
 struct Player<'a> {
@@ -128,6 +131,7 @@ impl Player<'_> {
                 winding: false,
                 pos: (0.0, 0.0),
                 clip: None,
+                within: None,
             },
             saved: Vec::new(),
             objects: HashMap::new(),
@@ -155,6 +159,16 @@ impl Player<'_> {
 
     fn push(&mut self, d: Draw) {
         if self.items.len() >= MAX_ITEMS {
+            return;
+        }
+        if let Some(w) = self.s.within.clone() {
+            if let Some(Draw::Clip { path, items, .. }) = self.items.last_mut() {
+                if Arc::ptr_eq(path, &w) {
+                    Arc::make_mut(items).push(d);
+                    return;
+                }
+            }
+            self.items.push(Draw::Clip { path: w, even_odd: true, items: Arc::new(vec![d]) });
             return;
         }
         match self.s.clip {
@@ -344,27 +358,7 @@ impl Player<'_> {
         let mut st = CharStyle::plain(self.fonts, &f.family, em);
         (st.face, st.color) = (face.clone(), self.s.text);
         let st = Arc::new(st);
-        // Runs of one font, at their offsets.
-        let mut frags: Vec<Frag> = Vec::new();
-        let mut pen = 0f32;
-        for (i, &c) in chars.iter().enumerate() {
-            let shown = symbol_char(&f.family, c).unwrap_or(match c as u32 {
-                v @ 0xF020..=0xF0FF => char::from_u32(v - 0xF000).unwrap_or(c),
-                _ => c,
-            });
-            let g = self.fonts.glyph(&face, shown, true);
-            let adv = dx.get(i).copied().unwrap_or_else(|| g.as_ref().map_or(0.5, |g| g.2) * em);
-            if let Some((gf, gid, w)) = g {
-                if frags.last().is_none_or(|f: &Frag| !Arc::ptr_eq(&f.face, &gf)) {
-                    frags.push(Frag { x: pen, width: 0.0, face: gf, style: st.clone(), size: em, glyphs: Vec::new(), text: String::new() });
-                }
-                let fr = frags.last_mut().unwrap();
-                fr.glyphs.push((gid, pen - fr.x, shown));
-                fr.text.push(shown);
-                fr.width = pen + w * em - fr.x;
-            }
-            pen += adv;
-        }
+        let (frags, pen) = super::vector::runs(self.fonts, &face, &f.family, &st, em, chars, dx);
         let left = match self.s.align & 6 {
             6 => -pen / 2.0,
             2 => -pen,
@@ -461,39 +455,10 @@ fn pen(style: u32, width: f32, color: [u8; 3]) -> Option<Pen> {
 
 /// 8-bit text in the code page of a character set.
 fn decode(b: &[u8], charset: u8) -> Vec<char> {
-    b.iter()
-        .map(|&c| {
-            let v = match (charset, c) {
-                (2, _) => 0xF000 + c as u32,
-                (_, 0..=0x7F) => c as u32,
-                (204, _) => cp1251(c),
-                (161, 0xC1..=0xFE) => c as u32 + 0x2D0,
-                _ => cp1252(c),
-            };
-            char::from_u32(v).unwrap_or('\u{FFFD}')
-        })
-        .collect()
-}
-
-fn cp1252(c: u8) -> u32 {
-    const T: [u16; 32] = [
-        0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122,
-        0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178,
-    ];
-    if (0x80..0xA0).contains(&c) { T[c as usize - 0x80] as u32 } else { c as u32 }
-}
-
-fn cp1251(c: u8) -> u32 {
-    const T: [u16; 64] = [
-        0x402, 0x403, 0x201A, 0x453, 0x201E, 0x2026, 0x2020, 0x2021, 0x20AC, 0x2030, 0x409, 0x2039, 0x40A, 0x40C, 0x40B, 0x40F, 0x452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x98, 0x2122,
-        0x459, 0x203A, 0x45A, 0x45C, 0x45B, 0x45F, 0xA0, 0x40E, 0x45E, 0x408, 0xA4, 0x490, 0xA6, 0xA7, 0x401, 0xA9, 0x404, 0xAB, 0xAC, 0xAD, 0xAE, 0x407, 0xB0, 0xB1, 0x406, 0x456, 0x491, 0xB5, 0xB6,
-        0xB7, 0x451, 0x2116, 0x454, 0xBB, 0x458, 0x405, 0x455, 0x457,
-    ];
-    match c {
-        0xC0.. => c as u32 - 0xC0 + 0x410,
-        0x80..=0xBF => T[c as usize - 0x80] as u32,
-        _ => c as u32,
+    if charset == 2 {
+        return b.iter().filter_map(|&c| char::from_u32(0xF000 + c as u32)).collect();
     }
+    codepage::decode(codepage::of_charset(charset), b).chars().collect()
 }
 
 fn wmf(b: Bytes, placeable: bool, head: usize, fonts: &Fonts) -> Option<(f32, f32, Vec<Draw>)> {
@@ -574,7 +539,7 @@ fn wmf(b: Bytes, placeable: bool, head: usize, fonts: &Fonts) -> Option<(f32, f3
                 let [l, t, rr, bb] = ltrb(0);
                 p.intersect_clip(l, t, rr, bb);
             }
-            0x12C => p.s.clip = None,
+            0x12C => (p.s.clip, p.s.within) = (None, None),
             0x418 => p.arc(ltrb(0), None),
             0x817 | 0x81A | 0x830 => {
                 let rays = [r.i16(6), r.i16(4), r.i16(2), r.i16(0)];
@@ -905,14 +870,24 @@ fn emf_record(p: &mut Player, kind: u32, r: Bytes, whole: Bytes) {
                     Some(k) if r.u32(0) == 1 => k.intersect(&c),
                     _ => c,
                 });
+                p.s.within = q.as_rect().is_none().then(|| Arc::new(q));
             }
         }
         68 => (p.path, p.done) = (None, None),
         75 => {
             // Regions: their bounds.
             if r.u32(0) < 16 {
-                p.s.clip = None;
+                (p.s.clip, p.s.within) = (None, None);
             } else {
+                let n = (r.u32(16) as usize).min(r.0.len() / 16);
+                let mut q = Path::new();
+                for i in 0..n {
+                    let b = p.out.transform_rect(&Rect::from_corners(r.i32(40 + i * 16), r.i32(44 + i * 16), r.i32(48 + i * 16), r.i32(52 + i * 16)));
+                    q.rect(b.x0, b.y0, b.width(), b.height());
+                }
+                if r.u32(4) != 1 || n > 1 {
+                    p.s.within = (n > 1).then(|| Arc::new(q));
+                }
                 let c = p.out.transform_rect(&Rect::from_corners(r.i32(24), r.i32(28), r.i32(32), r.i32(36)));
                 p.s.clip = Some(match p.s.clip {
                     Some(k) if r.u32(4) == 1 => k.intersect(&c),

@@ -1,4 +1,4 @@
-//! Baseline TIFF decoder (first image): strips and tiles; compression none,
+//! Baseline TIFF decoder (all pages): strips and tiles; compression none,
 //! LZW, Deflate, PackBits, CCITT G3/G4 and JPEG; predictor 2; 1–16 bit
 //! gray (min-is-white/black), RGB, palette and CMYK, with extra alpha.
 
@@ -88,14 +88,62 @@ fn packbits(input: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn decode(d: &[u8]) -> Option<TiffImage> {
-    let le = match d.get(..4)? {
-        b"II*\0" => true,
-        b"MM\0*" => false,
-        _ => return None,
+fn reader(d: &[u8]) -> Option<Rd<'_>> {
+    match d.get(..4)? {
+        b"II*\0" => Some(Rd { d, le: true }),
+        b"MM\0*" => Some(Rd { d, le: false }),
+        _ => None,
+    }
+}
+
+/// Where the directories of a file's pages are, without thumbnails.
+pub fn pages(d: &[u8]) -> Vec<usize> {
+    let Some(r) = reader(d) else { return Vec::new() };
+    let mut all = Vec::new();
+    let mut at = r.u32(4).unwrap_or(0) as usize;
+    while at > 0 && all.len() < 10_000 && !all.iter().any(|a: &(usize, bool)| a.0 == at) {
+        let Some(n) = r.u16(at) else { break };
+        let small = (0..n as usize).map(|i| at + 2 + 12 * i).any(|e| r.u16(e) == Some(254) && r.values(e).is_some_and(|v| v.first().is_some_and(|v| v & 1 == 1)));
+        all.push((at, small));
+        at = r.u32(at + 2 + 12 * n as usize).unwrap_or(0) as usize;
+    }
+    let full: Vec<usize> = all.iter().filter(|a| !a.1).map(|a| a.0).collect();
+    if full.is_empty() { all.iter().map(|a| a.0).collect() } else { full }
+}
+
+/// Orientation (1 to 8) and pixels to the inch in a directory of a TIFF
+/// file, or of the same structure in other files.
+pub fn placement(d: &[u8], ifd: Option<usize>) -> Option<(u8, Option<(f32, f32)>)> {
+    let r = reader(d)?;
+    let ifd = match ifd {
+        Some(i) => i,
+        None => r.u32(4)? as usize,
     };
-    let r = Rd { d, le };
-    let ifd = r.u32(4)? as usize;
+    let (mut turn, mut unit, mut res) = (1, 2, [0f32; 2]);
+    for e in (0..r.u16(ifd)? as usize).map(|i| ifd + 2 + 12 * i) {
+        match r.u16(e)? {
+            274 => turn = r.values(e)?.first().copied().filter(|v| (1..=8).contains(v)).unwrap_or(1) as u8,
+            296 => unit = r.values(e)?.first().copied().unwrap_or(2),
+            t @ (282 | 283) => {
+                let at = r.u32(e + 8)? as usize;
+                res[t as usize - 282] = r.u32(at)? as f32 / r.u32(at + 4)?.max(1) as f32;
+            }
+            _ => {}
+        }
+    }
+    let k = if unit == 3 { 2.54 } else { 1.0 };
+    Some((turn, (unit != 1 && res[0] > 0.0 && res[1] > 0.0).then_some((res[0] * k, res[1] * k))))
+}
+
+/// The first page.
+pub fn decode(d: &[u8]) -> Option<TiffImage> {
+    decode_page(d, reader(d)?.u32(4)? as usize)
+}
+
+/// The page whose directory is at `ifd`.
+pub fn decode_page(d: &[u8], ifd: usize) -> Option<TiffImage> {
+    let r = reader(d)?;
+    let le = r.le;
     let n = r.u16(ifd)? as usize;
     let mut tags: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
     for i in 0..n.min(512) {
@@ -139,8 +187,9 @@ pub fn decode(d: &[u8]) -> Option<TiffImage> {
         // Decodes strip or tile `i` of `pw` x `ph` pixels.
         let piece = |i: usize, pw: u32, ph: u32| -> Option<Vec<u8>> {
             let off = offsets[i] as usize;
-            let len = counts.get(i).copied().unwrap_or(0) as usize;
-            let src = d.get(off..(off + len).min(d.len()))?;
+            // Some writers leave the sizes out: up to the end then.
+            let len = counts.get(i).map_or(d.len(), |&c| c as usize);
+            let src = d.get(off..off.saturating_add(len).min(d.len()))?;
             let expected = row_bytes(pw) * ph as usize;
             let flipped: Vec<u8>;
             let src = if fill_order == 2 {

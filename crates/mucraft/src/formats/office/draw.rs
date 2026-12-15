@@ -91,6 +91,8 @@ pub enum Draw {
     /// Nothing to see: a place at a height, and an area that is a link.
     Spot { y: f32, spot: Spot },
     Area { r: Rect, link: Arc<str> },
+    /// Other drawings within a path.
+    Clip { path: Arc<Path>, even_odd: bool, items: Arc<Vec<Draw>> },
     /// Other drawings moved, turned or clipped (in their own space).
     Group { m: Matrix, clip: Option<Rect>, items: Arc<Vec<Draw>> },
 }
@@ -263,6 +265,11 @@ impl Resources {
                     }
                 }
                 Draw::Spot { .. } | Draw::Area { .. } => {}
+                Draw::Clip { path, even_odd, items } => {
+                    dev.clip_path(path, *even_odd, ctm);
+                    self.draw(items, dev, ctm);
+                    dev.pop_clip();
+                }
                 Draw::Image { img, m } => {
                     let m = Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 1.0).concat(m).concat(ctm);
                     dev.fill_image(img, &m, 1.0, BlendMode::Normal);
@@ -501,6 +508,7 @@ impl Places {
             for d in items {
                 match d {
                     Draw::Group { m: g, items, .. } => walk(items, &g.concat(m), page, out),
+                    Draw::Clip { items, .. } => walk(items, m, page, out),
                     Draw::Spot { y, spot } => {
                         let y = m.transform_xy(0.0, *y).1;
                         match spot {
@@ -527,6 +535,7 @@ impl Places {
             for d in items {
                 match d {
                     Draw::Group { m: g, items, .. } => walk(items, &g.concat(m), out),
+                    Draw::Clip { items, .. } => walk(items, m, out),
                     Draw::Area { r, link } => out.push((m.transform_rect(r), link.clone())),
                     Draw::Text { x, y, frag } => {
                         let Some(link) = &frag.style.link else { continue };
@@ -656,6 +665,7 @@ impl TextOut<'_> {
                     self.last = Some((py, px + frag.width * m.a.abs().max(m.b.abs()), frag.size));
                 }
                 Draw::Group { m: g, items, .. } => self.add(items, &g.concat(m)),
+                Draw::Clip { items, .. } => self.add(items, m),
                 // Formulas kept as metafiles have text, too.
                 Draw::Picture { part, m: g, .. } if part.ends_with(".wmf") || part.ends_with(".emf") => {
                     if let Pic::Drawn { w, h, items } = &*self.res.picture(part) {

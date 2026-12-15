@@ -8,6 +8,7 @@ pub mod jpeg;
 pub mod jpx;
 pub mod jxr;
 pub mod png;
+pub mod raster;
 pub mod simd;
 pub mod tiff;
 

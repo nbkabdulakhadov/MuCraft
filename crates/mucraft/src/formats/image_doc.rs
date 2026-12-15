@@ -1,20 +1,29 @@
-//! Single images (JPEG, PNG, JPEG 2000, JBIG2, TIFF, GIF, BMP, JPEG XR) and image archives (CBZ/ZIP)
-//! as documents: one image per page, 1 pixel = 1 point.
+//! Images (one or more to a file) and image archives (CBZ, CBT) as
+//! documents: an image to a page, at its resolution (96 pixels to the inch
+//! where the file does not say).
 
 use super::zip::Zip;
 use super::{image_from_pixels, PagedDocument};
-use crate::codec::{jbig2, jpeg, jpx, png};
+use crate::codec::{gif, jbig2, jpeg, jpx, png, raster, tiff};
 use crate::error::{Error, Result};
 use crate::geom::Matrix;
 use crate::render::device::Device;
 use crate::render::image::Image;
 use crate::raster::pixmap::BlendMode;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-/// Decodes a standalone image file.
+/// Decodes a standalone image file (the first image in it).
 pub fn decode_image_file(d: &[u8]) -> Option<Image> {
-    let mut i = decode(d)?;
+    decode_image(d, "")
+}
+
+/// Like [`decode_image_file`], for formats known by their extension, too.
+pub fn decode_image(d: &[u8], ext: &str) -> Option<Image> {
+    let mut i = decode(d).or_else(|| {
+        let r = raster::decode(d, ext)?;
+        Some(image_from_pixels(r.width, r.height, r.channels, r.data))
+    })?;
     let jpx = d.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]) || d.get(4..8) == Some(b"jP  ");
     if d.starts_with(&[0xFF, 0xD8]) || (jpx || d.starts_with(b"\x89PNG")) && i.n != 4 {
         i.file = Some(Arc::new(d.to_vec()));
@@ -111,24 +120,96 @@ fn decode(d: &[u8]) -> Option<Image> {
     None
 }
 
-/// All frames of an image file (GIF animations, multi-page TIFF), or the
-/// single image.
-pub fn decode_image_frames(d: &[u8]) -> Option<Vec<Image>> {
-    if d.starts_with(b"GIF8") {
-        let g = crate::codec::gif::decode(d)?;
-        return Some(g.frames.iter().map(|f| image_from_pixels(g.width, g.height, 4, f.rgba.clone())).collect());
-    }
-    decode_image_file(d).map(|i| vec![i])
+/// How an image is to be shown: its orientation (1 to 8, as EXIF counts
+/// them) and its pixels to the inch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    pub turn: u8,
+    pub dpi: (f32, f32),
 }
 
+/// What an image file says about its orientation and resolution.
+pub fn placement(d: &[u8], ifd: Option<usize>) -> Placement {
+    let per_meter = |x: u32, y: u32| (x as f32 * 0.0254, y as f32 * 0.0254);
+    let (mut turn, mut dpi) = (1, None);
+    if d.starts_with(&[0xFF, 0xD8]) {
+        let mut p = 2;
+        while let Some(h) = d.get(p..p + 4).filter(|h| h[0] == 0xFF && !matches!(h[1], 0xD9 | 0xDA)) {
+            let len = u16::from_be_bytes([h[2], h[3]]) as usize;
+            let seg = d.get(p + 4..(p + 2 + len).min(d.len())).unwrap_or(&[]);
+            match h[1] {
+                0xE0 if seg.starts_with(b"JFIF\0") && seg.len() >= 12 => {
+                    let v = |i: usize| u16::from_be_bytes([seg[i], seg[i + 1]]) as f32;
+                    match seg[7] {
+                        1 => dpi = Some((v(8), v(10))),
+                        2 => dpi = Some((v(8) * 2.54, v(10) * 2.54)),
+                        _ => {}
+                    }
+                }
+                0xE1 if seg.starts_with(b"Exif\0\0") => {
+                    if let Some((t, r)) = tiff::placement(&seg[6..], None) {
+                        turn = t;
+                        dpi = dpi.or(r);
+                    }
+                }
+                _ => {}
+            }
+            p += 2 + len.max(2);
+        }
+    } else if d.starts_with(b"\x89PNG") {
+        let mut p = 8;
+        while let Some(h) = d.get(p..p + 8) {
+            let len = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as usize;
+            let body = d.get(p + 8..(p + 8).saturating_add(len)).unwrap_or(&[]);
+            match &h[4..8] {
+                b"pHYs" if body.len() >= 9 && body[8] == 1 => {
+                    let v = |i: usize| u32::from_be_bytes([body[i], body[i + 1], body[i + 2], body[i + 3]]);
+                    dpi = Some(per_meter(v(0), v(4)));
+                }
+                b"eXIf" => turn = tiff::placement(body, None).map_or(1, |t| t.0),
+                b"IEND" => break,
+                _ => {}
+            }
+            p = (p + 12).saturating_add(len);
+        }
+    } else if d.starts_with(b"BM") && d.len() > 46 {
+        let v = |i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+        if v(14) >= 40 {
+            dpi = Some(per_meter(v(38), v(42)));
+        }
+    } else if let Some((t, r)) = tiff::placement(d, ifd) {
+        (turn, dpi) = (t, r);
+    } else if d.get(4..8) == Some(b"jP  ") {
+        // The resolution box: two fractions with decimal exponents.
+        let head = &d[..d.len().min(4096)];
+        if let Some(b) = head.windows(4).position(|w| w == b"resc" || w == b"resd").and_then(|i| head.get(i + 4..i + 14)) {
+            let v = |i: usize, e: usize| u16::from_be_bytes([b[i], b[i + 1]]) as f32 / u16::from_be_bytes([b[i + 2], b[i + 3]]).max(1) as f32 * 10f32.powi(b[e] as i8 as i32) * 0.0254;
+            dpi = Some((v(4, 9), v(0, 8)));
+        }
+    }
+    let sound = |v: f32| (10.0..20_000.0).contains(&v);
+    Placement { turn, dpi: dpi.filter(|d| sound(d.0) && sound(d.1)).unwrap_or((96.0, 96.0)) }
+}
+
+/// An image of a document, decoded when it is needed.
 enum Source {
-    Single(Arc<Image>),
-    Frames(Vec<Arc<Image>>),
-    Zip(Zip, Vec<String>),
+    /// A file and, in TIFF files, the place of the page.
+    File(Arc<Vec<u8>>, Option<usize>),
+    Frame(Arc<Image>),
+    Entry(usize),
+}
+
+struct Sheet {
+    source: Source,
+    /// Known once the file has been looked at: width and height in pixels.
+    size: OnceLock<(Placement, (u32, u32))>,
 }
 
 pub struct ImageDocument {
-    src: Source,
+    kind: &'static str,
+    sheets: Vec<Sheet>,
+    archive: Option<Zip>,
+    ext: String,
     cache: Mutex<HashMap<usize, Option<Arc<Image>>>>,
 }
 
@@ -159,80 +240,155 @@ fn natural_key(s: &str) -> Vec<(u64, String)> {
     out
 }
 
+/// File names of images in archives.
+const EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "png", "jp2", "j2k", "jpx", "jpf", "jb2", "jbig2", "tif", "tiff", "gif", "bmp", "jxr", "wdp", "hdp", "pbm", "pgm", "ppm", "pnm", "pam", "pfm", "psd", "tga", "pcx",
+];
+
+/// Width and height from the header of common formats.
+fn quick_size(d: &[u8]) -> Option<(u32, u32)> {
+    if d.starts_with(&[0xFF, 0xD8]) {
+        return jpeg::read_info(d).ok().map(|i| (i.width, i.height));
+    }
+    let v = |i: usize| d.get(i..i + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    if d.starts_with(b"\x89PNG") && d.get(12..16) == Some(b"IHDR") {
+        return v(16).zip(v(20));
+    }
+    None
+}
+
 impl ImageDocument {
-    pub fn single(img: Image) -> ImageDocument {
-        ImageDocument { src: Source::Single(Arc::new(img)), cache: Mutex::new(HashMap::new()) }
+    fn new(kind: &'static str, sources: Vec<Source>, archive: Option<Zip>, ext: &str) -> ImageDocument {
+        let sheets = sources.into_iter().map(|source| Sheet { source, size: OnceLock::new() }).collect();
+        ImageDocument { kind, sheets, archive, ext: ext.to_string(), cache: Mutex::default() }
     }
 
-    /// One page per frame.
-    pub fn frames(imgs: Vec<Image>) -> ImageDocument {
-        if imgs.len() == 1 {
-            return Self::single(imgs.into_iter().next().unwrap());
+    /// The images of a file: pages of a TIFF file, frames of an animation.
+    /// `None` when it is not an image.
+    pub fn open(d: &[u8], ext: &str) -> Option<ImageDocument> {
+        let file = || Arc::new(d.to_vec());
+        if d.starts_with(b"GIF8") {
+            let g = gif::decode(d)?;
+            let frames = g.frames.into_iter().map(|f| Source::Frame(Arc::new(image_from_pixels(g.width, g.height, 4, f.rgba)))).collect();
+            return Some(Self::new("Image", frames, None, ext));
         }
-        ImageDocument { src: Source::Frames(imgs.into_iter().map(Arc::new).collect()), cache: Mutex::new(HashMap::new()) }
+        let pages = tiff::pages(d);
+        if !pages.is_empty() {
+            let f = file();
+            let doc = Self::new("Image", pages.into_iter().map(|p| Source::File(f.clone(), Some(p))).collect(), None, ext);
+            return doc.image(0).is_some().then_some(doc);
+        }
+        let doc = Self::new("Image", vec![Source::File(file(), None)], None, ext);
+        // The header is enough for the most common ones.
+        (quick_size(d).is_some_and(|s| s.0 > 0 && s.1 > 0) || doc.image(0).is_some()).then_some(doc)
     }
 
     pub fn from_zip(z: Zip) -> Result<ImageDocument> {
-        let mut names: Vec<String> = z
-            .entries
-            .iter()
-            .map(|e| e.name.clone())
-            .filter(|n| {
-                let l = n.to_ascii_lowercase();
-                !l.starts_with("__macosx") && [".jpg", ".jpeg", ".png", ".jp2", ".j2k", ".jpx", ".jb2", ".tif", ".tiff", ".gif", ".bmp", ".jxr", ".wdp", ".hdp"].iter().any(|e| l.ends_with(e))
-            })
-            .collect();
-        if names.is_empty() {
+        let known = |n: &str| n.rsplit_once('.').is_some_and(|(_, e)| EXTENSIONS.contains(&e));
+        let mut list: Vec<(usize, &str)> = z.entries.iter().enumerate().map(|(i, e)| (i, &e.name[..])).filter(|(_, n)| !n.to_ascii_lowercase().starts_with("__macosx") && known(&n.to_ascii_lowercase())).collect();
+        if list.is_empty() {
             return Err(Error::Unsupported("archive contains no images".into()));
         }
-        names.sort_by_key(|n| natural_key(n));
-        Ok(ImageDocument { src: Source::Zip(z, names), cache: Mutex::new(HashMap::new()) })
+        list.sort_by_cached_key(|(_, n)| natural_key(n));
+        let sources = list.into_iter().map(|(i, _)| Source::Entry(i)).collect();
+        Ok(Self::new("CBZ", sources, Some(z), ""))
+    }
+
+    /// Files one after the other, as from other kinds of archives.
+    pub fn from_files(kind: &'static str, mut files: Vec<(String, Vec<u8>)>) -> Option<ImageDocument> {
+        files.retain(|f| f.0.rsplit_once('.').is_some_and(|(_, e)| EXTENSIONS.contains(&&*e.to_ascii_lowercase())));
+        files.sort_by_cached_key(|f| natural_key(&f.0));
+        (!files.is_empty()).then(|| Self::new(kind, files.into_iter().map(|f| Source::File(Arc::new(f.1), None)).collect(), None, ""))
+    }
+
+    fn data(&self, i: usize) -> Option<(Arc<Vec<u8>>, Option<usize>)> {
+        match &self.sheets.get(i)?.source {
+            Source::File(d, p) => Some((d.clone(), *p)),
+            Source::Entry(e) => {
+                let z = self.archive.as_ref()?;
+                Some((Arc::new(z.read(&z.entries[*e])?), None))
+            }
+            Source::Frame(_) => None,
+        }
     }
 
     fn image(&self, i: usize) -> Option<Arc<Image>> {
-        match &self.src {
-            Source::Single(img) => Some(img.clone()),
-            Source::Frames(f) => f.get(i).cloned(),
-            Source::Zip(z, names) => {
-                if let Some(c) = self.cache.lock().unwrap().get(&i) {
-                    return c.clone();
-                }
-                let img = names.get(i).and_then(|n| z.read_name(n)).and_then(|d| decode_image_file(&d)).map(Arc::new);
-                let mut cache = self.cache.lock().unwrap();
-                if cache.len() > 8 {
-                    cache.clear();
-                }
-                cache.insert(i, img.clone());
-                img
-            }
+        if let Source::Frame(f) = &self.sheets.get(i)?.source {
+            return Some(f.clone());
         }
+        if let Some(c) = self.cache.lock().unwrap().get(&i) {
+            return c.clone();
+        }
+        let img = self.data(i).and_then(|(d, page)| match page {
+            Some(p) => tiff::decode_page(&d, p).map(|t| image_from_pixels(t.width, t.height, t.channels, t.data)),
+            None => decode_image(&d, &self.ext),
+        });
+        let img = img.map(Arc::new);
+        let mut cache = self.cache.lock().unwrap();
+        if cache.len() > 8 {
+            cache.clear();
+        }
+        cache.insert(i, img.clone());
+        img
+    }
+
+    fn placed(&self, i: usize) -> (Placement, (u32, u32)) {
+        const NONE: (Placement, (u32, u32)) = (Placement { turn: 1, dpi: (96.0, 96.0) }, (0, 0));
+        let Some(s) = self.sheets.get(i) else { return NONE };
+        *s.size.get_or_init(|| {
+            let data = self.data(i);
+            let mut place = data.as_ref().map_or(NONE.0, |(d, p)| placement(d, *p));
+            if let Some(r) = data.as_ref().filter(|(d, _)| matches!(d[..], [b'8', b'B', b'P', b'S', ..] | [0x0A, ..])).and_then(|(d, _)| raster::decode(d, &self.ext)?.dpi) {
+                place.dpi = r;
+            }
+            let size = data.and_then(|(d, p)| if p.is_none() { quick_size(&d) } else { None }).or_else(|| self.image(i).map(|i| (i.w, i.h)));
+            (place, size.unwrap_or((0, 0)))
+        })
     }
 }
 
 impl PagedDocument for ImageDocument {
     fn format(&self) -> &'static str {
-        match self.src {
-            Source::Single(_) | Source::Frames(_) => "Image",
-            Source::Zip(..) => "CBZ",
-        }
+        self.kind
     }
 
     fn page_count(&self) -> usize {
-        match &self.src {
-            Source::Single(_) => 1,
-            Source::Frames(f) => f.len(),
-            Source::Zip(_, n) => n.len(),
-        }
+        self.sheets.len()
     }
 
     fn page_size(&self, i: usize) -> (f32, f32) {
-        self.image(i).map(|im| (im.w as f32, im.h as f32)).unwrap_or((612.0, 792.0))
+        let (p, (w, h)) = self.placed(i);
+        if w == 0 || h == 0 {
+            return (612.0, 792.0);
+        }
+        let (w, h) = (w as f32 * 72.0 / p.dpi.0, h as f32 * 72.0 / p.dpi.1);
+        if p.turn > 4 { (h, w) } else { (w, h) }
     }
 
     fn run_page(&self, i: usize, dev: &mut dyn Device, ctm: &Matrix) {
-        let Some(img) = self.image(i) else { return };
-        // Unit square -> page rectangle (image space y up).
-        let m = Matrix::new(img.w as f32, 0.0, 0.0, -(img.h as f32), 0.0, img.h as f32).concat(ctm);
-        dev.fill_image(&img, &m, 1.0, BlendMode::Normal);
+        let (p, _) = self.placed(i);
+        let (w, h) = self.page_size(i);
+        // Of the unit square (y up): what the orientations do.
+        let turn = match p.turn {
+            2 => Matrix::new(-1.0, 0.0, 0.0, 1.0, 1.0, 0.0),
+            3 => Matrix::new(-1.0, 0.0, 0.0, -1.0, 1.0, 1.0),
+            4 => Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 1.0),
+            5 => Matrix::new(0.0, -1.0, -1.0, 0.0, 1.0, 1.0),
+            6 => Matrix::new(0.0, -1.0, 1.0, 0.0, 0.0, 1.0),
+            7 => Matrix::new(0.0, 1.0, 1.0, 0.0, 0.0, 0.0),
+            8 => Matrix::new(0.0, 1.0, -1.0, 0.0, 1.0, 0.0),
+            _ => Matrix::IDENTITY,
+        };
+        let m = turn.concat(&Matrix::new(w, 0.0, 0.0, -h, 0.0, h)).concat(ctm);
+        if dev.keeps_image_files() {
+            if let Some((d, None)) = self.data(i) {
+                if dev.fill_image_file(&d, &m, 1.0) {
+                    return;
+                }
+            }
+        }
+        if let Some(img) = self.image(i) {
+            dev.fill_image(&img, &m, 1.0, BlendMode::Normal);
+        }
     }
 }

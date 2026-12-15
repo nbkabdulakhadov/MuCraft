@@ -8,9 +8,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub struct Package {
-    zip: Zip,
+    zip: Option<Zip>,
     /// Entry of every part by its lower-case name.
     index: HashMap<String, usize>,
+    /// Parts at hand, for documents made from other formats.
+    own: HashMap<String, Vec<u8>>,
 }
 
 #[derive(Clone, Debug)]
@@ -47,12 +49,25 @@ impl Rels {
 impl Package {
     pub fn new(zip: Zip) -> Package {
         let index = zip.entries.iter().enumerate().rev().map(|(i, e)| (e.name.trim_start_matches('/').to_lowercase(), i)).collect();
-        Package { zip, index }
+        Package { zip: Some(zip), index, own: HashMap::new() }
+    }
+
+    pub fn empty() -> Package {
+        Package { zip: None, index: HashMap::new(), own: HashMap::new() }
+    }
+
+    /// Adds or replaces a part.
+    pub fn put(&mut self, name: &str, data: Vec<u8>) {
+        self.own.insert(name.trim_start_matches('/').to_lowercase(), data);
     }
 
     pub fn part(&self, name: &str) -> Option<Vec<u8>> {
-        let i = *self.index.get(&name.trim_start_matches('/').to_lowercase())?;
-        self.zip.read(&self.zip.entries[i])
+        let name = name.trim_start_matches('/').to_lowercase();
+        if let Some(d) = self.own.get(&name) {
+            return Some(d.clone());
+        }
+        let z = self.zip.as_ref()?;
+        z.read(&z.entries[*self.index.get(&name)?])
     }
 
     pub fn xml(&self, name: &str) -> Option<Dom> {
@@ -88,6 +103,6 @@ impl Package {
         if let Some(p) = r.of_kind("officeDocument") {
             return Some(p.clone());
         }
-        ["word/document.xml", "xl/workbook.xml", "ppt/presentation.xml"].into_iter().find(|n| self.index.contains_key(*n)).map(Arc::from)
+        ["word/document.xml", "xl/workbook.xml", "ppt/presentation.xml"].into_iter().find(|n| self.index.contains_key(*n) || self.own.contains_key(*n)).map(Arc::from)
     }
 }

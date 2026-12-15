@@ -20,6 +20,7 @@ mod props;
 mod slides;
 mod table;
 mod text;
+mod vector;
 mod xlsx;
 
 use super::zip::Zip;
@@ -34,6 +35,11 @@ pub(crate) fn plain_char(c: char) -> char {
 /// Whether a zip archive is an Office document.
 pub fn is_office(z: &Zip) -> bool {
     z.find("[Content_Types].xml").is_some() && (z.find("word/document.xml").is_some() || z.find("xl/workbook.xml").is_some() || z.find("ppt/presentation.xml").is_some() || z.find("_rels/.rels").is_some())
+}
+
+/// Opens a drawing (a metafile or the like) by its contents.
+pub fn open_drawing(d: &[u8], ext: &str) -> Option<Box<dyn PagedDocument>> {
+    Some(Box::new(vector::open(d, ext)?))
 }
 
 pub fn open(z: Zip) -> Result<Box<dyn PagedDocument>> {

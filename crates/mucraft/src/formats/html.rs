@@ -6,6 +6,7 @@
 //! are well-formed XML are parsed as XML.
 
 use super::xml::{self, Element, Node};
+use crate::util::codepage;
 
 const VOID: &[&str] = &["area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "image", "img", "input", "keygen", "link", "meta", "param", "source", "track", "wbr"];
 const RAW: &[&str] = &["script", "style", "xmp", "iframe", "noembed", "noframes", "textarea", "title", "plaintext"];
@@ -64,24 +65,15 @@ pub fn decode(d: &[u8]) -> String {
         let v = rest.split_once('=').map(|x| x.1).unwrap_or("");
         v.trim_start_matches(['"', '\'']).chars().take_while(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect::<String>()
     });
-    let latin = |d: &[u8]| -> String { d.iter().map(|&b| if (0x80..0xA0).contains(&b) { CP1252[(b - 0x80) as usize] } else { b as char }).collect() };
-    match declared.as_deref() {
-        Some("windows-1252" | "iso-8859-1" | "latin1" | "us-ascii" | "ascii" | "cp1252" | "iso-8859-15") => latin(d),
-        Some("windows-1251" | "cp1251") => d
-            .iter()
-            .map(|&b| match b {
-                0xC0..=0xFF => char::from_u32(0x410 + (b - 0xC0) as u32).unwrap_or('?'),
-                0xA8 => 'Ё',
-                0xB8 => 'ё',
-                b if b < 0x80 => b as char,
-                _ => '?',
-            })
-            .collect(),
-        _ => match std::str::from_utf8(d) {
+    let page = declared.as_deref().and_then(codepage::named).unwrap_or(65001);
+    if page == 65001 {
+        // Files do not always hold what they say.
+        return match std::str::from_utf8(d) {
             Ok(s) => s.to_string(),
-            Err(_) => latin(d),
-        },
+            Err(_) => codepage::decode(1252, d),
+        };
     }
+    codepage::decode(page, d)
 }
 
 /// Decodes character references in text.

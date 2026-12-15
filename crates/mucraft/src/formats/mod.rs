@@ -146,8 +146,11 @@ impl AnyDocument {
         if text_head.contains("<svg") || ext == "svg" {
             return Ok(AnyDocument::Other(svg::SvgDocument::parse(&shared)?));
         }
-        if let Some(frames) = image_doc::decode_image_frames(&shared) {
-            return Ok(AnyDocument::Other(Box::new(image_doc::ImageDocument::frames(frames))));
+        if let Some(d) = office::open_drawing(&shared, ext) {
+            return Ok(AnyDocument::Other(d));
+        }
+        if let Some(i) = image_doc::ImageDocument::open(&shared, ext) {
+            return Ok(AnyDocument::Other(Box::new(i)));
         }
         Err(Error::Unsupported("unknown document format".into()))
     }

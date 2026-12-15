@@ -88,4 +88,5 @@ pub fn base64_decode(s: &str) -> Vec<u8> {
     out
 }
 
+pub mod codepage;
 pub mod net;
