@@ -1,4 +1,5 @@
-//! Office documents (ECMA-376): Word documents and presentations, laid out on the pages they are printed on.
+//! Office documents (ECMA-376): Word documents, spreadsheets and
+//! presentations, laid out on the pages they are printed on.
 
 mod bidi;
 mod body;
@@ -9,6 +10,7 @@ mod draw;
 mod drawing;
 mod flow;
 mod fonts;
+mod formula;
 mod math;
 mod metafile;
 mod numfmt;
@@ -18,6 +20,7 @@ mod props;
 mod slides;
 mod table;
 mod text;
+mod xlsx;
 
 use super::zip::Zip;
 use super::PagedDocument;
@@ -35,6 +38,7 @@ pub fn open(z: Zip) -> Result<Box<dyn PagedDocument>> {
     match root.as_str() {
         "document" => Ok(Box::new(docx::open(p, &main)?)),
         "presentation" => Ok(Box::new(slides::open(p, &main)?)),
+        "workbook" => xlsx::open(p, &main),
         _ => Err(Error::Unsupported("this kind of Office document".into())),
     }
 }
@@ -237,12 +241,50 @@ mod tests {
         assert!(d.page_text(0).contains("ii)"));
     }
 
+    fn xlsx(sheet: &str, styles: &str) -> Box<dyn PagedDocument> {
+        let book = "<workbook><sheets><sheet name='S' sheetId='1' r:id='r1'/></sheets></workbook>";
+        let rels = format!("<Relationships><Relationship Id='r1' Type='{REL}/worksheet' Target='s.xml'/><Relationship Id='r2' Type='{REL}/styles' Target='st.xml'/></Relationships>");
+        let sheet = format!("<worksheet>{sheet}</worksheet>");
+        let styles = format!("<styleSheet>{styles}</styleSheet>");
+        xlsx::open(package::Package::new(zip(&[("xl/workbook.xml", book), ("xl/_rels/workbook.xml.rels", &rels), ("xl/s.xml", &sheet), ("xl/st.xml", &styles)])), "xl/workbook.xml").unwrap()
+    }
+
+    #[test]
+    fn sheets_formats_and_formulas() {
+        let styles = "<numFmts><numFmt numFmtId='164' formatCode='0.0&quot; kg&quot;'/></numFmts><fonts><font><sz val='11'/><name val='Calibri'/></font></fonts><cellXfs><xf/><xf numFmtId='164'/><xf numFmtId='14'/></cellXfs>";
+        let d = xlsx(
+            "<sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>Apples</t></is></c><c r='B1' s='1'><v>2.25</v></c></row><row r='2'><c r='A2' s='2'><v>45000</v></c><c r='B2' s='1'><f>B1*4</f></c><c r='C2'><f t='shared' si='0' ref='C2:C3'>B2+1</f></c></row><row r='3'><c r='B3'><v>5</v></c><c r='C3'><f t='shared' si='0'/></c></row></sheetData>",
+            styles,
+        );
+        let t = d.page_text(0);
+        assert_eq!(d.page_count(), 1);
+        assert!(["Apples", "2.3 kg", "3/15/2023", "9.0 kg", "10", "6"].iter().all(|s| t.contains(s)), "{t}");
+    }
+
+    #[test]
+    fn sheets_are_cut_into_pages() {
+        let rows: String = (1..=100).map(|r| format!("<row r='{r}'><c r='A{r}'><v>{r}</v></c><c r='Z{r}'><v>{}</v></c></row>", r + 1000)).collect();
+        let d = xlsx(&format!("<sheetData>{rows}</sheetData>"), "");
+        // Two pages down, three across of which the middle one is empty.
+        assert_eq!(d.page_count(), 4);
+        assert!(d.page_text(0).starts_with("1\n2\n") && d.page_text(2).starts_with("1001\n"));
+        let fit = format!("<sheetPr><pageSetUpPr fitToPage='1'/></sheetPr><sheetData>{rows}</sheetData><pageSetup paperSize='9' orientation='landscape' fitToHeight='0'/><headerFooter><oddHeader>&amp;LPage &amp;P of &amp;N</oddHeader></headerFooter>");
+        let d = xlsx(&fit, "");
+        assert!(d.page_count() == 2 && d.page_size(0).0 > d.page_size(0).1);
+        assert!(d.page_text(1).contains(&format!("Page 2 of {}", d.page_count())), "{}", d.page_text(1));
+    }
+
     #[test]
     fn damaged_documents_do_not_panic() {
         let body = format!("<w:p><w:pPr><w:ind w:left='-99999999'/><w:spacing w:line='1' w:lineRule='exact'/></w:pPr><w:r><w:rPr><w:sz w:val='0'/></w:rPr><w:t>a b c d</w:t><w:tab/><w:t>x</w:t></w:r></w:p><w:tbl><w:tr/><w:tr><w:tc><w:tcPr><w:gridSpan w:val='9'/><w:vMerge/></w:tcPr></w:tc></w:tr></w:tbl>{PAGE}");
         for n in (0..body.len()).step_by(7).chain([body.len()]) {
             let d = docx(&body[..n], &[]);
             assert!(!d.pages.is_empty() && d.pages.len() < 50);
+        }
+        let sheet = "<cols><col min='0' max='99999' width='-5'/></cols><sheetFormatPr defaultRowHeight='0'/><sheetData><row r='0'><c r='A0'><v>1</v></c></row><row r='999999999'><c r='ZZZZZ1' s='77'><f>A1:</f></c></row></sheetData><mergeCells><mergeCell ref='C9:A1'/></mergeCells><pageSetup scale='99999' paperSize='-1'/>";
+        for n in (0..sheet.len()).step_by(5).chain([sheet.len()]) {
+            let d = xlsx(&sheet[..n], "<cellXfs><xf fontId='9' fillId='-1'/></cellXfs>");
+            (0..d.page_count().min(3)).for_each(|i| drop(d.page_text(i)));
         }
     }
 }
