@@ -225,6 +225,7 @@ struct PageSpec {
 }
 
 pub struct Workbook {
+    kind: &'static str,
     sheets: Vec<Sheet>,
     styles: Vec<Style>,
     pages: Vec<PageSpec>,
@@ -485,7 +486,8 @@ fn unescape_x(s: &str) -> String {
     out
 }
 
-pub fn open(package: Package, main: &str) -> Result<Box<dyn PagedDocument>> {
+/// Opens a workbook; `kind` is the name of its format.
+pub fn open(package: Package, main: &str, kind: &'static str) -> Result<Box<dyn PagedDocument>> {
     let dom = package.xml(main).ok_or_else(|| Error::Syntax("no workbook part".into()))?;
     let rels = package.rels(main);
     let root = dom.root();
@@ -655,7 +657,7 @@ pub fn open(package: Package, main: &str) -> Result<Box<dyn PagedDocument>> {
         })
         .collect();
     let places = Places::new(starts.iter().map(|s| &s[..]));
-    Ok(Box::new(Workbook { sheets, styles, pages, places, digit: digit_px * PX, usual, base1904, res: Resources::new(package, fonts) }))
+    Ok(Box::new(Workbook { kind, sheets, styles, pages, places, digit: digit_px * PX, usual, base1904, res: Resources::new(package, fonts) }))
 }
 
 /// Reads the rows of a sheet, with formulas for the cells without values.
@@ -996,6 +998,9 @@ impl SheetContext<'_> {
                 let v = |n: &str| e.child(n).and_then(|v| v.text().trim().parse::<f64>().ok()).unwrap_or(0.0);
                 let (col, row) = (v("col").clamp(0.0, 16383.0) as u32, v("row").clamp(0.0, 2e6) as u32);
                 let (dx, dy) = ((v("colOff") / 12700.0) as f32, (v("rowOff") / 12700.0) as f32);
+                // Or as shares of the cell.
+                let part = |n: &str| e.child(n).map(|_| v(n) as f32);
+                let (dx, dy) = (part("colPart").map_or(dx, |p| p * xs.size(col)), part("rowPart").map_or(dy, |p| p * ys.size(row)));
                 Some((xs.at(col) + dx.clamp(0.0, xs.size(col)), ys.at(row) + dy.clamp(0.0, ys.size(row))))
             };
             let ext = a.child("ext").map(|e| (emu(e, "cx"), emu(e, "cy")));
@@ -1457,6 +1462,11 @@ fn read_setup(ws: El) -> Setup {
         70 => mm(105.0, 148.0),
         _ => mm(210.0, 297.0),
     };
+    // A size of its own.
+    let own = |n: &str| ps.and_then(|p| p.attr(n)).and_then(super::props::measure).filter(|v| *v > 10.0);
+    if let (Some(w), Some(h)) = (own("paperWidth"), own("paperHeight")) {
+        size = (w, h);
+    }
     if ps.and_then(|p| p.attr("orientation")) == Some("landscape") {
         size = (size.1, size.0);
     }
@@ -2069,7 +2079,7 @@ fn icon(out: &mut Vec<Draw>, (i, n, arrow): (u8, u8, bool), x: f32, y: f32, d: f
 
 impl PagedDocument for Workbook {
     fn format(&self) -> &'static str {
-        "XLSX"
+        self.kind
     }
 
     fn page_count(&self) -> usize {

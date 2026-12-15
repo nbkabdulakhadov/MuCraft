@@ -415,6 +415,11 @@ pub fn shapes<'a>(r: &Record<'a>, depth: u8) -> Vec<Shape<'a>> {
                 let mut v = shapes(&c, depth + 1);
                 if v.first().is_some_and(|s| s.group.is_some()) {
                     let mut g = v.remove(0);
+                    // The one that holds all of a drawing is not a group.
+                    if g.flags & 4 != 0 {
+                        out.append(&mut v);
+                        continue;
+                    }
                     if let Some((_, items)) = &mut g.group {
                         *items = v;
                     }
@@ -770,4 +775,70 @@ pub fn word_drawing(x: &Shape, at: [f32; 4], unit: f32, word: &mut Word, pics: &
     }
     s.push_str("</wsp>");
     s
+}
+
+/// The drawing of a shape for a sheet or a slide: `text` gives its
+/// `txBody`, `object` what is shown in place of the shape.
+pub fn plain_drawing(x: &Shape, at: [f32; 4], unit: f32, look: &Look, text: &mut dyn FnMut(&Shape) -> Option<String>, object: &mut dyn FnMut(&Shape) -> Option<String>) -> String {
+    let mut s = String::new();
+    if let Some((_, items)) = &x.group {
+        s.push_str("<grpSp><grpSpPr>");
+        xfrm(&mut s, x, at);
+        s.push_str("</grpSpPr>");
+        for i in items.iter().filter(|i| !i.hidden()) {
+            let Some(c) = i.child_anchor else { continue };
+            s.push_str(&plain_drawing(i, c.map(|v| v as f32 * unit), unit, look, text, object));
+        }
+        s.push_str("</grpSp>");
+        return s;
+    }
+    if let Some(o) = object(x) {
+        return o;
+    }
+    if let Some(id) = x.picture().and_then(look.picture) {
+        let c = x.crop().map(|c| (c * 100_000.0) as i64);
+        let _ = write!(s, "<pic><blipFill><blip r:embed=\"{id}\"/><srcRect l=\"{}\" t=\"{}\" r=\"{}\" b=\"{}\"/><stretch/></blipFill><spPr>", c[0], c[1], c[2], c[3]);
+        xfrm(&mut s, x, at);
+        s.push_str("<prstGeom prst=\"rect\"/>");
+        paint(&mut s, x, look, false, false);
+        s.push_str("</spPr></pic>");
+        return s;
+    }
+    s.push_str("<sp><spPr>");
+    xfrm(&mut s, x, at);
+    geometry(&mut s, x);
+    paint(&mut s, x, look, !matches!(x.kind, 19 | 20 | 32..=40 | 85..=88), x.kind != 202 || x.props.flag(0x1FF, 3).is_some());
+    s.push_str("</spPr>");
+    if let Some(t) = text(x) {
+        s.push_str(&t);
+    }
+    s.push_str("</sp>");
+    s
+}
+
+/// `bodyPr` with the insets, anchor and wrapping of a shape's text.
+pub fn body_props(x: &Shape) -> String {
+    let i = [(0x82, 45_720), (0x83, 91_440), (0x84, 45_720), (0x81, 91_440)].map(|(p, d)| x.props.int(p).unwrap_or(d));
+    let (anchor, center) = match x.props.get(0x87) {
+        Some(1) => ("ctr", false),
+        Some(2) => ("b", false),
+        Some(3) => ("t", true),
+        Some(4) => ("ctr", true),
+        Some(5) => ("b", true),
+        _ => ("t", false),
+    };
+    let turn = match x.props.get(0x88) {
+        Some(1 | 3 | 5) => " vert=\"vert\"",
+        Some(2) => " vert=\"vert270\"",
+        _ => "",
+    };
+    format!(
+        "<bodyPr tIns=\"{}\" rIns=\"{}\" bIns=\"{}\" lIns=\"{}\" anchor=\"{anchor}\" anchorCtr=\"{}\"{turn}{}/>",
+        i[0],
+        i[1],
+        i[2],
+        i[3],
+        center as u8,
+        if x.props.get(0x85) == Some(2) { " wrap=\"none\"" } else { "" }
+    )
 }

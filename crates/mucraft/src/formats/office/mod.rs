@@ -3,6 +3,7 @@
 
 mod bidi;
 mod body;
+mod book;
 mod cfb;
 mod chart;
 mod doc;
@@ -24,9 +25,12 @@ mod props;
 mod rtf;
 mod slides;
 mod table;
+mod tabular;
 mod text;
 mod vector;
 mod word;
+mod xls;
+mod xlsb;
 mod xlsx;
 
 use super::zip::Zip;
@@ -50,10 +54,13 @@ pub fn open_drawing(d: &[u8], ext: &str) -> Option<Box<dyn PagedDocument>> {
 
 /// Opens an older document that is not a zip archive by its contents;
 /// `None` when it is of no known kind.
-pub fn open_old(d: &[u8], _ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
+pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
     let word = |p, kind| Some(docx::open_made(p, kind).map(|d| Box::new(d) as Box<dyn PagedDocument>));
     if rtf::is_rtf(d) {
         return word(rtf::read(d), "RTF");
+    }
+    if xls::is_bare(d) {
+        return Some(xls::read(d, Default::default()).and_then(|p| xlsx::open(p, "xl/workbook.xml", "XLS")));
     }
     if cfb::is_cfb(d) {
         let c = cfb::Cfb::open(d)?;
@@ -63,7 +70,13 @@ pub fn open_old(d: &[u8], _ext: &str) -> Option<Result<Box<dyn PagedDocument>>> 
                 Err(e) => Some(Err(e)),
             };
         }
+        if let Some(s) = c.stream("Workbook").or_else(|| c.stream("Book")) {
+            return Some(xls::read(&s, c.summary()).and_then(|p| xlsx::open(p, "xl/workbook.xml", "XLS")));
+        }
         return None;
+    }
+    if let Some((kind, p)) = tabular::read(d, ext) {
+        return Some(xlsx::open(p, "xl/workbook.xml", kind));
     }
     None
 }
@@ -71,11 +84,14 @@ pub fn open_old(d: &[u8], _ext: &str) -> Option<Result<Box<dyn PagedDocument>>> 
 pub fn open(z: Zip) -> Result<Box<dyn PagedDocument>> {
     let p = package::Package::new(z);
     let main = p.main_part().ok_or_else(|| Error::Unsupported("Office package without a document".into()))?;
+    if main.ends_with(".bin") {
+        return xlsx::open(xlsb::read(p, &main)?, "xl/workbook.xml", "XLSB");
+    }
     let root = p.xml(&main).map(|d| d.root().name().to_string()).unwrap_or_default();
     match root.as_str() {
         "document" => Ok(Box::new(docx::open(p, &main)?)),
         "presentation" => Ok(Box::new(slides::open(p, &main)?)),
-        "workbook" => xlsx::open(p, &main),
+        "workbook" => xlsx::open(p, &main, "XLSX"),
         _ => Err(Error::Unsupported("this kind of Office document".into())),
     }
 }
@@ -283,7 +299,7 @@ mod tests {
         let rels = format!("<Relationships><Relationship Id='r1' Type='{REL}/worksheet' Target='s.xml'/><Relationship Id='r2' Type='{REL}/styles' Target='st.xml'/></Relationships>");
         let sheet = format!("<worksheet>{sheet}</worksheet>");
         let styles = format!("<styleSheet>{styles}</styleSheet>");
-        xlsx::open(package::Package::new(zip(&[("xl/workbook.xml", book), ("xl/_rels/workbook.xml.rels", &rels), ("xl/s.xml", &sheet), ("xl/st.xml", &styles)])), "xl/workbook.xml").unwrap()
+        xlsx::open(package::Package::new(zip(&[("xl/workbook.xml", book), ("xl/_rels/workbook.xml.rels", &rels), ("xl/s.xml", &sheet), ("xl/st.xml", &styles)])), "xl/workbook.xml", "XLSX").unwrap()
     }
 
     #[test]
