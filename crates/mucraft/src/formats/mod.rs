@@ -9,6 +9,7 @@ pub mod html;
 pub mod image_doc;
 mod markdown;
 pub mod office;
+pub mod ps;
 pub mod svg;
 pub mod svg_filter;
 pub mod xml;
@@ -115,6 +116,9 @@ impl AnyDocument {
 
     fn from_shared_in(data: Arc<[u8]>, ext: &str, dir: Option<std::path::PathBuf>) -> Result<AnyDocument> {
         let head = data[..data.len().min(1024)].to_vec();
+        if ps::is_ps(&data) {
+            return ps::open(&data).map(AnyDocument::Pdf);
+        }
         let is_pdf = head.windows(5).any(|w| w == b"%PDF-") || ext == "pdf";
         if is_pdf {
             return Document::from_shared(data).map(AnyDocument::Pdf);

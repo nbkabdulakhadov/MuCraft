@@ -1,6 +1,5 @@
 //! Laid-out pages as lists of things to draw, in points with y down.
 
-use super::metafile;
 use super::package::Package;
 use super::text::{Frag, Line, Spot, Underline};
 use crate::formats::{Heading, Info, Link, PagedDocument, Target};
@@ -239,7 +238,7 @@ impl Resources {
     }
 
     fn decode(&self, d: &[u8]) -> Pic {
-        if let Some((w, h, items)) = metafile::parse(d, &self.fonts) {
+        if let Some((w, h, items)) = super::vector::read(d, "", &self.fonts).and_then(|p| p.1.into_iter().next()) {
             return Pic::Drawn { w, h, items };
         }
         if let Some(i) = crate::formats::image_doc::decode_image_file(d) {
@@ -251,6 +250,8 @@ impl Resources {
                 return Pic::Page(s);
             }
         }
+        let made = crate::formats::ps::is_ps(d).then(|| crate::formats::ps::to_pdf(d).unwrap_or_default());
+        let d = made.as_deref().unwrap_or(d);
         if d[..d.len().min(1024)].windows(5).any(|w| w == b"%PDF-") {
             if let Ok(p) = crate::pdf::document::Document::from_bytes(d.to_vec()) {
                 if p.page_count() > 0 {
@@ -454,7 +455,7 @@ pub fn readable(d: &[u8]) -> bool {
     let head = &d[..d.len().min(1024)];
     let has = |n: &[u8]| head.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
     let metafile = d.get(40..44) == Some(b" EMF") || matches!(d.get(..4), Some([0xD7, 0xCD, 0xC6, 0x9A] | [1 | 2, 0, 9, 0]));
-    metafile || has(b"%PDF-") || has(b"<svg") || crate::formats::image_doc::natural_size(d).is_some()
+    metafile || super::vector::known(d) || crate::formats::ps::is_ps(d) || has(b"%PDF-") || has(b"<svg") || crate::formats::image_doc::natural_size(d).is_some()
 }
 
 impl Gradient {

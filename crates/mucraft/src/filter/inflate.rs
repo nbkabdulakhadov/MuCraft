@@ -716,6 +716,23 @@ pub fn zlib_decode(input: &[u8], size_hint: usize) -> (Vec<u8>, Option<FilterErr
     }
 }
 
+/// Decodes a zlib stream that other data may follow: the bytes, how many of
+/// the input belong to it, and whether its end was reached.
+pub fn zlib_decode_used(input: &[u8]) -> (Vec<u8>, usize, bool) {
+    let skip = zlib_header_len(input).unwrap_or(0).min(input.len());
+    let d = &input[skip..];
+    let mut st = Inflater { data: d, pos: 0, bb: 0, bc: 0, out: vec![0u8; initial_capacity(d.len(), 0)], op: 0 };
+    let res = st.run();
+    let mut out = st.out;
+    out.truncate(st.op);
+    if res.is_err() {
+        return (out, input.len(), false);
+    }
+    // Whole bytes that were read ahead go back; the checksum comes last.
+    let used = skip + st.pos.min(d.len()) - (st.bc as usize / 8).min(st.pos.min(d.len()));
+    (out, (used + if skip > 0 { 4 } else { 0 }).min(input.len()), true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

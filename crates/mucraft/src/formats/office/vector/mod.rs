@@ -40,6 +40,11 @@ pub fn open(d: &[u8], ext: &str) -> Option<OfficeDocument> {
     Some(OfficeDocument::new(kind, pages, Resources::new(Package::empty(), fonts)))
 }
 
+/// Whether the bytes look like one of these, Windows metafiles aside.
+pub fn known(d: &[u8]) -> bool {
+    d.starts_with(b"VCLMTF") || cgm::is_cgm(d, "") || met::is_met(d) || wpg::is_wpg(d) || dxf::is_dxf(d)
+}
+
 /// The format and pages of a drawing.
 pub fn read(d: &[u8], ext: &str, fonts: &Fonts) -> Option<(&'static str, Pages)> {
     if let Some((w, h, items)) = super::metafile::parse(d, fonts) {
