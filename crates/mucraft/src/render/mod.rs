@@ -10,6 +10,7 @@ pub mod function;
 pub mod icc;
 pub mod image;
 pub mod interp;
+pub mod sample;
 pub mod shading;
 
 use crate::error::Result;

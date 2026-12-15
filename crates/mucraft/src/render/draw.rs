@@ -4,7 +4,9 @@
 use super::cache::{DocCaches, GlyphBitmap, GlyphKey};
 use super::device::{CmykConv, Device, Ink, Paint, PaintState, TextRun};
 use super::image::Image;
+use super::sample::Sampler;
 use super::shading::{ShadeKind, Shading};
+use crate::codec::par_bands;
 use crate::geom::{IRect, Matrix, Rect};
 use crate::raster::path::Path;
 use crate::raster::pixmap::{composite, fill_opaque, mul255, paint_rgba_span, paint_solid_span, BlendMode, Pixmap};
@@ -527,60 +529,6 @@ impl<'a> DrawDevice<'a> {
         }
     }
 
-    /// Samples `img` through `ctm` into rows; `f(y, x0, rgba_row)`.
-    fn sample_image(&mut self, img: &Image, ctm: &Matrix, area: IRect, f: &mut dyn FnMut(&mut Self, i32, i32, &[u8])) {
-        let Some(inv) = ctm.invert() else { return };
-        let (w, h) = (img.w as usize, img.h as usize);
-        if w == 0 || h == 0 {
-            return;
-        }
-        // Downscale prefilter for strong minification.
-        let dev_w = (ctm.a * ctm.a + ctm.b * ctm.b).sqrt();
-        let dev_h = (ctm.c * ctm.c + ctm.d * ctm.d).sqrt();
-        let fx = (w as f32 / dev_w.max(1e-3)).floor().max(1.0) as usize;
-        let fy = (h as f32 / dev_h.max(1e-3)).floor().max(1.0) as usize;
-        let scaled;
-        let (src, sw, sh, n): (&[u8], usize, usize, usize) = if fx >= 2 || fy >= 2 {
-            scaled = box_shrink(&img.data, w, h, img.n as usize, fx.max(1), fy.max(1));
-            (&scaled.0, scaled.1, scaled.2, img.n as usize)
-        } else {
-            (&img.data, w, h, img.n as usize)
-        };
-        let upscale = dev_w / w as f32 > 4.0 || dev_h / h as f32 > 4.0;
-        let nearest = upscale && !img.interpolate;
-        let aw = area.width() as usize;
-        let mut row = std::mem::take(&mut self.rowbuf);
-        row.resize(aw * 4, 0);
-        let (du_x, dv_x) = (inv.a, inv.b);
-        for y in area.y0..area.y1 {
-            let (mut u, mut v) = inv.transform_xy(area.x0 as f32 + 0.5, y as f32 + 0.5);
-            let mut any = false;
-            for i in 0..aw {
-                let o = &mut row[i * 4..i * 4 + 4];
-                if u >= 0.0 && u < 1.0 && v > 0.0 && v <= 1.0 {
-                    let sx = u * sw as f32 - 0.5;
-                    let sy = (1.0 - v) * sh as f32 - 0.5;
-                    if nearest {
-                        let xi = ((sx + 0.5) as usize).min(sw - 1);
-                        let yi = ((sy + 0.5) as usize).min(sh - 1);
-                        fetch(src, sw, n, xi, yi, o);
-                    } else {
-                        bilinear(src, sw, sh, n, sx, sy, o);
-                    }
-                    any = true;
-                } else {
-                    o.copy_from_slice(&[0, 0, 0, 0]);
-                }
-                u += du_x;
-                v += dv_x;
-            }
-            if any {
-                f(self, y, area.x0, &row[..aw * 4]);
-            }
-        }
-        self.rowbuf = row;
-    }
-
     fn shade_rows(&mut self, sh: &Shading, ctm: &Matrix, area: IRect, f: &mut dyn FnMut(&mut Self, i32, i32, &[u8])) {
         let Some(inv) = ctm.invert() else { return };
         let aw = area.width() as usize;
@@ -757,6 +705,38 @@ impl<'a> DrawDevice<'a> {
         }
     }
 
+    /// Draws an opaque image straight into the page, on all cores, when
+    /// nothing has to be blended; false when that is not the case.
+    fn copy_image(&mut self, s: &Sampler, area: IRect, alpha: f32, blend: BlendMode) -> bool {
+        let layer = self.layers.last_mut().unwrap();
+        let plain = layer.shape.is_none() && layer.galpha.is_none() && layer.ink.is_none();
+        let masked = self.clips.last().unwrap().mask.is_some();
+        let dst = &mut layer.pix;
+        if s.n != 3 || dst.n < 3 || alpha < 1.0 || blend != BlendMode::Normal || masked || !plain || area.intersect(&dst.rect()) != area {
+            return false;
+        }
+        let (n, stride) = (dst.n, dst.stride());
+        let left = (area.x0 - dst.x) as usize * n;
+        let rows = (area.y0 - dst.y) as usize * stride..(area.y1 - dst.y) as usize * stride;
+        let min = (1usize << 15).div_ceil(area.width() as usize);
+        par_bands(&mut dst.data[rows], stride, min, |first, band| {
+            let (mut tmp, mut rgb) = (Vec::new(), vec![0u8; if n == 3 { 0 } else { area.width() as usize * 3 }]);
+            for (k, row) in band.chunks_exact_mut(stride).enumerate() {
+                let cols = s.span(first + k);
+                let out = &mut row[left + cols.start * n..left + cols.end * n];
+                if n == 3 {
+                    s.row(first + k, cols, out, &mut tmp);
+                } else {
+                    s.row(first + k, cols, &mut rgb, &mut tmp);
+                    for (o, p) in out.chunks_exact_mut(4).zip(rgb.chunks_exact(3)) {
+                        o.copy_from_slice(&[p[0], p[1], p[2], 255]);
+                    }
+                }
+            }
+        });
+        true
+    }
+
     fn paint_rows_rgba(&mut self, y: i32, x: i32, src: &[u8], alpha: f32, blend: BlendMode) {
         let sc = self.scissor();
         if y < sc.y0 || y >= sc.y1 {
@@ -786,76 +766,18 @@ impl<'a> DrawDevice<'a> {
     }
 }
 
-#[inline]
-fn fetch(src: &[u8], sw: usize, n: usize, x: usize, y: usize, o: &mut [u8]) {
-    let i = (y * sw + x) * n;
-    match n {
-        3 => {
-            o[0] = src[i];
-            o[1] = src[i + 1];
-            o[2] = src[i + 2];
-            o[3] = 255;
-        }
-        4 => o.copy_from_slice(&src[i..i + 4]),
-        _ => {
-            let a = src[i];
-            o.copy_from_slice(&[a, a, a, a]);
-        }
+/// The alpha of `n`-byte pixels (opaque without one).
+fn alphas<'b>(px: &'b [u8], n: usize, buf: &'b mut Vec<u8>) -> &'b [u8] {
+    if n == 1 {
+        return px;
     }
-}
-
-#[inline]
-fn bilinear(src: &[u8], sw: usize, sh: usize, n: usize, sx: f32, sy: f32, o: &mut [u8]) {
-    let sx = sx.clamp(0.0, (sw - 1) as f32);
-    let sy = sy.clamp(0.0, (sh - 1) as f32);
-    let x0 = sx as usize;
-    let y0 = sy as usize;
-    let x1 = (x0 + 1).min(sw - 1);
-    let y1 = (y0 + 1).min(sh - 1);
-    let fx = ((sx - x0 as f32) * 256.0) as u32;
-    let fy = ((sy - y0 as f32) * 256.0) as u32;
-    let mut a = [0u8; 4];
-    let mut b = [0u8; 4];
-    let mut c = [0u8; 4];
-    let mut d = [0u8; 4];
-    fetch(src, sw, n, x0, y0, &mut a);
-    fetch(src, sw, n, x1, y0, &mut b);
-    fetch(src, sw, n, x0, y1, &mut c);
-    fetch(src, sw, n, x1, y1, &mut d);
-    for k in 0..4 {
-        let top = a[k] as u32 * (256 - fx) + b[k] as u32 * fx;
-        let bot = c[k] as u32 * (256 - fx) + d[k] as u32 * fx;
-        o[k] = ((top * (256 - fy) + bot * fy + 32768) >> 16) as u8;
+    buf.clear();
+    if n == 4 {
+        buf.extend(px.chunks_exact(4).map(|p| p[3]));
+    } else {
+        buf.resize(px.len() / n, 255);
     }
-}
-
-fn box_shrink(src: &[u8], w: usize, h: usize, n: usize, fx: usize, fy: usize) -> (Vec<u8>, usize, usize) {
-    let ow = w.div_ceil(fx);
-    let oh = h.div_ceil(fy);
-    let mut out = vec![0u8; ow * oh * n];
-    let mut acc = vec![0u32; ow * n];
-    let mut cnt = vec![0u32; ow];
-    for oy in 0..oh {
-        acc.iter_mut().for_each(|v| *v = 0);
-        cnt.iter_mut().for_each(|v| *v = 0);
-        for y in oy * fy..((oy + 1) * fy).min(h) {
-            let row = &src[y * w * n..(y + 1) * w * n];
-            for x in 0..w {
-                let ox = x / fx;
-                for k in 0..n {
-                    acc[ox * n + k] += row[x * n + k] as u32;
-                }
-                cnt[ox] += 1;
-            }
-        }
-        for ox in 0..ow {
-            let c = cnt[ox].max(1);
-            for k in 0..n {
-                out[(oy * ow + ox) * n + k] = ((acc[ox * n + k] + c / 2) / c) as u8;
-            }
-        }
-    }
-    (out, ow, oh)
+    buf
 }
 
 impl Device for DrawDevice<'_> {
@@ -977,7 +899,26 @@ impl Device for DrawDevice<'_> {
         }
         self.cur_ink = None;
         let ko = self.ko_begin(area.to_rect());
-        self.sample_image(img, ctm, area, &mut |dev, y, x, row| dev.paint_rows_rgba(y, x, row, alpha, blend));
+        if let Some(s) = Sampler::new(img, ctm, area) {
+            if !self.copy_image(&s, area, alpha, blend) {
+                let mut rgba = std::mem::take(&mut self.rowbuf);
+                s.rows(|j, cols, px| {
+                    let src = match s.n {
+                        4 => px,
+                        n => {
+                            rgba.clear();
+                            match n {
+                                3 => rgba.extend(px.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255])),
+                                _ => rgba.extend(px.iter().flat_map(|&a| [a; 4])),
+                            }
+                            &rgba[..]
+                        }
+                    };
+                    self.paint_rows_rgba(area.y0 + j as i32, area.x0 + cols.start as i32, src, alpha, blend);
+                });
+                self.rowbuf = rgba;
+            }
+        }
         if ko {
             self.ko_end();
         }
@@ -993,26 +934,19 @@ impl Device for DrawDevice<'_> {
         let ko = self.ko_begin(area.to_rect());
         let a8 = (ps.alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
         let blend = ps.blend;
-        let mut cov = Vec::new();
-        self.sample_image(img, ctm, area, &mut |dev, y, x, row| {
-            cov.clear();
-            cov.extend(row.chunks_exact(4).map(|p| p[3]));
-            let sc = dev.scissor();
-            if y < sc.y0 || y >= sc.y1 {
-                return;
-            }
-            let x0 = x.max(sc.x0);
-            let x1 = (x + cov.len() as i32).min(sc.x1);
-            if x0 >= x1 {
-                return;
-            }
-            let c = &cov[(x0 - x) as usize..(x1 - x) as usize];
-            let clip = dev.clips.last().unwrap().clone();
-            let cx = Cx { conv: dev.sim.as_deref(), ink: dev.cur_ink };
-            let layer = dev.layers.last_mut().unwrap();
-            let m = clip.mask.as_ref().map(|m| &m.row(y, x0)[..c.len()]);
-            span_solid(layer, y, x0, c, m, rgb, a8, blend, &cx);
-        });
+        if let Some(s) = Sampler::new(img, ctm, area) {
+            let clip = self.clips.last().unwrap().clone();
+            let cx = Cx { conv: self.sim.as_deref(), ink: self.cur_ink };
+            let layer = self.layers.last_mut().unwrap();
+            let mut cov = Vec::new();
+            // `area` is inside the clip's rectangle already.
+            s.rows(|j, cols, px| {
+                let (y, x) = (area.y0 + j as i32, area.x0 + cols.start as i32);
+                let c = alphas(px, s.n, &mut cov);
+                let m = clip.mask.as_ref().map(|m| &m.row(y, x)[..c.len()]);
+                span_solid(layer, y, x, c, m, rgb, a8, blend, &cx);
+            });
+        }
         if ko {
             self.ko_end();
         }
@@ -1026,14 +960,21 @@ impl Device for DrawDevice<'_> {
             return;
         }
         let mut m = Pixmap::new(area, 1, true);
-        let mut rows: Vec<(i32, i32, Vec<u8>)> = Vec::new();
-        self.sample_image(img, ctm, area, &mut |_, y, x, row| rows.push((y, x, row.chunks_exact(4).map(|p| p[3]).collect())));
-        for (y, x, r) in rows {
-            let dst = m.row_mut(y, x);
-            for i in 0..r.len() {
-                let pv = prev.mask.as_ref().map(|pm| pm.row(y, x)[i] as u32).unwrap_or(255);
-                dst[i] = mul255(r[i] as u32, pv) as u8;
-            }
+        if let Some(s) = Sampler::new(img, ctm, area) {
+            let mut cov = Vec::new();
+            s.rows(|j, cols, px| {
+                let (y, x) = (area.y0 + j as i32, area.x0 + cols.start as i32);
+                let c = alphas(px, s.n, &mut cov);
+                let dst = &mut m.row_mut(y, x)[..c.len()];
+                match &prev.mask {
+                    None => dst.copy_from_slice(c),
+                    Some(pm) => {
+                        for ((d, &a), &b) in dst.iter_mut().zip(c).zip(pm.row(y, x)) {
+                            *d = mul255(a as u32, b as u32) as u8;
+                        }
+                    }
+                }
+            });
         }
         self.push_clip(Clip { scissor: area, mask: Some(Arc::new(m)) });
     }

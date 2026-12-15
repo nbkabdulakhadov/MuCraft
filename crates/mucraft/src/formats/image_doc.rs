@@ -30,11 +30,11 @@ pub fn decode_image_file(d: &[u8]) -> Option<Image> {
             j.data
         };
         let ch = if j.components == 1 { 1 } else { 3 };
-        return Some(image_from_pixels(j.width, j.height, ch, &px));
+        return Some(image_from_pixels(j.width, j.height, ch, px));
     }
     if d.starts_with(b"\x89PNG") {
         let p = png::decode_png(d)?;
-        return Some(image_from_pixels(p.width, p.height, p.channels, &p.data));
+        return Some(image_from_pixels(p.width, p.height, p.channels, p.data));
     }
     if d.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]) || d.get(4..8) == Some(b"jP  ") {
         let j = jpx::decode(d, &jpx::JpxOptions::default()).ok()?;
@@ -51,20 +51,20 @@ pub fn decode_image_file(d: &[u8]) -> Option<Image> {
             px = px.chunks(ch as usize).flat_map(|c| [c[0], c[1], c[2]]).collect();
             ch = 3;
         }
-        return Some(image_from_pixels(j.width, j.height, ch, &px));
+        return Some(image_from_pixels(j.width, j.height, ch, px));
     }
     if d.starts_with(b"II*\0") || d.starts_with(b"MM\0*") {
         let t = crate::codec::tiff::decode(d)?;
-        return Some(image_from_pixels(t.width, t.height, t.channels, &t.data));
+        return Some(image_from_pixels(t.width, t.height, t.channels, t.data));
     }
     if d.starts_with(b"GIF8") {
         let g = crate::codec::gif::decode(d)?;
         let f = g.frames.first()?;
-        return Some(image_from_pixels(g.width, g.height, 4, &f.rgba));
+        return Some(image_from_pixels(g.width, g.height, 4, f.rgba.clone()));
     }
     if d.starts_with(b"BM") {
         let b = crate::codec::bmp::decode(d)?;
-        return Some(image_from_pixels(b.width, b.height, b.channels, &b.data));
+        return Some(image_from_pixels(b.width, b.height, b.channels, b.data));
     }
     if crate::codec::jxr::is_jxr(d) {
         let j = crate::codec::jxr::decode(d).ok()?;
@@ -76,7 +76,7 @@ pub fn decode_image_file(d: &[u8]) -> Option<Image> {
         };
         let ch = if j.components == 1 { 1 } else { 3 };
         let Some(a) = j.alpha.filter(|a| a.len() == n) else {
-            return Some(image_from_pixels(j.width, j.height, ch, &colour));
+            return Some(image_from_pixels(j.width, j.height, ch, colour));
         };
         if j.premultiplied && ch == 3 {
             // Already premultiplied, as images keep their samples.
@@ -87,7 +87,7 @@ pub fn decode_image_file(d: &[u8]) -> Option<Image> {
             return Some(Image { w: j.width, h: j.height, n: 4, data: Arc::new(px), interpolate: true });
         }
         let px: Vec<u8> = colour.chunks_exact(ch as usize).zip(&a).flat_map(|(c, &al)| c.iter().copied().chain(std::iter::once(al))).collect();
-        return Some(image_from_pixels(j.width, j.height, ch + 1, &px));
+        return Some(image_from_pixels(j.width, j.height, ch + 1, px));
     }
     if d.starts_with(&[0x97, 0x4A, 0x42, 0x32]) {
         let b = jbig2::decode_file(d).ok()?;
@@ -97,7 +97,7 @@ pub fn decode_image_file(d: &[u8]) -> Option<Image> {
                 px.push(if (b.data[y * b.stride + x / 8] >> (7 - x % 8)) & 1 == 1 { 0 } else { 255 });
             }
         }
-        return Some(image_from_pixels(b.width, b.height, 1, &px));
+        return Some(image_from_pixels(b.width, b.height, 1, px));
     }
     None
 }
@@ -107,7 +107,7 @@ pub fn decode_image_file(d: &[u8]) -> Option<Image> {
 pub fn decode_image_frames(d: &[u8]) -> Option<Vec<Image>> {
     if d.starts_with(b"GIF8") {
         let g = crate::codec::gif::decode(d)?;
-        return Some(g.frames.iter().map(|f| image_from_pixels(g.width, g.height, 4, &f.rgba)).collect());
+        return Some(g.frames.iter().map(|f| image_from_pixels(g.width, g.height, 4, f.rgba.clone())).collect());
     }
     decode_image_file(d).map(|i| vec![i])
 }

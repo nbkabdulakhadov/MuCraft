@@ -13,6 +13,7 @@ pub mod xml;
 pub mod xps;
 pub mod zip;
 
+use crate::codec::par_bands;
 use crate::error::{Error, Result};
 use crate::font::outline::OutlineSink;
 use crate::geom::{IRect, Matrix};
@@ -157,25 +158,36 @@ impl AnyDocument {
 
 /// Builds an image from 8-bit pixels with 1 (gray), 2 (gray+alpha), 3 (RGB)
 /// or 4 (RGBA) channels.
-pub fn image_from_pixels(w: u32, h: u32, channels: u8, px: &[u8]) -> Image {
-    let n = (w * h) as usize;
-    let has_alpha = channels == 2 || channels == 4;
-    let mut out = Vec::with_capacity(n * if has_alpha { 4 } else { 3 });
-    for i in 0..n {
-        let (r, g, b, a) = match channels {
-            1 => (px[i], px[i], px[i], 255),
-            2 => (px[i * 2], px[i * 2], px[i * 2], px[i * 2 + 1]),
-            3 => (px[i * 3], px[i * 3 + 1], px[i * 3 + 2], 255),
-            _ => (px[i * 4], px[i * 4 + 1], px[i * 4 + 2], px[i * 4 + 3]),
-        };
-        if has_alpha {
-            let m = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
-            out.extend_from_slice(&[m(r), m(g), m(b), a]);
-        } else {
-            out.extend_from_slice(&[r, g, b]);
+pub fn image_from_pixels(w: u32, h: u32, channels: u8, px: Vec<u8>) -> Image {
+    let n = w as usize * h as usize;
+    let mut px = px;
+    px.resize(n * channels as usize, 0);
+    let over = |c: u8, a: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
+    let data = match channels {
+        1 => {
+            let mut out = vec![0u8; n * 3];
+            par_bands(&mut out, 3, 1 << 17, |first, band| {
+                for (o, &v) in band.chunks_exact_mut(3).zip(&px[first..]) {
+                    o.copy_from_slice(&[v; 3]);
+                }
+            });
+            out
         }
-    }
-    Image { w, h, n: if has_alpha { 4 } else { 3 }, data: Arc::new(out), interpolate: true }
+        2 => px.chunks_exact(2).flat_map(|p| [over(p[0], p[1]), over(p[0], p[1]), over(p[0], p[1]), p[1]]).collect(),
+        3 => px,
+        _ => {
+            par_bands(&mut px, 4, 1 << 17, |_, band| {
+                for p in band.chunks_exact_mut(4) {
+                    let a = p[3];
+                    if a != 255 {
+                        p.copy_from_slice(&[over(p[0], a), over(p[1], a), over(p[2], a), a]);
+                    }
+                }
+            });
+            px
+        }
+    };
+    Image { w, h, n: if channels % 2 == 0 { 4 } else { 3 }, data: Arc::new(data), interpolate: true }
 }
 
 struct Flip<'a>(&'a mut Path);

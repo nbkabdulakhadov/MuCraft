@@ -15,6 +15,11 @@ use std::io::{Read, Write};
 use std::process::exit;
 use std::time::Instant;
 
+mod alloc;
+
+#[global_allocator]
+static ALLOC: alloc::Alloc = alloc::Alloc;
+
 fn usage() -> ! {
     eprintln!(
         "MuCraft {} — fast MIT-licensed PDF/XPS/EPUB/SVG/CBZ toolkit\n\n\
@@ -86,6 +91,9 @@ fn parse_args(v: &[String]) -> Args {
         usage();
     }
     a.file = pos[0].clone();
+    if a.threads > 0 {
+        mucraft::codec::set_threads(a.threads);
+    }
     a.pages = pos.get(1).cloned();
     a
 }
