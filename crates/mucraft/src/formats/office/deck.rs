@@ -30,13 +30,15 @@ pub struct Run {
     /// Above or below the line, as a share of the size.
     pub rise: f32,
     pub spacing: f32,
+    /// The colour behind the characters.
+    pub back: Option<[u8; 3]>,
     /// A relationship to a link's target.
     pub link: Option<String>,
 }
 
 impl Default for Run {
     fn default() -> Run {
-        Run { font: "Arial".into(), east: String::new(), size: 18.0, bold: false, italic: false, underline: false, strike: false, color: None, rise: 0.0, spacing: 0.0, link: None }
+        Run { font: "Arial".into(), east: String::new(), size: 18.0, bold: false, italic: false, underline: false, strike: false, color: None, rise: 0.0, spacing: 0.0, back: None, link: None }
     }
 }
 
@@ -138,6 +140,9 @@ fn run(s: &mut String, r: &Run, tag: &str) {
     }
     if let Some(c) = r.color {
         let _ = write!(s, "<solidFill><srgbClr val=\"{}\"/></solidFill>", super::word::hex(c));
+    }
+    if let Some(c) = r.back {
+        let _ = write!(s, "<highlight><srgbClr val=\"{}\"/></highlight>", super::word::hex(c));
     }
     for (n, f) in [("latin", &r.font), ("cs", &r.font), ("ea", if r.east.is_empty() { &r.font } else { &r.east })] {
         let _ = write!(s, "<{n} typeface=\"");

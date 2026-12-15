@@ -378,6 +378,7 @@ pub fn line(ln: El, c: &Colors, base: Option<&Pen>) -> Option<Option<Pen>> {
                 Some("diamond") => Some(Arrow::Diamond),
                 Some("oval") => Some(Arrow::Oval),
                 Some("arrow") => Some(Arrow::Open),
+                Some("lines") => e.attr("d").map(crate::formats::svg::parse_path).filter(|d| !d.is_empty()).map(|d| Arrow::Lines(Arc::new(d), e.attr("fill").and_then(hex))),
                 Some("path") => e.attr("d").map(crate::formats::svg::parse_path).filter(|d| !d.is_empty()).map(|d| {
                     // Drawn with its tip up; the tip leads to the right here.
                     let b = d.bounds();

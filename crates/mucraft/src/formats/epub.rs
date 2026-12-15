@@ -2472,7 +2472,7 @@ impl<'a> Chapter<'a> {
                                 .and_then(|v| css_abs(v, s.size, 0.0))
                                 .or_else(|| self.image(src).map(|i| i.w as f32 * 0.75))
                                 .unwrap_or(0.0)
-                                .min((page_w() - paper().margin[1] - paper().margin[3]));
+                                .min(page_w() - paper().margin[1] - paper().margin[3]);
                             *min = min.max(w);
                             *line += w;
                         }

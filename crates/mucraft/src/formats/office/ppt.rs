@@ -905,6 +905,7 @@ impl<'a> Reader<'a> {
             strike: false,
             color: f.c[18].and_then(|c| rgb(c, &page.scheme)).or(Some(page.scheme[1])),
             rise: f.c[19].unwrap_or(0).clamp(-100, 100) as f32 / 100.0,
+            back: None,
             spacing: 0.0,
             link: None,
         }

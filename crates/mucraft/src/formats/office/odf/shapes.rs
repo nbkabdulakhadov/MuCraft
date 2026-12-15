@@ -3,7 +3,7 @@
 use super::super::dom::El;
 use super::super::word::{emu, escape, hex};
 use super::inline::is_shape;
-use super::{attr_in, color, degrees, get2, inner, len, percent, prop, Chain, Odf, Scope};
+use super::{color, degrees, get2, inner, len, percent, prop, Chain, Odf, Scope};
 use crate::geom::Matrix;
 use crate::raster::path::{Path, Verb};
 use std::collections::HashMap;
@@ -73,9 +73,6 @@ impl<'a> Style<'a> {
         prop(&self.chain, "graphic-properties", name)
     }
 
-    pub fn size(&self, name: &str) -> Option<f32> {
-        self.get(name).and_then(len)
-    }
 }
 
 /// Where a shape is: its box before it is turned, the turn (clockwise, in
@@ -1413,9 +1410,4 @@ pub fn outline_style<'a>(o: &Odf<'a>, scope: Scope, style: &Style<'a>, depth: us
         }
     }
     Rc::clone(&style.chain)
-}
-
-/// Whether the style that a shape names itself changes a property.
-pub fn own_attr<'a>(style: &Style<'a>, name: &str) -> Option<&'a str> {
-    style.chain.first().and_then(|s| attr_in(*s, "graphic-properties", name))
 }

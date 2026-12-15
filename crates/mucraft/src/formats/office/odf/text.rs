@@ -165,7 +165,7 @@ impl<'a> Writer<'_, 'a> {
             self.width = text_width;
             let usual = self.story(h);
             let usual = self.w.header(&usual, i == 1);
-            let mut other = |me: &mut Self, n: &str| {
+            let other = |me: &mut Self, n: &str| {
                 let e = shown(m.child(n))?;
                 let t = me.story(e);
                 Some(me.w.header(&t, i == 1))

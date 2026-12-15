@@ -158,11 +158,6 @@ impl<'a> Cfb<'a> {
         (e.kind == 2).then(|| self.read(e))
     }
 
-    /// Names of what a storage ("" for the root) holds.
-    pub fn list(&self, path: &str) -> Vec<String> {
-        self.find(path).map(|i| self.children(i).into_iter().map(|i| self.entries[i].name.clone()).collect()).unwrap_or_default()
-    }
-
     pub fn has(&self, name: &str) -> bool {
         self.find(name).is_some()
     }

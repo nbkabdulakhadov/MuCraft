@@ -35,6 +35,7 @@ mod tabular;
 mod text;
 mod vector;
 mod visio;
+mod vsd;
 mod word;
 mod xls;
 mod xlsb;
@@ -88,6 +89,9 @@ pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
         }
         if let Some(s) = c.stream("Workbook").or_else(|| c.stream("Book")) {
             return Some(xls::read(&s, c.summary()).and_then(|p| xlsx::open(p, "xl/workbook.xml", "XLS")));
+        }
+        if c.has("VisioDocument") {
+            return Some(vsd::open(&c).and_then(|p| slides::open(p, "ppt/presentation.xml", "VSD")).map(|d| Box::new(d) as Box<dyn PagedDocument>));
         }
         if let Some(s) = c.stream("PowerPoint Document") {
             let p = if ppt95::is_old(&s) { ppt95::read(&c, &s) } else { ppt::read(&c) };

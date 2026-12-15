@@ -66,6 +66,9 @@ pub struct Pen {
 
 #[derive(Clone, Debug)]
 pub enum Arrow {
+    /// Drawn with the line itself, in points: the tip at the origin and the
+    /// line behind it, to the left; and the colour inside.
+    Lines(Arc<Path>, Option<[u8; 3]>),
     Triangle,
     Stealth,
     Diamond,
@@ -552,6 +555,13 @@ fn draw_arrows(dev: &mut dyn Device, path: &Path, pen: &Pen, m: &Matrix) {
                 a.close();
             }
             Arrow::Oval => ellipse(&mut a, 0.0, 0.0, l / 2.0, w / 2.0),
+            Arrow::Lines(p, inside) => {
+                if let Some(c) = inside {
+                    dev.fill_path(p, false, &at, &solid(*c, pen.alpha));
+                }
+                dev.stroke_path(p, &Pen { round: false, ..Pen::new(pen.color, pen.width) }.stroke(), &at, &ps);
+                continue;
+            }
             Arrow::Shape(p) => a = p.transformed(&Matrix::scale(w, w)),
             Arrow::Open => {
                 a.move_to(-l, w / 2.0);

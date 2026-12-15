@@ -20,46 +20,52 @@ type Cells = HashMap<String, String>;
 
 /// A row of a section: its kind (of geometry) and its cells.
 #[derive(Clone, Default, Debug)]
-struct Line {
-    kind: String,
-    cells: Cells,
-    gone: bool,
+pub(super) struct Line {
+    pub(super) kind: String,
+    pub(super) cells: Cells,
+    pub(super) gone: bool,
 }
 
 #[derive(Clone, Default, Debug)]
-struct Section {
-    cells: Cells,
-    rows: BTreeMap<u32, Line>,
-    gone: bool,
+pub(super) struct Section {
+    pub(super) cells: Cells,
+    pub(super) rows: BTreeMap<u32, Line>,
+    pub(super) gone: bool,
 }
 
 #[derive(Clone, Debug)]
-enum Piece {
+pub(super) enum Piece {
     Text(String),
+    /// What a field shows, by its number.
+    Field(usize),
     /// What follows is in this row of the character or paragraph section.
     Char(u32),
     Para(u32),
 }
 
 #[derive(Clone, Default, Debug)]
-struct Shape {
-    id: u32,
-    master: Option<u32>,
-    master_shape: Option<u32>,
-    group: bool,
-    gone: bool,
-    cells: Cells,
+pub(super) struct Shape {
+    pub(super) id: u32,
+    pub(super) master: Option<u32>,
+    pub(super) master_shape: Option<u32>,
+    pub(super) group: bool,
+    pub(super) gone: bool,
+    pub(super) cells: Cells,
     /// By name and number.
-    sections: BTreeMap<(String, u32), Section>,
+    pub(super) sections: BTreeMap<(String, u32), Section>,
     /// Line, fill and text style.
-    styles: [Option<u32>; 3],
-    text: Option<Vec<Piece>>,
+    pub(super) styles: [Option<u32>; 3],
+    pub(super) text: Option<Vec<Piece>>,
+    pub(super) fields: Vec<String>,
     /// The bytes of a picture.
-    picture: Option<Vec<u8>>,
-    inner: Vec<Shape>,
+    pub(super) picture: Option<Vec<u8>>,
+    pub(super) inner: Vec<Shape>,
+    /// Geometry, characters and paragraphs are given as a whole or not at
+    /// all, not only where they differ from the master's.
+    pub(super) whole: bool,
 }
 
-struct Page {
+pub(super) struct Page {
     id: u32,
     back: Option<u32>,
     is_back: bool,
@@ -67,7 +73,7 @@ struct Page {
     shapes: Vec<Shape>,
 }
 
-struct Drawing {
+pub(super) struct Drawing {
     styles: HashMap<u32, Shape>,
     masters: HashMap<u32, Shape>,
     colors: Vec<[u8; 3]>,
@@ -160,17 +166,8 @@ impl Shape {
                         Some(r) => r.rel("id").and_then(files),
                         None => Some(crate::util::base64_decode(&c.text())).filter(|d| !d.is_empty()),
                     };
-                    // Bitmaps without their file header.
-                    if let Some(d) = s.picture.as_mut().filter(|d| d.starts_with(&[40, 0, 0, 0])) {
-                        let bits = u16::from_le_bytes([d[14], *d.get(15).unwrap_or(&0)]);
-                        let used = d.get(32..36).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-                        let table = 4 * if used > 0 { used.min(256) } else if bits <= 8 { 1 << bits } else { 0 };
-                        let mut f = b"BM".to_vec();
-                        f.extend((d.len() as u32 + 14).to_le_bytes());
-                        f.extend([0; 4]);
-                        f.extend((54 + table).to_le_bytes());
-                        f.append(d);
-                        *d = f;
+                    if let Some(d) = &mut s.picture {
+                        bitmap(d);
                     }
                 }
                 "Geom" | "Char" | "Para" | "Tabs" | "Layer" | "User" | "Prop" | "Scratch" | "Connection" | "Control" | "Act" | "Field" | "Hyperlink" | "SmartTagDef" => {
@@ -206,7 +203,9 @@ impl Shape {
         for (k, v) in &m.cells {
             self.cells.entry(k.clone()).or_insert_with(|| v.clone());
         }
-        for (k, v) in &m.sections {
+        let mut had: Vec<String> = if self.whole { self.sections.keys().map(|k| k.0.clone()).collect() } else { Vec::new() };
+        had.dedup();
+        for (k, v) in m.sections.iter().filter(|(k, _)| !had.contains(&k.0)) {
             let own = self.sections.entry(k.clone()).or_default();
             for (n, c) in &v.cells {
                 own.cells.entry(n.clone()).or_insert_with(|| c.clone());
@@ -231,10 +230,31 @@ impl Shape {
         if self.text.is_none() {
             self.text = m.text.clone();
         }
+        if self.fields.is_empty() {
+            self.fields = m.fields.clone();
+        }
         if self.picture.is_none() {
             self.picture = m.picture.clone();
         }
     }
+}
+
+/// Puts the file header before a bitmap that is without it.
+pub(super) fn bitmap(d: &mut Vec<u8>) {
+    if !d.starts_with(&[40, 0, 0, 0]) || d.len() < 40 {
+        return;
+    }
+    let bits = u16::from_le_bytes([d[14], d[15]]);
+    let used = u32::from_le_bytes([d[32], d[33], d[34], d[35]]);
+    // Colour masks or a palette lie before the bits.
+    let masks = if d[16] == 3 { 12 } else { 0 };
+    let table = masks + 4 * if used > 0 { used.min(256) } else if bits <= 8 { 1 << bits } else { 0 };
+    let mut f = b"BM".to_vec();
+    f.extend((d.len() as u32 + 14).to_le_bytes());
+    f.extend([0; 4]);
+    f.extend((54 + table).to_le_bytes());
+    f.append(d);
+    *d = f;
 }
 
 /// The value of a cell that is an element.
@@ -405,7 +425,7 @@ impl Drawing {
         let root = self.look.theme.root()?;
         let wired = match self.num(s, 1, "QuickStyleType").unwrap_or(0.0) as i32 {
             0 => s.cells.contains_key("BeginX"),
-            k => k == 2,
+            k => k == 1,
         };
         let list = match (what, wired) {
             (3, true) => root.find("connectorFontStyles")?,
@@ -435,7 +455,20 @@ impl Drawing {
     fn themed_text(&self, s: &Shape, page: &Shape) -> Option<([u8; 3], u32)> {
         let e = self.style(s, page, 3)?.0;
         let c = self.colors(s, page, 2, "QuickStyleFontColor", |c| color_in(e.child("color")?, c))?;
-        Some((c.0, e.num("style").unwrap_or(0)))
+        let mut c = c.0;
+        // Text on the page itself may have to be another colour to be seen.
+        let bare = self.num(s, 1, "FillPattern") == Some(0.0) || s.cells.contains_key("BeginX");
+        if bare && self.num(s, 1, "QuickStyleVariation").is_some_and(|v| v as u32 & 2 != 0) {
+            let light = |c: [u8; 3]| c.iter().copied().max().unwrap_or(0) as i32 + c.iter().copied().min().unwrap_or(0) as i32;
+            let back = light(self.look.back.unwrap_or([255; 3]));
+            let seen = |c: &[u8; 3]| (light(*c) - back).abs() >= 85;
+            if !seen(&c) {
+                let fill = self.themed_fill(s, page).and_then(|f| if let Fill::Solid(c, _) = f { Some(c) } else { None });
+                let found = [fill, Some(self.quick(s, page, 2, "QuickStyleFontColor")), self.themed_line(s, page).map(|p| p.color)].into_iter().flatten().find(seen);
+                c = found.unwrap_or(if back > 255 { [0; 3] } else { [255; 3] });
+            }
+        }
+        Some((c, e.num("style").unwrap_or(0)))
     }
 }
 
@@ -496,6 +529,10 @@ fn page(e: El, shapes: Vec<Shape>) -> Page {
     Page { id: e.num("ID").unwrap_or(0), back: e.num("BackPage"), is_back: e.attr("Background") == Some("1"), sheet: e.child("PageSheet").map(|s| Shape::read(s, none, 0)).unwrap_or_default(), shapes }
 }
 
+pub(super) fn page_of(id: u32, back: Option<u32>, is_back: bool, sheet: Shape, shapes: Vec<Shape>) -> Page {
+    Page { id, back, is_back, sheet, shapes }
+}
+
 struct Output<'d> {
     d: &'d Drawing,
     /// The sheet of the page.
@@ -509,7 +546,19 @@ struct Output<'d> {
 }
 
 impl Drawing {
-    fn write(mut self, (title, author): (String, String)) -> Result<Package> {
+    pub(super) fn new(styles: HashMap<u32, Shape>, masters: HashMap<u32, Shape>, own: Vec<[u8; 3]>, fonts: HashMap<u32, String>, pages: Vec<Page>) -> Drawing {
+        let mut colors = PALETTE.to_vec();
+        for (i, c) in own.into_iter().enumerate() {
+            if i < colors.len() {
+                colors[i] = c;
+            } else {
+                colors.push(c);
+            }
+        }
+        Drawing { styles, masters, colors, fonts, look: Look::default(), pages }
+    }
+
+    pub(super) fn write(mut self, (title, author): (String, String)) -> Result<Package> {
         let mut pages = std::mem::take(&mut self.pages);
         for p in &mut pages {
             for s in &mut p.shapes {
@@ -562,7 +611,8 @@ impl Drawing {
 impl Output<'_> {
     fn shape(&mut self, s: &Shape, at: &Matrix, depth: u8) {
         let d = self.d;
-        if depth > 40 || s.gone {
+        // Guides and the like are not for paper.
+        if depth > 40 || s.gone || s.cells.get("NonPrinting").is_some_and(|v| v == "1") {
             return;
         }
         // In layers that are all off.
@@ -702,16 +752,19 @@ impl Output<'_> {
                 // Only open paths have ends.
                 if !p.verbs.contains(&Verb::Close) {
                     for (tag, n, sz) in [("headEnd", "BeginArrow", "BeginArrowSize"), ("tailEnd", "EndArrow", "EndArrowSize")] {
-                        let kind = match d.num(s, 0, n).unwrap_or(0.0) as i32 {
-                            0 => continue,
-                            1 | 3 | 12 | 24 | 28 | 29 => "arrow",
-                            5 | 6 | 17 | 19 => "stealth",
-                            10 | 20 | 41 | 42 => "oval",
-                            11 | 21 | 22 | 38 => "diamond",
-                            _ => "triangle",
-                        };
+                        let kind = d.num(s, 0, n).unwrap_or(0.0) as i32;
+                        if kind == 0 || kind == 254 {
+                            continue;
+                        }
                         let k = [0.55f32, 0.75, 1.0, 1.4, 2.0, 3.0, 4.5][d.num(s, 0, sz).unwrap_or(2.0).clamp(0.0, 6.0) as usize];
-                        let _ = write!(o, "<{tag} type=\"{kind}\" points=\"{}\"/>", (3.5 * wide.max(0.75) + 2.0) * k);
+                        let (path, inside) = line_end(kind, (3.5 * wide.max(0.75) + 2.0) * k);
+                        let _ = write!(o, "<{tag} type=\"lines\" d=\"{path}\"");
+                        match inside {
+                            Inside::Line => drop(write!(o, " fill=\"{}\"", hex(c))),
+                            Inside::White => o.push_str(" fill=\"FFFFFF\""),
+                            Inside::None => {}
+                        }
+                        o.push_str("/>");
                     }
                 }
                 o.push_str("</ln>");
@@ -748,8 +801,15 @@ impl Output<'_> {
 
     fn text(&mut self, s: &Shape, m: &Matrix, (w, h): (f32, f32)) {
         let d = self.d;
-        let Some(t) = s.text.as_ref().filter(|t| t.iter().any(|p| matches!(p, Piece::Text(t) if !t.trim().is_empty()))) else { return };
-        if d.num(s, 1, "HideText") == Some(1.0) {
+        let t = s.text.iter().flatten().map(|p| match p {
+            Piece::Field(i) => Piece::Text(s.fields.get(*i).cloned().unwrap_or_default()),
+            p => p.clone(),
+        });
+        let t: Vec<Piece> = t.collect();
+        if !t.iter().any(|p| matches!(p, Piece::Text(t) if !t.trim().is_empty())) {
+            return;
+        }
+        if s.cells.get("HideText").is_some_and(|v| v == "1") {
             return;
         }
         let get = |n: &str, usual: f32| d.num(s, 2, n).unwrap_or(usual);
@@ -769,19 +829,28 @@ impl Output<'_> {
         };
         let vert = if get("TextDirection", 0.0) != 0.0 { " vert=\"vert\"" } else { "" };
         let mut body = format!("<bodyPr lIns=\"{}\" tIns=\"{}\" rIns=\"{}\" bIns=\"{}\" anchor=\"{anchor}\"{vert}/>", pad[0], pad[1], pad[2], pad[3]);
+        // Behind the lines of the text, not its whole block.
+        let back = d.cell(s, 2, "TextBkgnd").and_then(|v| match v.parse::<f32>() {
+            Ok(v) if v > 0.0 && v < 255.0 => d.colors.get(v as usize - 1).copied(),
+            Ok(_) => None,
+            Err(_) => color_of(v),
+        });
+        let back = back.filter(|_| d.num(s, 2, "TextBkgndTrans").unwrap_or(0.0) < 0.99);
         let (mut ci, mut pi) = (0, 0);
         let mut runs: Vec<(Run, String)> = Vec::new();
         let all: String = t.iter().map(|p| if let Piece::Text(t) = p { t.as_str() } else { "" }).collect();
         // The line end at the very end starts no paragraph.
         let mut left = all.strip_suffix('\n').map_or(all.len(), |t| t.len());
-        for p in t {
+        for p in &t {
             match p {
+                Piece::Field(_) => {}
                 Piece::Char(i) => ci = *i,
                 Piece::Para(i) => pi = *i,
                 Piece::Text(t) => {
                     let t = &t[..(0..=t.len().min(left)).rev().find(|i| t.is_char_boundary(*i)).unwrap_or(0)];
                     left -= t.len();
-                    let r = self.run(s, ci);
+                    let mut r = self.run(s, ci);
+                    r.back = back;
                     for (k, line) in t.split('\n').enumerate() {
                         if k > 0 {
                             paragraph(&mut body, &self.lines(s, pi, &r), &std::mem::take(&mut runs), &r);
@@ -795,11 +864,7 @@ impl Output<'_> {
         }
         let r = self.run(s, ci);
         paragraph(&mut body, &self.lines(s, pi, &r), &runs, &r);
-        let back = match d.cell(s, 2, "TextBkgnd").and_then(|v| v.parse::<f32>().ok()).filter(|v| *v > 0.0 && *v < 255.0) {
-            Some(v) => d.colors.get(v as usize - 1).map(|c| format!("<solidFill><srgbClr val=\"{}\"/></solidFill>", hex(*c))),
-            None => d.cell(s, 2, "TextBkgnd").and_then(color_of).map(|c| format!("<solidFill><srgbClr val=\"{}\"/></solidFill>", hex(c))),
-        };
-        let _ = write!(self.out, "<sp><spPr><xfrm rot=\"{turn}\"><off x=\"{}\" y=\"{}\"/><ext cx=\"{}\" cy=\"{}\"/></xfrm><prstGeom prst=\"rect\"/>{}<ln><noFill/></ln></spPr><txBody>{body}</txBody></sp>", x[0], x[1], x[2], x[3], back.unwrap_or_else(|| "<noFill/>".into()));
+        let _ = write!(self.out, "<sp><spPr><xfrm rot=\"{turn}\"><off x=\"{}\" y=\"{}\"/><ext cx=\"{}\" cy=\"{}\"/></xfrm><prstGeom prst=\"rect\"/><noFill/><ln><noFill/></ln></spPr><txBody>{body}</txBody></sp>", x[0], x[1], x[2], x[3]);
     }
 
     fn run(&self, s: &Shape, ix: u32) -> Run {
@@ -906,7 +971,9 @@ fn path_xml(s: &mut String, p: &Path, w: f32, h: f32, filled: bool) {
 /// Fills by their number: 1 is plain, 2 to 24 are hatches and grids, 25 to 40
 /// gradients.
 fn fill_xml(o: &mut String, pattern: i32, fore: [u8; 3], back: [u8; 3], a: f32, b: f32) {
-    let one = |o: &mut String, c: [u8; 3], a: f32| drop(write!(o, "<srgbClr val=\"{}\"><alpha val=\"{}\"/></srgbClr>", hex(c), (a * 100_000.0) as i64));
+    let one = |o: &mut String, c: [u8; 3], a: f32| {
+        let _ = write!(o, "<srgbClr val=\"{}\"><alpha val=\"{}\"/></srgbClr>", hex(c), (a * 100_000.0) as i64);
+    };
     match pattern {
         2..=24 => {
             let lines: &[(f32, f32, f32)] = match pattern {
@@ -989,6 +1056,66 @@ fn fill_xml(o: &mut String, pattern: i32, fore: [u8; 3], back: [u8; 3], a: f32, 
     }
 }
 
+enum Inside {
+    Line,
+    White,
+    None,
+}
+
+/// The line end with a number, of this length in points; its tip is at the
+/// origin and the line comes from the left.
+fn line_end(kind: i32, l: f32) -> (String, Inside) {
+    let (h, r) = (l / 2.0, l * 0.35);
+    let open = |x: f32, y: f32| format!("M{} {} L0 0 L{} {}", -x, y, -x, -y);
+    let tri = |x: f32, y: f32| format!("M0 0 L{} {} L{} {} Z", -x, y, -x, -y);
+    let stealth = |x: f32, y: f32| format!("M0 0 L{} {} L{} 0 L{} {} Z", -x, y, -x * 0.7, -x, -y);
+    let bent = |x: f32, y: f32| format!("M0 0 Q{0} {1} {2} {3} L{2} {4} Q{0} {5} 0 0 Z", -x * 0.6, y * 0.25, -x, y, -y, -y * 0.25);
+    let ring = |x: f32, r: f32| format!("M{} 0 A{r} {r} 0 1 0 {} 0 A{r} {r} 0 1 0 {} 0 Z", x - r, x + r, x - r);
+    let square = |r: f32| format!("M{0} {0} L{1} {0} L{1} {1} L{0} {1} Z", -r, r);
+    let rhomb = |r: f32| format!("M{} 0 L0 {r} L{r} 0 L0 {} Z", -r, -r);
+    let bar = |x: f32| format!("M{x} {} L{x} {h}", -h);
+    let foot = format!("M0 {} L{} 0 L0 {h}", -h, -l);
+    let a = l * 0.4;
+    use Inside::*;
+    match kind {
+        1 => (open(l, l * 0.25), None),
+        2 => (tri(l, l * 0.25), Line),
+        3 => (open(h, h), None),
+        4 => (tri(l * 0.7, h), Line),
+        5 => (stealth(l, l * 0.45), Line),
+        6 | 8 => (bent(l, h), Line),
+        7 => (format!("M{0} {1} Q{2} {3} 0 0 Q{2} {4} {0} {5}", -l, -h, -l * 0.6, -h * 0.25, h * 0.25, h), None),
+        9 => (format!("M{0} {a} L{a} {0}", -a), None),
+        10 => (ring(0.0, r), Line),
+        11 => (square(r), Line),
+        12 => (open(l * 0.87, h), None),
+        14 => (tri(l, h), White),
+        15 => (tri(l, l * 0.25), White),
+        16 => (tri(l * 0.7, h), White),
+        17 => (stealth(l, l * 0.3), Line),
+        18 => (stealth(l, l * 0.45), White),
+        19 => (bent(l, h), White),
+        20 => (ring(0.0, r), White),
+        21 => (square(r), White),
+        22 => (rhomb(l * 0.45), Line),
+        23 => (format!("M{0} {0} L{a} {a}", -a), None),
+        24 => (bar(-h), None),
+        25 => (format!("{} {}", bar(-l * 0.4), bar(-l * 0.75)), None),
+        26 => (format!("{foot} {}", bar(0.0)), None),
+        27 => (foot, None),
+        28 => (format!("{foot} {}", bar(-l * 1.3)), None),
+        29 | 31 => (format!("{foot} {}", ring(-l - r, r)), White),
+        30 => (format!("{} {}", bar(-l * 0.4), ring(-l * 0.4 - r * 1.8, r)), White),
+        32..=38 => (rhomb(l * 0.45), White),
+        39 => (format!("{} M{2} 0 L{3} {h} L{3} {1} Z", tri(l * 0.7, h), -h, -l * 0.7, -l * 1.4), Line),
+        40 => (format!("{} M{2} 0 L{3} {h} L{3} {1} Z", tri(l * 0.7, h), -h, -l * 0.7, -l * 1.4), White),
+        41 => (ring(0.0, r * 0.6), Line),
+        42 => (ring(-r, r), White),
+        43 => (ring(-r, r), Line),
+        _ => (tri(l, l * 0.4), Line),
+    }
+}
+
 fn gradient_xml(o: &mut String, stops: &[(f32, [u8; 3], f32)], kind: GradientKind) {
     o.push_str("<gradFill><gsLst>");
     for (p, c, a) in stops {
@@ -1051,6 +1178,150 @@ fn rounded(p: &Path, r: f32) -> Path {
         }
     }
     out
+}
+
+/// A value as a field shows it: in its unit (by Visio's numbers; lengths are
+/// in inches, angles in radians) and after a format, which is the number of a
+/// known one, or a picture like `0.00 u`, or a date's between braces.
+pub(super) fn shown(v: f64, unit: u8, form: &str) -> String {
+    let form = form.trim();
+    let code = form.strip_prefix("esc(").and_then(|f| f.strip_suffix(')')).or_else(|| form.strip_prefix("{<")?.strip_suffix(">}")).unwrap_or(form);
+    // The size of the unit, its sign and its name.
+    let (size, short, long) = match unit {
+        33 => (0.01, "%", "percent"),
+        36 => (6_272_640.0, "acre", "acres"),
+        37 => (15_500_031.0, "ha", "hectares"),
+        43 => (7.0, "ew.", "weeks"),
+        44 => (1.0, "ed.", "days"),
+        45 => (1.0 / 24.0, "eh.", "hours"),
+        46 => (1.0 / 1440.0, "em.", "minutes"),
+        47 => (1.0 / 86_400.0, "es.", "seconds"),
+        48..=50 => (1.0 / 72.0, "pt", "points"),
+        51 => (1.0 / 6.0, "p.", "picas"),
+        52..=53 => (0.014_83, "d.", "didots"),
+        54 => (0.177_96, "c.", "ciceros"),
+        65 | 73 => (1.0, "in", "inches"),
+        66 | 67 => (12.0, "ft", "feet"),
+        68 | 74 => (63_360.0, "mi", "miles"),
+        69 => (1.0 / 2.54, "cm", "centimeters"),
+        70 => (1.0 / 25.4, "mm", "millimeters"),
+        71 => (1.0 / 0.0254, "m", "meters"),
+        72 => (1000.0 / 0.0254, "km", "kilometers"),
+        75 => (36.0, "yd", "yards"),
+        76 => (72_913.4, "nm.", "nautical miles"),
+        80..=82 => (std::f64::consts::PI / 180.0, "deg", "degrees"),
+        83 => (1.0, "rad", "radians"),
+        84 => (std::f64::consts::PI / 10_800.0, "min.", "minutes"),
+        85 => (std::f64::consts::PI / 648_000.0, "sec.", "seconds"),
+        _ => (1.0, "", ""),
+    };
+    let x = v / size;
+    let date = |p: &str| super::numfmt::format(&p.replace("tt", "AM/PM").replace("gg", ""), v, false).text;
+    let with = |t: String| if short.is_empty() { t } else if short == "%" { t + "%" } else { format!("{t} {short}") };
+    // As a whole and a fraction with no larger denominator than this.
+    let fraction = |most: i64| -> String {
+        let (sign, a) = (if x < 0.0 { "-" } else { "" }, x.abs());
+        let best = (1..=most).map(|d| ((a * d as f64).round() as i64, d)).min_by(|p, q| (p.0 as f64 / p.1 as f64 - a).abs().total_cmp(&(q.0 as f64 / q.1 as f64 - a).abs())).unwrap_or((0, 1));
+        match (best.0 / best.1, best.0 % best.1) {
+            (w, 0) => format!("{sign}{w}"),
+            (0, n) => format!("{sign}{n}/{}", best.1),
+            (w, n) => format!("{sign}{w} {n}/{}", best.1),
+        }
+    };
+    let feet = |most: i64| -> String {
+        let a = v.abs();
+        let (mut f, mut i) = ((a / 12.0).floor(), a % 12.0);
+        let (mut n, mut d) = ((i.fract() * most as f64).round() as i64, most);
+        i = i.floor();
+        if n == d {
+            (i, n) = (i + 1.0, 0);
+        }
+        if i >= 12.0 {
+            (f, i) = (f + 1.0, 0.0);
+        }
+        while n > 0 && n % 2 == 0 && d % 2 == 0 {
+            (n, d) = (n / 2, d / 2);
+        }
+        let part = if n > 0 { format!(" {n}/{d}") } else { String::new() };
+        format!("{}{f}' {i}{part}\"", if v < 0.0 { "-" } else { "" })
+    };
+    if let Ok(n) = code.parse::<u32>() {
+        return match n {
+            0 | 1 | 255.. | 37..=199 => {
+                let t = super::numfmt::general((x * 1e4).round() / 1e4);
+                if n == 0 { t } else { with(t) }
+            }
+            2..=9 => {
+                let t = format!("{:.*}", (n as usize - 2) / 2, x);
+                if n % 2 == 0 { t } else { with(t) }
+            }
+            10 => feet(1),
+            11 => format!("{} rad", super::numfmt::general((v * 1e4).round() / 1e4)),
+            12 => format!("{} deg", super::numfmt::general((v.to_degrees() * 1e4).round() / 1e4)),
+            13 => feet(8),
+            14 => feet(32),
+            15 => fraction(9),
+            16 => with(fraction(9)),
+            17 => fraction(99),
+            18 => with(fraction(99)),
+            19..=36 | 200..=254 => date(match n {
+                21 | 201 => "dddd, MMMM dd, yyyy",
+                22 | 203 => "M/d/yy",
+                23 => "MM/dd/yy",
+                24 => "MMM d, yyyy",
+                25 | 202 => "MMMM d, yyyy",
+                26 => "d/M/yy",
+                27 => "dd/MM/yy",
+                28 => "d MMM, yyyy",
+                29 => "d MMMM, yyyy",
+                204 => "yyyy-MM-dd",
+                205 => "d-MMM-yy",
+                206 => "M.d.yyyy",
+                207 => "MMM. d, yy",
+                208 => "d MMMM yyyy",
+                209 => "MMMM yy",
+                210 => "MMM-yy",
+                211 => "M/d/yyyy h:mm tt",
+                212 => "M/d/yyyy h:mm:ss tt",
+                30 | 31 | 35 | 213 => "h:mm tt",
+                32 | 36 => "hh:mm tt",
+                214 => "h:mm:ss tt",
+                33 | 34 | 215 => "HH:mm",
+                216 => "HH:mm:ss",
+                _ => "M/d/yyyy",
+            }),
+        };
+    }
+    if let Some(p) = form.strip_prefix("{{").and_then(|f| f.strip_suffix("}}")) {
+        return date(p);
+    }
+    if form.is_empty() || form == "@" {
+        return super::numfmt::general((x * 1e4).round() / 1e4);
+    }
+    // `<separator,unit>` may come first; u, uu and U, UUU stand for the unit.
+    let (x, short, long, form) = match form.strip_prefix('<').and_then(|f| f.split_once('>')) {
+        Some((to, f)) => match to.rsplit_once(',').map_or(to, |t| t.1) {
+            "$" => (v, "$", "US dollar", f),
+            "%" => (v * 100.0, "%", "percent", f),
+            _ => (x, short, long, f),
+        },
+        None => (x, short, long, form),
+    };
+    let n = form.chars().filter(|c| *c == 'u' || *c == 'U').count();
+    let name = match n {
+        1 => short,
+        3 if short == "$" => "USD",
+        _ => long,
+    };
+    let code: String = form.chars().filter(|c| *c != 'u' && *c != 'U').collect();
+    let t = super::numfmt::format(&code, x, false).text;
+    if n == 0 {
+        t
+    } else if form.trim_start().starts_with(['u', 'U']) {
+        format!("{name}{t}")
+    } else {
+        format!("{t}{name}")
+    }
 }
 
 /// The path of a geometry section, in the shape's own measures.
