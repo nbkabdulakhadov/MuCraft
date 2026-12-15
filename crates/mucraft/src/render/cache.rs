@@ -31,6 +31,8 @@ pub struct DocCaches {
     pub fonts: Mutex<HashMap<ObjRef, Option<Arc<PdfFont>>>>,
     pub images: Mutex<HashMap<(ObjRef, u32), Option<Arc<Image>>>>,
     pub image_bytes: Mutex<usize>,
+    /// What could not be read, for whoever asks.
+    pub warnings: Mutex<Vec<String>>,
     pub icc: Mutex<HashMap<ObjRef, Option<Arc<super::icc::IccTransform>>>>,
     pub output_intent: std::sync::OnceLock<Option<super::colorspace::OutputIntent>>,
     pub glyphs: [Mutex<GlyphCache>; GLYPH_SHARDS],

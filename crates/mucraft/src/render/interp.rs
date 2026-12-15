@@ -378,6 +378,23 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// What stands in for a font that the file does not have.
+    fn lost_font(&self, name: &[u8]) -> Option<Arc<PdfFont>> {
+        self.doc.warn(format!("font {} is missing", String::from_utf8_lossy(name)));
+        let none = ObjRef::new(0, u16::MAX);
+        let fonts = &self.doc.inner.resources.fonts;
+        if let Some(f) = fonts.lock().unwrap().get(&none) {
+            return f.clone();
+        }
+        let mut d = Dict::new();
+        for (k, v) in [(&b"Type"[..], &b"Font"[..]), (b"Subtype", b"Type1"), (b"BaseFont", b"Helvetica"), (b"Encoding", b"WinAnsiEncoding")] {
+            d.set(k, Object::name(v));
+        }
+        let f = PdfFont::load(self.doc, &Object::from(d));
+        fonts.lock().unwrap().insert(none, f.clone());
+        f
+    }
+
     fn load_font(&self, obj: &Object) -> Option<Arc<PdfFont>> {
         let caches = &self.doc.inner.resources;
         if let Some(r) = obj.as_ref() {
@@ -752,7 +769,7 @@ impl<'a> Interp<'a> {
                 if let Some(n) = ops.first().and_then(|o| o.as_name()) {
                     let n = n.to_vec();
                     let fo = self.resource(res, b"Font", &n);
-                    self.gs.font = self.load_font(&fo);
+                    self.gs.font = self.load_font(&fo).or_else(|| self.lost_font(&n));
                 }
                 self.gs.size = num(ops, 1);
             }
@@ -1206,7 +1223,7 @@ impl<'a> Interp<'a> {
             let gid = font.gid(code, n);
             let w = font.advance(code, n);
             let trm = Matrix::new(size * th, 0.0, 0.0, size, 0.0, self.gs.rise).concat(&self.tm).concat(&self.gs.ctm);
-            let mut gm = trm;
+            let (mut gm, mut wide) = (trm, 1.0);
             if wmode == 1 {
                 let (vx, vy) = font.vertical_origin(code, n);
                 gm = Matrix::translate(-vx, -vy).concat(&trm);
@@ -1214,9 +1231,11 @@ impl<'a> Interp<'a> {
                 let hs = font.hscale(code);
                 if hs != 1.0 {
                     gm = Matrix::scale(hs, 1.0).concat(&trm);
+                    wide = hs;
                 }
             }
-            glyphs.push(GlyphPos { code, gid, len: n as u8, trm: gm, adv: w });
+            // In the glyph's own space, which may be stretched.
+            glyphs.push(GlyphPos { code, gid, len: n as u8, trm: gm, adv: if wide > 0.0 { w / wide } else { w } });
             let ws = if font.is_word_space(code, n) { self.gs.tw } else { 0.0 };
             if wmode == 1 {
                 let ty = w * size + self.gs.tc + ws;
@@ -1241,6 +1260,13 @@ impl<'a> Interp<'a> {
         if mode == 3 {
             self.dev.ignore_text(&run);
         }
+        let both = fill && stroke && self.atomic();
+        if both {
+            let b = text_bounds(&run);
+            let grow = (self.gs.stroke.width * self.gs.ctm.max_expansion()).max(1.0) * 2.0 + b.height().abs().max(b.width().abs().min(40.0));
+            let area = Rect::new(b.x0 - grow, b.y0 - grow, b.x1 + grow, b.y1 + grow).intersect(&self.dev.clip_bounds());
+            self.dev.begin_group(area, false, true, BlendMode::Normal, 1.0);
+        }
         if fill {
             if self.gs.fill_pat.is_some() && !self.forced_color {
                 let pat = self.gs.fill_pat.clone().unwrap();
@@ -1258,6 +1284,9 @@ impl<'a> Interp<'a> {
                 let ctm = self.gs.ctm;
                 self.dev.stroke_text(&run, &st, &ctm, &ps);
             }
+        }
+        if both {
+            self.dev.end_group();
         }
         if clip {
             self.clip_runs.push(run);

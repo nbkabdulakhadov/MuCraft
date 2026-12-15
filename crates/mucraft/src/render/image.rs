@@ -257,7 +257,13 @@ fn decode_raw(doc: &Document, d: &Dict, data: Vec<u8>, codec: Option<ImageCodec>
                     denom = 8;
                 }
             }
-            let img = jpeg::decode(&data, &jpeg::DecodeOptions { color_transform, scale_denom: denom }).ok()?;
+            let img = match jpeg::decode(&data, &jpeg::DecodeOptions { color_transform, scale_denom: denom }) {
+                Ok(i) => i,
+                Err(e) => {
+                    doc.warn(format!("an image said to be JPEG is none: {}", e.0));
+                    return None;
+                }
+            };
             Some(Raw {
                 w: img.width as usize,
                 h: img.height as usize,
@@ -270,7 +276,13 @@ fn decode_raw(doc: &Document, d: &Dict, data: Vec<u8>, codec: Option<ImageCodec>
             })
         }
         Some(ImageCodec::Jpx) => {
-            let img = jpx::decode(&data, &jpx::JpxOptions::default()).ok()?;
+            let img = match jpx::decode(&data, &jpx::JpxOptions::default()) {
+                Ok(i) => i,
+                Err(e) => {
+                    doc.warn(format!("an image said to be JPEG 2000 is none: {}", e.0));
+                    return None;
+                }
+            };
             Some(Raw {
                 w: img.width as usize,
                 h: img.height as usize,

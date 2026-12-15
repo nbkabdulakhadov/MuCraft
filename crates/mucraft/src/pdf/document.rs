@@ -438,6 +438,20 @@ impl Document {
         crate::codec::par_map(&list, |s| drop(self.load_objstm(*s)));
     }
 
+    /// Notes that something could not be read.
+    pub(crate) fn warn(&self, what: String) {
+        let mut w = self.inner.resources.warnings.lock().unwrap_or_else(|e| e.into_inner());
+        if w.len() < 100 && !w.contains(&what) {
+            w.push(what);
+        }
+    }
+
+    /// What could not be read so far: filters that are not known, fonts that
+    /// are missing and the like.
+    pub fn warnings(&self) -> Vec<String> {
+        self.inner.resources.warnings.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn object_count(&self) -> usize {
         self.inner.entries.len()
     }

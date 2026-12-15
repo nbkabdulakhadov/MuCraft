@@ -156,9 +156,10 @@ pub fn decode(doc: &Document, s: &Stream, stop_at_image: bool) -> Result<(Vec<u8
         data = match apply_one(name, params, data, &globals) {
             Ok(d) => d,
             Err(e) => {
-                if i == 0 {
-                    return Err(e);
-                }
+                doc.warn(match s.id {
+                    Some(r) => format!("object {}: {e}", r.num),
+                    None => e.to_string(),
+                });
                 return Err(e);
             }
         };

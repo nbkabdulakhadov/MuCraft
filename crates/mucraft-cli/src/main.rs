@@ -298,6 +298,13 @@ fn render_pages(pages: &[usize], threads: usize, render: &(dyn Fn(usize, Vec<u8>
     });
 }
 
+/// Says what of a document could not be read.
+fn tell(doc: &Document) {
+    for w in doc.warnings() {
+        eprintln!("warning: {w}");
+    }
+}
+
 /// Writes the text of pages, each followed by a form feed, to the output
 /// file or the standard output. Pages are read on all cores.
 fn write_texts(pages: &[usize], a: &Args, text: &(dyn Fn(usize) -> Option<String> + Sync)) {
@@ -337,8 +344,6 @@ fn write_texts(pages: &[usize], a: &Args, text: &(dyn Fn(usize) -> Option<String
         eprintln!("error: writing the text: {e}");
         exit(1)
     }
-    // Giving the memory of a large document back takes longer than leaving.
-    exit(0)
 }
 
 /// Writes a document of any kind as a PDF file.
@@ -381,7 +386,9 @@ fn cmd_draw(a: &Args) {
     let pages = parse_pages(a.pages.as_deref(), doc.page_count());
     if fmt == "txt" || fmt == "text" {
         write_texts(&pages, a, &|p| doc.page(p).ok().map(|p| mucraft::text::extract_text(&p)));
-        return;
+        tell(&doc);
+        // Giving back the memory of a large document takes longer than leaving.
+        exit(0)
     }
     let pattern = a.out.clone().unwrap_or_else(|| format!("out%d.{fmt}"));
     let overprint = if std::env::args().any(|x| x == "--overprint") {
@@ -400,6 +407,7 @@ fn cmd_draw(a: &Args) {
             eprintln!("error: writing {name}: {e}");
         }
     });
+    tell(&doc);
     eprintln!("rendered {} page(s) in {:.1} ms", pages.len(), t.elapsed().as_secs_f64() * 1000.0);
 }
 
@@ -410,6 +418,8 @@ fn cmd_text(a: &Args) {
     let doc = open(a);
     let pages = parse_pages(a.pages.as_deref(), doc.page_count());
     write_texts(&pages, a, &|p| doc.page(p).ok().map(|p| mucraft::text::extract_text(&p)));
+    tell(&doc);
+    exit(0)
 }
 
 /// Writes the images and fonts of a document into files.
