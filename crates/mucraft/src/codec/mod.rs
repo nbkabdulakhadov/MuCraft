@@ -11,6 +11,7 @@ pub mod png;
 pub mod raster;
 pub mod simd;
 pub mod tiff;
+pub mod webp;
 
 /// Worker threads for one decode (capped: image decoding runs inside
 /// renderers that may be parallel already).

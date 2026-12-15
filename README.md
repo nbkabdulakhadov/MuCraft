@@ -8,7 +8,7 @@ It is a clean-room alternative to MuPDF: written from the public specifications,
 
 ## What it does
 
-- **Opens** PDF, Word, Excel and PowerPoint (new and old formats), OpenDocument and OpenOffice.org 1 files, RTF, CSV, EPUB, FB2, HTML, Markdown, plain text, MathML, XPS, SVG, comic books and images
+- **Opens** PDF, Word, Excel and PowerPoint (new and old formats), OpenDocument and OpenOffice.org 1 files, Visio drawings, RTF, CSV, EPUB, FB2, HTML, Markdown, plain text, MathML, XPS, SVG, comic books and images
 - **Draws** pages as images and **extracts** their text
 - **Converts** any of these to PDF, with the text still searchable
 - **Edits** PDF: clean, merge, linearize, fill forms, redact, run JavaScript

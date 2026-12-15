@@ -4,7 +4,7 @@
 
 use super::zip::Zip;
 use super::{image_from_pixels, PagedDocument};
-use crate::codec::{gif, jbig2, jpeg, jpx, png, raster, tiff};
+use crate::codec::{gif, jbig2, jpeg, jpx, png, raster, tiff, webp};
 use crate::error::{Error, Result};
 use crate::geom::Matrix;
 use crate::render::device::Device;
@@ -79,6 +79,10 @@ fn decode(d: &[u8]) -> Option<Image> {
         let g = crate::codec::gif::decode(d)?;
         let f = g.frames.first()?;
         return Some(image_from_pixels(g.width, g.height, 4, f.rgba.clone()));
+    }
+    if webp::is_webp(d) {
+        let w = webp::decode(d, false)?;
+        return Some(image_from_pixels(w.width, w.height, w.channels, w.frames.into_iter().next()?));
     }
     if d.starts_with(b"BM") {
         let b = crate::codec::bmp::decode(d)?;
@@ -249,7 +253,7 @@ fn natural_key(s: &str) -> Vec<(u64, String)> {
 
 /// File names of images in archives.
 const EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "jp2", "j2k", "jpx", "jpf", "jb2", "jbig2", "tif", "tiff", "gif", "bmp", "jxr", "wdp", "hdp", "pbm", "pgm", "ppm", "pnm", "pam", "pfm", "psd", "tga", "pcx",
+    "jpg", "jpeg", "png", "jp2", "j2k", "jpx", "jpf", "jb2", "jbig2", "tif", "tiff", "gif", "webp", "bmp", "jxr", "wdp", "hdp", "pbm", "pgm", "ppm", "pnm", "pam", "pfm", "psd", "tga", "pcx",
 ];
 
 /// Width and height from the header of common formats.
@@ -260,6 +264,9 @@ fn quick_size(d: &[u8]) -> Option<(u32, u32)> {
     let v = |i: usize| d.get(i..i + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
     if d.starts_with(b"\x89PNG") && d.get(12..16) == Some(b"IHDR") {
         return v(16).zip(v(20));
+    }
+    if webp::is_webp(d) {
+        return webp::size(d);
     }
     None
 }
@@ -278,6 +285,13 @@ impl ImageDocument {
             let g = gif::decode(d)?;
             let frames = g.frames.into_iter().map(|f| Source::Frame(Arc::new(image_from_pixels(g.width, g.height, 4, f.rgba)))).collect();
             return Some(Self::new("Image", frames, None, ext));
+        }
+        if webp::is_webp(d) {
+            let w = webp::decode(d, true)?;
+            if w.frames.len() > 1 {
+                let frames = w.frames.into_iter().map(|f| Source::Frame(Arc::new(image_from_pixels(w.width, w.height, w.channels, f)))).collect();
+                return Some(Self::new("Image", frames, None, ext));
+            }
         }
         let pages = tiff::pages(d);
         if !pages.is_empty() {
