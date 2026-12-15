@@ -140,6 +140,9 @@ const MONO: &[(&str, Suffixes)] = &[("LiberationMono", DASH), ("Cousine", DASH),
 fn files_of(family: &str) -> &'static [(&'static str, Suffixes)] {
     match family {
         "timesnewroman" | "times" | "timesnewromanps" => &[("times", BD), ("LiberationSerif", DASH), ("Tinos", DASH), ("NimbusRoman", DASH_OTF)],
+        "thorndale" | "thorndaleamt" => &[("LiberationSerif", DASH), ("Tinos", DASH), ("times", BD), ("NimbusRoman", DASH_OTF)],
+        "albany" | "albanyamt" | "starsuite" => &[("LiberationSans", DASH), ("Arimo", DASH), ("arial", BD), ("NimbusSans", DASH_OTF)],
+        "cumberland" | "cumberlandamt" => &[("LiberationMono", DASH), ("Cousine", DASH), ("cour", BD), ("NimbusMonoPS", DASH_OTF)],
         "arial" | "helvetica" | "helveticaneue" | "arialmt" => &[("arial", BD), ("LiberationSans", DASH), ("Arimo", DASH), ("NimbusSans", DASH_OTF)],
         "couriernew" | "courier" => &[("cour", BD), ("LiberationMono", DASH), ("Cousine", DASH), ("NimbusMonoPS", DASH_OTF)],
         "arialnarrow" => &[("ARIALN", [".TTF", "B.TTF", "I.TTF", "BI.TTF"]), ("LiberationSansNarrow", DASH), ("NimbusSansNarrow", ["-Regular.otf", "-Bold.otf", "-Oblique.otf", "-BoldOblique.otf"])],
@@ -289,6 +292,20 @@ fn read_names(p: &Path, index: u32) -> Option<(String, bool, bool, bool)> {
     Some((best?.1, style & 1 != 0, style & 2 != 0, collection))
 }
 
+/// A part with the kinds of families: "roman", "swiss" or "modern".
+pub fn table(list: &[(String, &'static str)]) -> Vec<u8> {
+    let mut s = String::from("<fonts>");
+    for (n, k) in list {
+        s.push_str("<font kind=\"");
+        s.push_str(k);
+        s.push_str("\" name=\"");
+        super::word::escape(&mut s, n);
+        s.push_str("\"/>");
+    }
+    s.push_str("</fonts>");
+    s.into_bytes()
+}
+
 /// What a document's font table says of a family.
 #[derive(Default, Clone)]
 pub struct Hint {
@@ -347,6 +364,22 @@ fn pick(files: &[(&str, Suffixes)], (bold, italic): Style) -> Option<Found> {
 impl Fonts {
     pub fn new() -> Fonts {
         Fonts::default()
+    }
+
+    /// The kinds of families that another format tells, from the part that
+    /// [`table`] makes.
+    pub fn kinds(&self, part: Option<super::dom::Dom>) {
+        for f in part.iter().flat_map(|d| d.root().elements()) {
+            let kind = match f.attr("kind") {
+                Some("roman") => Family::Serif,
+                Some("swiss") => Family::Sans,
+                Some("modern") => Family::Mono,
+                _ => continue,
+            };
+            if let Some(n) = f.attr_text("name") {
+                self.hint(&n, Hint { kind: Some(kind), ..Hint::default() });
+            }
+        }
     }
 
     pub fn hint(&self, family: &str, h: Hint) {

@@ -76,7 +76,21 @@ pub fn walk<'a>(o: &Odf<'a>, scope: Scope, e: El<'a>, c: &Chars, space: &mut boo
             }
             "page-count" => {
                 *space = false;
-                sink.field(c, "NUMPAGES", &k.text());
+                let t = o.fields.borrow().get("page-count").cloned();
+                sink.field(c, "NUMPAGES", &t.unwrap_or_else(|| k.text()));
+            }
+            // Dates that are not fixed are those of today in presentations.
+            "date" | "time" if k.attr("fixed") != Some("true") && o.fields.borrow().contains_key("today") => {
+                *space = false;
+                sink.text(c, &super::pages::today(o, k));
+            }
+            // What the page says of itself on its master.
+            "header" | "footer" | "date-time" => {
+                let t = o.fields.borrow().get(k.name()).cloned();
+                if let Some(t) = t.filter(|t| !t.is_empty()) {
+                    *space = false;
+                    sink.text(c, &t);
+                }
             }
             "sheet-name" => {
                 *space = false;

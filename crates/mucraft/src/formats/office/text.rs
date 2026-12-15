@@ -36,6 +36,8 @@ pub struct CharStyle {
     pub serif: bool,
     pub size: f32,
     pub color: [u8; 3],
+    /// Opacity.
+    pub alpha: f32,
     pub underline: Option<Underline>,
     pub underline_color: Option<[u8; 3]>,
     /// Number of strike-through lines.
@@ -71,6 +73,7 @@ impl CharStyle {
             serif: false,
             size,
             color: [0; 3],
+            alpha: 1.0,
             underline: None,
             underline_color: None,
             strike: 0,

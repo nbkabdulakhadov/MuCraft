@@ -222,16 +222,25 @@ impl Scale {
         }
         let lines = lines.clamp(1.0, 10.0).floor() as f64;
         let (a, b) = (given("min").unwrap_or(lo), given("max").unwrap_or(hi));
-        let step = ax.and_then(|a| a.child("majorUnit")).and_then(|m| m.num::<f64>("val")).filter(|s| *s > 0.0).unwrap_or_else(|| nice_step((b - a).abs().max(1e-12), lines));
-        // Some room above the highest value.
-        let max = given("max").unwrap_or_else(|| {
-            let t = (b / step - 1e-9).ceil() * step;
-            if b > 0.0 && (t - b) < (b - a) * 0.05 - 1e-12 && zero != Zero::Share { t + step } else if b <= 0.0 { t.min(0.0) } else { t }
-        });
-        let min = given("min").unwrap_or_else(|| {
-            let t = (a / step + 1e-9).floor() * step;
-            if a != 0.0 && (a - t) < (b - a) * 0.05 - 1e-12 && zero != Zero::Share { t - step } else { t }
-        });
+        let own = ax.and_then(|a| a.child("majorUnit")).and_then(|m| m.num::<f64>("val")).filter(|s| *s > 0.0);
+        let mut step = own.unwrap_or_else(|| nice_step((b - a).abs().max(1e-12), lines));
+        let (mut min, mut max) = (a, b);
+        for _ in 0..4 {
+            // Some room above the highest value and below the lowest.
+            max = given("max").unwrap_or_else(|| {
+                let t = (b / step - 1e-9).ceil() * step;
+                if b > 0.0 && (t - b) < (b - a) * 0.05 - 1e-12 && zero != Zero::Share { t + step } else if b <= 0.0 { t.min(0.0) } else { t }
+            });
+            min = given("min").unwrap_or_else(|| {
+                let t = (a / step + 1e-9).floor() * step;
+                if a != 0.0 && (a - t) < (b - a) * 0.05 - 1e-12 && zero != Zero::Share { t - step } else { t }
+            });
+            // With that it may be more steps than there is room for.
+            if own.is_some() || (max - min) / step <= lines + 1e-6 {
+                break;
+            }
+            step = nice_step(step * 1.5, 1.0);
+        }
         Scale { min, max: if max > min { max } else { min + step }, step, log: None, flip }
     }
 
@@ -889,7 +898,7 @@ fn plane(set: &Setter, groups: &[Group], names: &[String], (area, whole): (Rect,
         let (lo, hi) = gs.iter().map(|g| extent(g)).fold((f64::MAX, f64::MIN), |a, b| (a.0.min(b.0), a.1.max(b.1)));
         let zero = if gs.iter().all(|g| g.stack == Stack::Share) {
             Zero::Share
-        } else if gs.iter().any(|g| matches!(g.kind, Kind::Bar | Kind::Area)) {
+        } else if gs.iter().any(|g| matches!(g.kind, Kind::Bar | Kind::Area) && g.stack == Stack::Sum) {
             Zero::Always
         } else {
             Zero::Far

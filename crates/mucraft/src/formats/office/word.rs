@@ -22,6 +22,8 @@ pub struct Chars {
     pub small_caps: bool,
     pub hidden: bool,
     pub color: Option<[u8; 3]>,
+    /// Opacity (text of shapes only).
+    pub alpha: f32,
     pub back: Option<[u8; 3]>,
     /// 1 superscript, -1 subscript.
     pub vert: i8,
@@ -48,6 +50,7 @@ impl Default for Chars {
             small_caps: false,
             hidden: false,
             color: None,
+            alpha: 1.0,
             back: None,
             vert: 0,
             rise: 0.0,

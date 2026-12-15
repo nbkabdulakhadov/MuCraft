@@ -63,6 +63,21 @@ pub fn open(z: Zip) -> Result<Box<dyn PagedDocument>> {
     read(&content, &styles, &meta, &files, &kind)
 }
 
+/// Whether text is a formula in MathML by itself.
+pub fn is_math(head: &str) -> bool {
+    // The first element, after declarations and remarks.
+    let mut t = head.trim_start_matches('\u{FEFF}').trim_start();
+    while let Some(r) = t.strip_prefix("<?").or_else(|| t.strip_prefix("<!")) {
+        let end = if r.starts_with("--") { r.find("-->").map(|i| i + 3) } else { r.find('>').map(|i| i + 1) };
+        match end {
+            Some(i) => t = r[i..].trim_start(),
+            None => return false,
+        }
+    }
+    let name = t.strip_prefix('<').unwrap_or("").split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().unwrap_or("");
+    name.rsplit(':').next() == Some("math")
+}
+
 pub fn open_flat(d: &[u8]) -> Result<Box<dyn PagedDocument>> {
     let dom = Dom::parse(d.to_vec());
     let kind = dom.root().attr("mimetype").unwrap_or("").to_string();
@@ -137,6 +152,10 @@ pub struct Odf<'a> {
     pub tab: f32,
     /// A document of OpenOffice.org 1.
     pub old: bool,
+    /// The layers of drawings.
+    pub layers: Vec<El<'a>>,
+    /// What fields say on the page that is read.
+    pub fields: RefCell<HashMap<&'static str, String>>,
     /// The controls of forms by their names.
     controls: HashMap<&'a str, El<'a>>,
 }
@@ -164,6 +183,8 @@ impl<'a> Odf<'a> {
             chars: RefCell::default(),
             tab: 35.45,
             old: false,
+            layers: Vec::new(),
+            fields: RefCell::default(),
             controls: HashMap::new(),
         };
         if let Some(b) = o.body {
@@ -182,7 +203,10 @@ impl<'a> Odf<'a> {
                             o.add(part, 1);
                         }
                     }
-                    "master-styles" if o.masters.is_empty() => o.masters = part.elements().filter(|m| m.name() == "master-page").collect(),
+                    "master-styles" if o.masters.is_empty() => {
+                        o.masters = part.elements().filter(|m| m.name() == "master-page").collect();
+                        o.layers = part.elements().filter(|m| m.name() == "layer-set").collect();
+                    }
                     _ => {}
                 }
             }
@@ -207,6 +231,11 @@ impl<'a> Odf<'a> {
                 _ => {}
             }
         }
+    }
+
+    /// What shapes are filled with that name no colour.
+    pub fn blue(&self) -> [u8; 3] {
+        if self.old { [0x99, 0xCC, 0xFF] } else { [0x72, 0x9F, 0xCF] }
     }
 
     pub fn control(&self, e: El) -> Option<El<'a>> {
@@ -248,7 +277,7 @@ impl<'a> Odf<'a> {
                 "list-style" => drop(self.lists[scope].insert(name, s)),
                 "outline-style" => self.outline = Some(s),
                 "page-layout" | "page-master" => drop(self.layouts.insert(name, s)),
-                "gradient" | "fill-image" | "stroke-dash" | "marker" | "hatch" | "opacity" | "transparency" => drop(self.named.insert((s.name(), name), s)),
+                "gradient" | "fill-image" | "stroke-dash" | "marker" | "hatch" | "opacity" | "transparency" | "table-template" => drop(self.named.insert((s.name(), name), s)),
                 n if n.ends_with("-style") => drop(self.data.insert(name, s)),
                 _ => {}
             }
@@ -394,6 +423,10 @@ impl<'a> Odf<'a> {
         }
         if let Some(v) = p.attr("color") {
             c.color = color(v);
+        }
+        if let Some(v) = p.attr("opacity").and_then(percent) {
+            // Nothing at all is what some write for an automatic colour.
+            c.alpha = if v <= 0.0 { 1.0 } else { v.min(1.0) };
         }
         if p.attr("use-window-font-color") == Some("true") {
             c.color = None;
@@ -552,6 +585,27 @@ pub fn len(v: &str) -> Option<f32> {
     })
 }
 
+/// Whether text without a colour of its own is white on this one.
+pub fn is_dark(c: [u8; 3]) -> bool {
+    (c[0] as u32 * 76 + c[1] as u32 * 151 + c[2] as u32 * 29) >> 8 <= 145
+}
+
+/// An angle in degrees. Numbers without a unit are in parts of a degree, or
+/// in radians where `turn` is 57.3.
+pub fn degrees(v: &str, turn: f32) -> Option<f32> {
+    let v = v.trim();
+    let of = |s: &str, k: f32| s.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v * k);
+    if let Some(d) = v.strip_suffix("deg") {
+        of(d, 1.0)
+    } else if let Some(g) = v.strip_suffix("grad") {
+        of(g, 0.9)
+    } else if let Some(r) = v.strip_suffix("rad") {
+        of(r, 180.0 / std::f32::consts::PI)
+    } else {
+        of(v, turn)
+    }
+}
+
 pub fn percent(v: &str) -> Option<f32> {
     v.trim().strip_suffix('%')?.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v / 100.0)
 }
@@ -667,9 +721,30 @@ mod tests {
         let doc = open_flat(d.as_bytes()).unwrap();
         assert_eq!((doc.format(), doc.page_count()), ("ODS", 1));
         let t = doc.page_text(0);
-        for w in ["7 Jan", "42", "second", "Bars", "2.2"] {
+        for w in ["7 Jan", "42", "second", "Bars", "2.5"] {
             assert!(t.contains(w), "{w} in {t}");
         }
         assert!(!t.contains("hidden"));
+    }
+
+    /// Pages have what their masters show, places to fill in are left out,
+    /// and hidden pages are not there.
+    #[test]
+    fn pages_in_one_file() {
+        let d = r##"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" office:mimetype="application/vnd.oasis.opendocument.presentation">
+<office:automatic-styles><style:page-layout style:name="pl"><style:page-layout-properties fo:page-width="10cm" fo:page-height="5cm"/></style:page-layout>
+<style:style style:name="d1" style:family="drawing-page"><style:drawing-page-properties presentation:display-footer="true"/></style:style>
+<style:style style:name="d2" style:family="drawing-page"><style:drawing-page-properties presentation:visibility="hidden"/></style:style></office:automatic-styles>
+<office:master-styles><style:master-page style:name="M" style:page-layout-name="pl"><draw:frame presentation:class="title" presentation:placeholder="true" svg:width="5cm" svg:height="1cm"><draw:text-box><text:p>Click here</text:p></draw:text-box></draw:frame>
+<draw:frame presentation:class="footer" svg:x="1cm" svg:y="4cm" svg:width="5cm" svg:height="1cm"><draw:text-box><text:p>Foot: <presentation:footer/></text:p></draw:text-box></draw:frame></style:master-page></office:master-styles>
+<office:body><office:presentation><presentation:footer-decl presentation:name="f1">thanks</presentation:footer-decl>
+<draw:page draw:style-name="d1" draw:master-page-name="M" presentation:use-footer-name="f1"><draw:custom-shape svg:x="1cm" svg:y="1cm" svg:width="4cm" svg:height="2cm"><text:list><text:list-item><text:p>Point <text:page-number/></text:p></text:list-item></text:list><draw:enhanced-geometry svg:viewBox="0 0 10 10" draw:enhanced-path="M 0 0 L 10 0 10 10 Z N"/></draw:custom-shape></draw:page>
+<draw:page draw:style-name="d2" draw:master-page-name="M"><draw:frame svg:width="4cm" svg:height="2cm"><draw:text-box><text:p>hidden</text:p></draw:text-box></draw:frame></draw:page></office:presentation></office:body></office:document>"##;
+        let doc = open_flat(d.as_bytes()).unwrap();
+        assert_eq!((doc.format(), doc.page_count()), ("ODP", 1));
+        let (w, h) = doc.page_size(0);
+        assert!((w - 283.5).abs() < 0.2 && (h - 141.7).abs() < 0.2, "{w} {h}");
+        let t = doc.page_text(0).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(t.contains("Point 1") && t.contains("Foot: thanks") && !t.contains("Click"), "{t}");
     }
 }

@@ -58,9 +58,10 @@ pub fn open(package: Package, main: &str, kind: &'static str) -> Result<OfficeDo
     let dom = package.xml(main).ok_or_else(|| Error::Syntax("no presentation part".into()))?;
     let rels = package.rels(main);
     let root = dom.root();
-    let size = root.child("sldSz").map_or((720.0, 540.0), |s| (emu(s, "cx"), emu(s, "cy")));
-    let size = (size.0.clamp(10.0, 20_000.0), size.1.clamp(10.0, 20_000.0));
+    let size_in = |e: El| e.child("sldSz").map(|s| (emu(s, "cx"), emu(s, "cy"))).map(|s| (s.0.clamp(10.0, 20_000.0), s.1.clamp(10.0, 20_000.0)));
+    let size = size_in(root).unwrap_or((720.0, 540.0));
     let fonts = Fonts::new();
+    fonts.kinds(package.xml("fonts.xml"));
     let table_styles = rels.of_kind("tableStyles").and_then(|p| package.xml(p));
     let parts: Vec<Arc<str>> = root.child("sldIdLst").into_iter().flat_map(|l| l.elements()).filter_map(|s| rels.part(s.rel("id")).cloned()).collect();
     // Sheets that several slides have in common are read once.
@@ -88,6 +89,8 @@ pub fn open(package: Package, main: &str, kind: &'static str) -> Result<OfficeDo
         let other = [Some(*s), layout].into_iter().flatten().find_map(|s| s.dom.root().at(&["clrMapOvr", "overrideClrMapping"])).map(super::docx::color_map);
         let colors = Colors { theme: master.map_or(&no_theme, |m| &m.theme), map: other.as_ref().or(master.map(|m| &m.map)), placeholder: None };
         let slide = Slide { deck: &deck, number: *number, colors, layout, master: master.map(|m| &m.sheet) };
+        // Other formats have pages of several sizes.
+        let size = size_in(s.dom.root()).unwrap_or(size);
         // Links lead to slides by the names of their parts.
         let mut items = vec![Draw::Spot { y: 0.0, spot: Spot::Name(parts[*number - 1].clone()) }];
         items.extend(slide.title(s).map(|t| Draw::Spot { y: 0.0, spot: Spot::Heading(1, t) }));
@@ -265,6 +268,7 @@ impl<'a> Slide<'a> {
                 pen = p;
             }
         }
+        out.extend(props().find(|p| p.child("effectLst").is_some()).and_then(|p| drawing::shadow(p, &self.colors, &geo, &x, fill.as_ref(), pen.as_ref())));
         let (draws, area) = geo.draws(x.w, x.h, fill.as_ref(), pen.as_ref());
         if !draws.is_empty() {
             out.push(Draw::group(x.matrix(), draws));
@@ -588,6 +592,7 @@ pub fn shape_at<'a>(e: El<'a>, sp: El<'a>, x: &Xfrm, c: &Context<'a>, out: &mut 
     let style = ShapeStyle::parse(e.child("style"), &c.colors, c.rels);
     let (fill, pen) = drawing::paint(sp, &style, &c.colors, c.rels);
     let geo = Geometry::parse(sp, x.w, x.h).unwrap_or_else(|| Geometry::Preset("rect".into(), Vec::new()));
+    out.extend(drawing::shadow(sp, &c.colors, &geo, x, fill.as_ref(), pen.as_ref()));
     let (draws, mut area) = geo.draws(x.w, x.h, fill.as_ref(), pen.as_ref());
     out.push(Draw::group(x.matrix(), draws));
     let Some(b) = e.child("txBody") else { return };

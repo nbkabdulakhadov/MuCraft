@@ -2,7 +2,7 @@
 //! and shape geometry, shared by the three kinds of document.
 
 use super::dom::{Dom, El};
-use super::draw::{Arrow, Draw, Fill, Gradient, GradientKind, Pen};
+use super::draw::{Arrow, Draw, Fill, Gradient, GradientKind, Hatch, Pen};
 use super::package::Rels;
 use super::preset::{self, geo, FillMode};
 use crate::geom::Matrix;
@@ -292,6 +292,12 @@ pub fn fill(f: El, c: &Colors, rels: &Rels) -> Option<Option<Fill>> {
             });
             Some(Fill::Picture { part, crop, alpha, tile })
         }
+        "hatch" => {
+            let (color, alpha) = color_in(f, c)?;
+            let back = f.child("back").and_then(|b| color_in(b, c));
+            let lines = f.elements().filter(|l| l.name() == "line").filter_map(|l| Some((l.num("angle")?, l.num("step")?, l.num("w").unwrap_or(0.25)))).collect();
+            Some(Fill::Hatch(Arc::new(Hatch { color, alpha, back, lines })))
+        }
         "pattFill" => {
             // Patterns as the mean of their two colours.
             let fg = f.child("fgClr").and_then(|e| color_in(e, c)).unwrap_or(([0; 3], 1.0));
@@ -367,9 +373,19 @@ pub fn line(ln: El, c: &Colors, base: Option<&Pen>) -> Option<Option<Pen>> {
                 Some("diamond") => Some(Arrow::Diamond),
                 Some("oval") => Some(Arrow::Oval),
                 Some("arrow") => Some(Arrow::Open),
+                Some("path") => e.attr("d").map(crate::formats::svg::parse_path).filter(|d| !d.is_empty()).map(|d| {
+                    // Drawn with its tip up; the tip leads to the right here.
+                    let b = d.bounds();
+                    let (k, cx) = (1.0 / b.width().max(1e-3), (b.x0 + b.x1) / 2.0);
+                    let tip = if e.flag("centered") == Some(true) { (b.y0 + b.y1) / 2.0 } else { b.y0 };
+                    Arrow::Shape(Arc::new(d.transformed(&Matrix::translate(-cx, -tip).concat(&Matrix::new(0.0, k, -k, 0.0, 0.0, 0.0)))))
+                }),
                 _ => None,
             }
-            .map(|k| (k, size("w"), size("len")));
+            .map(|k| match e.num::<f32>("points") {
+                Some(p) => (k, -p.max(0.01), -p.max(0.01)),
+                None => (k, size("w"), size("len")),
+            });
         }
     }
     Some(Some(p))
@@ -401,6 +417,8 @@ pub struct Xfrm {
     /// Degrees clockwise.
     pub rot: f32,
     pub flip: (bool, bool),
+    /// How far points move to the right for each unit down, before turning.
+    pub skew: f32,
     /// For groups: the rectangle its children are placed in.
     pub inner: Option<(f32, f32, f32, f32)>,
 }
@@ -412,13 +430,14 @@ impl Xfrm {
         let (w, h) = pair("ext", "cx", "cy").unwrap_or_default();
         let inner = pair("chOff", "x", "y").zip(pair("chExt", "cx", "cy")).map(|((x, y), (w, h))| (x, y, w, h));
         let flag = |n: &str| e.flag(n).unwrap_or(false);
-        Xfrm { x, y, w, h, rot: e.num::<f32>("rot").unwrap_or(0.0) / 60_000.0, flip: (flag("flipH"), flag("flipV")), inner }
+        Xfrm { x, y, w, h, rot: e.num::<f32>("rot").unwrap_or(0.0) / 60_000.0, flip: (flag("flipH"), flag("flipV")), skew: e.num("skew").unwrap_or(0.0), inner }
     }
 
     /// Maps the shape's own box (`0..w`, `0..h`) to where it is.
     pub fn matrix(&self) -> Matrix {
         let (cx, cy) = (self.w / 2.0, self.h / 2.0);
         let m = Matrix::translate(-cx, -cy).concat(&Matrix::scale(if self.flip.0 { -1.0 } else { 1.0 }, if self.flip.1 { -1.0 } else { 1.0 }));
+        let m = if self.skew != 0.0 { m.concat(&Matrix::new(1.0, 0.0, self.skew, 1.0, 0.0, 0.0)) } else { m };
         m.concat(&Matrix::rotate(self.rot)).concat(&Matrix::translate(self.x + cx, self.y + cy))
     }
 
@@ -447,7 +466,9 @@ impl Xfrm {
 #[derive(Clone)]
 pub enum Geometry {
     Preset(String, Vec<f64>),
-    Custom(Vec<(Path, bool, bool)>, [f32; 4]),
+    /// Outlines, how each is filled (and whether what is inside twice is
+    /// left out) and whether it is stroked; and the box for text.
+    Custom(Vec<(Path, (FillMode, bool), bool)>, [f32; 4]),
 }
 
 impl Geometry {
@@ -482,12 +503,42 @@ impl Geometry {
             }
             Geometry::Custom(paths, text) => {
                 for (p, filled, stroked) in paths {
-                    add(p.clone(), false, fill.filter(|_| *filled).cloned(), pen.filter(|_| *stroked).cloned());
+                    add(p.clone(), filled.1, fill.filter(|_| filled.0 != FillMode::None).map(|f| shaded(f, filled.0)), pen.filter(|_| *stroked).cloned());
                 }
                 (out, *text)
             }
         }
     }
+}
+
+/// The shadow that a shape throws, to be drawn before it.
+pub fn shadow(sp: El, c: &Colors, geo: &Geometry, x: &Xfrm, fill: Option<&Fill>, pen: Option<&Pen>) -> Option<Draw> {
+    let e = sp.at(&["effectLst", "outerShdw"])?;
+    let (color, alpha) = color_in(e, c)?;
+    if fill.is_none() && pen.is_none() || alpha <= 0.0 {
+        return None;
+    }
+    let (dist, blur) = (emu(e, "dist"), emu(e, "blurRad").clamp(0.0, 200.0));
+    let dir = (e.num::<f32>("dir").unwrap_or(0.0) / 60_000.0).to_radians();
+    let dir = if e.flag("rotWithShape") == Some(false) { dir } else { dir + x.rot.to_radians() };
+    let (dx, dy) = (dist * dir.cos(), dist * dir.sin());
+    // A soft edge is made of outlines that get wider and add up.
+    let steps = if blur > 0.5 { 8 } else { 1 };
+    let mut items = Vec::new();
+    for k in (0..steps).rev() {
+        // What is missing to the opacity that there is to be here.
+        let to = |k: i32| alpha.min(if steps > 1 { 0.995 } else { 1.0 }) * (steps - k) as f32 / steps as f32;
+        let a = 1.0 - (1.0 - to(k)) / (1.0 - to(k + 1)).max(0.004);
+        let more = blur * (2.0 * k as f32 / steps as f32 - 0.5);
+        let own = pen.map_or(0.0, |p| p.width);
+        let wide = (own + more.max(0.0)).max(0.0);
+        let line = (wide > 0.0).then(|| Pen { alpha: a, round: true, arrows: [None, None], ..Pen { color, width: wide, ..pen.cloned().unwrap_or(Pen::new(color, wide)) } });
+        // Where a line and a fill lie over each other they count once.
+        let filled = fill.map(|_| Fill::Solid(color, a));
+        let draws = geo.draws(x.w, x.h, filled.as_ref(), if fill.is_some() && a < 0.99 && more <= 0.0 { None } else { line.as_ref() }).0;
+        items.extend(draws);
+    }
+    Some(Draw::group(x.matrix().concat(&Matrix::translate(dx, dy)), items))
 }
 
 /// The fill of a face that is lighter or darker than the shape.
@@ -501,6 +552,10 @@ fn shaded(f: &Fill, m: FillMode) -> Fill {
     };
     match f {
         Fill::Solid(c, a) => Fill::Solid(c.map(|v| (v as f32 + (to - v as f32) * k) as u8), *a),
+        Fill::Gradient(g) => {
+            let stops = g.stops.iter().map(|s| (s.0, s.1.map(|v| (v as f32 + (to - v as f32) * k) as u8), s.2)).collect();
+            Fill::Gradient(Arc::new(Gradient { stops, kind: g.kind }))
+        }
         f => f.clone(),
     }
 }
@@ -618,7 +673,15 @@ fn custom(c: El, w: f32, h: f32) -> Geometry {
                 cur = *p;
             }
         }
-        paths.push((b.to_path(), p.attr("fill") != Some("none"), p.flag("stroke").unwrap_or(true)));
+        let mode = match p.attr("fill") {
+            Some("none") => FillMode::None,
+            Some("lighten") => FillMode::Lighten,
+            Some("lightenLess") => FillMode::LightenLess,
+            Some("darken") => FillMode::Darken,
+            Some("darkenLess") => FillMode::DarkenLess,
+            _ => FillMode::Norm,
+        };
+        paths.push((b.to_path(), (mode, p.flag("evenodd") == Some(true)), p.flag("stroke").unwrap_or(true)));
     }
     let text = match c.child("rect") {
         Some(r) => ["l", "t", "r", "b"].map(|n| (g.get(r.attr(n).unwrap_or(n)) * EMU as f64) as f32),

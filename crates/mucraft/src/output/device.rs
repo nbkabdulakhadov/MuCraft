@@ -426,7 +426,7 @@ impl<'a> PdfDevice<'a> {
             }
             x.string = true;
             x.pen += glyph_width(&run.font, g.gid) / 1000.0;
-            out.glyphs.push(Glyph { at: out.data.len() as u32, font, gid: g.gid, text: g.code });
+            out.glyphs.push(Glyph { at: out.data.len() as u32, font, gid: g.gid, text: run.font.character(g.code, g.len as usize) });
             out.data.extend_from_slice(b"??");
         }
     }

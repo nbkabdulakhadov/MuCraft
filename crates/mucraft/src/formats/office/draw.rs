@@ -37,6 +37,18 @@ pub enum Fill {
     /// An image part stretched over the shape, with what is cut off its
     /// sides (left, top, right, bottom), and opacity; or tiled at a scale.
     Picture { part: Arc<str>, crop: [f32; 4], alpha: f32, tile: Option<(f32, f32)> },
+    /// Lines over a background.
+    Hatch(Arc<Hatch>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hatch {
+    pub color: [u8; 3],
+    pub alpha: f32,
+    pub back: Option<([u8; 3], f32)>,
+    /// The directions of the lines (degrees against the clock), their
+    /// distances and their widths.
+    pub lines: Vec<(f32, f32, f32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -52,13 +64,16 @@ pub struct Pen {
     pub arrows: [Option<(Arrow, f32, f32)>; 2],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Arrow {
     Triangle,
     Stealth,
     Diamond,
     Oval,
     Open,
+    /// An outline of its own, one unit wide, with its tip at the origin and
+    /// pointing to the right.
+    Shape(Arc<Path>),
 }
 
 impl Pen {
@@ -132,7 +147,7 @@ pub fn draw_line(out: &mut Vec<Draw>, mut line: Line, x: f32, y: f32) {
         let t = (size * 0.05).max(0.4);
         for k in 0..n {
             let mid = by - size * 0.26 + if n == 2 { (k as f32 - 0.5) * 2.4 * t } else { 0.0 };
-            out.push(Draw::Rect { r: Rect::new(fx, mid - t / 2.0, fx + width, mid + t / 2.0), color, alpha: 1.0 });
+            out.push(Draw::Rect { r: Rect::new(fx, mid - t / 2.0, fx + width, mid + t / 2.0), color, alpha: st.alpha });
         }
     }
     for (ox, depth, draws) in &line.objects {
@@ -180,6 +195,8 @@ pub enum Pic {
     /// Windows metafiles: drawings in a space of this size.
     Drawn { w: f32, h: f32, items: Vec<Draw> },
     Page(Box<dyn PagedDocument>),
+    /// The first page of a PDF.
+    Pdf(Box<crate::pdf::document::Document>),
     Unreadable,
 }
 
@@ -229,6 +246,13 @@ impl Resources {
         if head.contains("<svg") {
             if let Ok(s) = crate::formats::svg::SvgDocument::parse(d) {
                 return Pic::Page(s);
+            }
+        }
+        if d[..d.len().min(1024)].windows(5).any(|w| w == b"%PDF-") {
+            if let Ok(p) = crate::pdf::document::Document::from_bytes(d.to_vec()) {
+                if p.page_count() > 0 {
+                    return Pic::Pdf(Box::new(p));
+                }
             }
         }
         Pic::Unreadable
@@ -320,6 +344,17 @@ impl Resources {
         match &*self.picture(part) {
             Pic::Raster(i) => dev.fill_image(i, &up, alpha, BlendMode::Normal),
             Pic::Drawn { w, h, items } => self.draw(items, dev, &Matrix::scale(1.0 / w.max(1e-3), 1.0 / h.max(1e-3)).concat(&whole)),
+            Pic::Pdf(d) => {
+                if let Ok(p) = d.page(0) {
+                    let (m, r) = crate::render::page_transform(&p, 1.0, 0);
+                    let (w, h) = (r.width().max(1) as f32, r.height().max(1) as f32);
+                    let mut box_ = Path::new();
+                    box_.rect(0.0, 0.0, 1.0, 1.0);
+                    dev.clip_path(&box_, false, &whole);
+                    crate::render::run_page(&p, dev, m.concat(&Matrix::scale(1.0 / w, 1.0 / h)).concat(&whole), true);
+                    dev.pop_clip();
+                }
+            }
             Pic::Page(p) => {
                 let (w, h) = p.page_size(0);
                 p.run_page(0, dev, &Matrix::scale(1.0 / w.max(1e-3), 1.0 / h.max(1e-3)).concat(&whole));
@@ -333,6 +368,31 @@ impl Resources {
 
     fn fill(&self, dev: &mut dyn Device, path: &Path, even_odd: bool, f: &Fill, m: &Matrix) {
         match f {
+            Fill::Hatch(h) => {
+                let b = path.bounds();
+                if b.is_empty() {
+                    return;
+                }
+                if let Some((c, a)) = h.back {
+                    dev.fill_path(path, even_odd, m, &solid(c, a));
+                }
+                dev.clip_path(path, even_odd, m);
+                let (cx, cy, r) = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0, b.width().hypot(b.height()) / 2.0);
+                for &(angle, step, width) in &h.lines {
+                    let (s, c) = (-angle).to_radians().sin_cos();
+                    let step = step.max(r / 1000.0).max(0.05);
+                    let n = (r / step).ceil() as i32;
+                    let mut p = Path::new();
+                    for i in -n..=n {
+                        let d = i as f32 * step;
+                        let (x, y) = (cx - s * d, cy + c * d);
+                        p.move_to(x - c * r, y - s * r);
+                        p.line_to(x + c * r, y + s * r);
+                    }
+                    dev.stroke_path(&p, &Pen::new(h.color, width).stroke(), m, &solid(h.color, h.alpha));
+                }
+                dev.pop_clip();
+            }
             Fill::Solid(c, a) => dev.fill_path(path, even_odd, m, &solid(*c, *a)),
             Fill::Gradient(g) => {
                 let b = path.bounds();
@@ -384,6 +444,14 @@ impl Resources {
             }
         }
     }
+}
+
+/// Whether the bytes of a picture are of a kind that can be drawn.
+pub fn readable(d: &[u8]) -> bool {
+    let head = &d[..d.len().min(1024)];
+    let has = |n: &[u8]| head.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    let metafile = d.get(40..44) == Some(b" EMF") || matches!(d.get(..4), Some([0xD7, 0xCD, 0xC6, 0x9A] | [1 | 2, 0, 9, 0]));
+    metafile || has(b"%PDF-") || has(b"<svg") || crate::formats::image_doc::natural_size(d).is_some()
 }
 
 impl Gradient {
@@ -438,7 +506,7 @@ fn draw_text(dev: &mut dyn Device, x: f32, y: f32, f: &Frag, ctm: &Matrix) {
         let (e, g) = ctm.transform_xy(x + dx, y);
         run.glyphs.push(GlyphPos { code: c as u32, gid, len: 1, trm: Matrix { e, f: g, ..m }, adv: 0.0 });
     }
-    let ps = solid(f.style.color, 1.0);
+    let ps = solid(f.style.color, f.style.alpha);
     if f.face.fake_bold {
         dev.fill_text_bold(&run, 0.025, &ps);
     } else {
@@ -457,8 +525,10 @@ fn draw_arrows(dev: &mut dyn Device, path: &Path, pen: &Pen, m: &Matrix) {
     let ends = [(0, far(0, Box::new(1..n))), (n - 1, far(n - 1, Box::new((0..n - 1).rev())))];
     for ((tip, from), arrow) in ends.into_iter().zip(&pen.arrows) {
         let (Some(from), Some((kind, w, l))) = (from, arrow) else { continue };
+        // In widths of the line, or in points below zero.
         let width = pen.width.max(0.75);
-        let (w, l) = (w * width, l * width);
+        let real = |v: f32| if v < 0.0 { -v } else { v * width };
+        let (w, l) = (real(*w), real(*l));
         let (dx, dy) = (p[tip].x - p[from].x, p[tip].y - p[from].y);
         let d = dx.hypot(dy);
         let at = Matrix::new(dx / d, dy / d, -dy / d, dx / d, p[tip].x, p[tip].y).concat(m);
@@ -468,7 +538,7 @@ fn draw_arrows(dev: &mut dyn Device, path: &Path, pen: &Pen, m: &Matrix) {
             Arrow::Triangle | Arrow::Stealth => {
                 a.move_to(0.0, 0.0);
                 a.line_to(-l, w / 2.0);
-                if *kind == Arrow::Stealth {
+                if matches!(kind, Arrow::Stealth) {
                     a.line_to(-l * 0.6, 0.0);
                 }
                 a.line_to(-l, -w / 2.0);
@@ -482,6 +552,7 @@ fn draw_arrows(dev: &mut dyn Device, path: &Path, pen: &Pen, m: &Matrix) {
                 a.close();
             }
             Arrow::Oval => ellipse(&mut a, 0.0, 0.0, l / 2.0, w / 2.0),
+            Arrow::Shape(p) => a = p.transformed(&Matrix::scale(w, w)),
             Arrow::Open => {
                 a.move_to(-l, w / 2.0);
                 a.line_to(0.0, 0.0);
@@ -490,7 +561,7 @@ fn draw_arrows(dev: &mut dyn Device, path: &Path, pen: &Pen, m: &Matrix) {
                 continue;
             }
         }
-        dev.fill_path(&a, false, &at, &ps);
+        dev.fill_path(&a, matches!(kind, Arrow::Shape(_)), &at, &ps);
     }
 }
 

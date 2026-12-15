@@ -5,7 +5,7 @@ use super::super::word::{escape, Chars};
 use super::formats::{self, address, ranges, split};
 use super::shapes::{paint, Style, Target};
 use super::text::gather;
-use super::{body, color, len, percent, prop, Chain, Odf};
+use super::{body, color, degrees, len, percent, prop, Chain, Odf};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -280,7 +280,7 @@ impl<'r> Reader<'r, '_> {
     /// `txPr` with the characters of a style, and their turn.
     fn letters(&mut self, chain: &[El<'r>], size: f32) {
         let c = self.chars(chain, size);
-        let turn = prop(chain, "chart-properties", "rotation-angle").and_then(|a| a.trim_end_matches("deg").parse::<f32>().ok()).unwrap_or(0.0);
+        let turn = prop(chain, "chart-properties", "rotation-angle").and_then(|a| degrees(a, 1.0)).unwrap_or(0.0);
         let turn = if turn > 180.0 { turn - 360.0 } else { turn };
         let _ = write!(self.out, "<txPr><bodyPr rot=\"{}\"/><p><pPr>", (-turn * 60_000.0) as i64);
         body::props(&mut self.out, &c, "defRPr", None);
@@ -424,7 +424,7 @@ impl<'r> Reader<'r, '_> {
                 }
                 "pieChart" | "doughnutChart" => {
                     // From the right against the clock to from the top with it.
-                    let from = get("angle-offset").and_then(|v| v.trim_end_matches("deg").parse::<f32>().ok()).unwrap_or(90.0);
+                    let from = get("angle-offset").and_then(|v| degrees(v, 1.0)).unwrap_or(90.0);
                     let clock = y.as_ref().or(None).and_then(|y| prop(y, "chart-properties", "reverse-direction")) == Some("true");
                     let hole = get("hole-size").and_then(percent).unwrap_or(0.5) * 100.0;
                     let _ = write!(self.out, "<varyColors val=\"1\"/><firstSliceAng val=\"{}\"/><counter val=\"{}\"/><holeSize val=\"{hole}\"/>", (90.0 - from).rem_euclid(360.0), !clock as u8);

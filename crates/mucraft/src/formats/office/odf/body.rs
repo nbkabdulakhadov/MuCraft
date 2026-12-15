@@ -5,7 +5,7 @@ use super::super::word::{emu, escape, hex, Chars, LineHeight, Para};
 use super::inline::{is_shape, level_of, walk, Label, Lists, Sink};
 use super::shapes::{self, Style, Target};
 use super::text::{indent, symbols};
-use super::{percent, Odf};
+use super::{color, is_dark, percent, Odf};
 use std::fmt::Write;
 
 /// Formatted text is gathered here.
@@ -57,6 +57,8 @@ struct Body<'r, 'a> {
     t: &'r mut dyn Target<'a>,
     /// Formatting that the shape gives.
     base: Chars,
+    /// The colour of text that has none.
+    auto: Option<[u8; 3]>,
     lists: Lists,
     out: String,
     depth: usize,
@@ -67,11 +69,27 @@ pub fn write<'a>(o: &Odf<'a>, e: El<'a>, style: &Style<'a>, start: &Chars, t: &m
     if !e.elements().any(|c| matches!(c.name(), "p" | "h" | "list" | "ordered-list" | "unordered-list" | "section")) {
         return String::new();
     }
-    let base = o.chars(start, &style.chain);
-    let mut b = Body { o, style, t, base, lists: Lists::default(), out: String::new(), depth: 0 };
+    let mut start = start.clone();
+    // Automatic text is white on dark shapes.
+    let solid = match style.get("fill") {
+        Some(f) => f == "solid",
+        None => style.get("fill-color").is_some() && !matches!(e.name(), "text-box" | "image"),
+    };
+    // Of a gradient the middle counts.
+    let middle = style.get("fill").filter(|f| *f == "gradient").and_then(|_| o.named("gradient", style.get("fill-gradient-name")?)).and_then(|g| {
+        let (a, b) = (g.attr("start-color").and_then(color)?, g.attr("end-color").and_then(color)?);
+        Some(std::array::from_fn(|i| ((a[i] as u16 + b[i] as u16) / 2) as u8))
+    });
+    if middle.or(style.get("fill-color").and_then(color).filter(|_| solid)).is_some_and(is_dark) {
+        start.color = Some([255; 3]);
+    }
+    let base = o.chars(&start, &style.chain);
+    // Saying that it is automatic changes nothing.
+    let base = Chars { color: base.color.or(start.color), ..base };
+    let mut b = Body { o, style, t, base, auto: start.color, lists: Lists::default(), out: String::new(), depth: 0 };
     b.blocks(e, None);
     let text = b.out;
-    format!("<txBody>{}{text}</txBody>", shapes::body_props(e, style))
+    format!("<txBody>{}{text}</txBody>", shapes::body_props(e, style, o.old))
 }
 
 impl<'a> Body<'_, 'a> {
@@ -141,6 +159,10 @@ impl<'a> Body<'_, 'a> {
             indent(&mut p, &all, &place);
             bullet = l.filter(|l| !l.text.trim().is_empty()).map(|l| (l, level_of(style, depth)));
         }
+        // Subtitles are lists that do not look like any.
+        if self.style.class == "subtitle" {
+            (bullet, p.left, p.first) = (None, 0.0, 0.0);
+        }
         let mut runs = Runs { fields: true, ..Runs::default() };
         let mut space = true;
         walk(o, scope, e, &c, &mut space, &mut runs);
@@ -151,6 +173,7 @@ impl<'a> Body<'_, 'a> {
         self.start(&p, bullet, &c, runs.list.first().map(|r| &r.0));
         for (c, t, link) in &runs.list {
             let link = link.as_ref().and_then(|l| self.t.link(l));
+            let c = &Chars { color: c.color.or(self.auto), ..c.clone() };
             run(&mut self.out, c, t, link.as_deref());
         }
         props(&mut self.out, &c, "endParaRPr", None);
@@ -274,14 +297,16 @@ pub fn props(s: &mut String, c: &Chars, tag: &str, link: Option<&str>) {
     let caps = if c.caps { "all" } else if c.small_caps { "small" } else { "none" };
     let base = match c.vert {
         0 if c.rise != 0.0 => c.rise / c.size.max(1.0),
-        v => v as f32 * 0.33,
+        0 => 0.0,
+        // As high and as low as the text around it.
+        v => if v > 0 { 0.36 } else { -0.12 },
     };
     let _ = write!(s, "<{tag} sz=\"{}\" b=\"{}\" i=\"{}\" u=\"{line}\" strike=\"{strike}\" cap=\"{caps}\" baseline=\"{}\" spc=\"{}\">", (c.size * 100.0) as i64, c.bold as u8, c.italic as u8, (base * 100_000.0) as i64, (c.spacing * 100.0) as i64);
     if let Some(l) = link {
         let _ = write!(s, "<hlinkClick r:id=\"{l}\"/>");
     }
-    if let Some(c) = c.color {
-        let _ = write!(s, "<solidFill><srgbClr val=\"{}\"/></solidFill>", hex(c));
+    if c.color.is_some() || c.alpha < 1.0 {
+        let _ = write!(s, "<solidFill><srgbClr val=\"{}\"><alpha val=\"{}\"/></srgbClr></solidFill>", hex(c.color.unwrap_or([0; 3])), (c.alpha * 100_000.0) as i64);
     }
     if let Some(c) = c.back {
         let _ = write!(s, "<highlight><srgbClr val=\"{}\"/></highlight>", hex(c));

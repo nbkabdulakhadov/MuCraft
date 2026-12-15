@@ -836,6 +836,15 @@ impl PdfFont {
         code == 32 && len == 1
     }
 
+    /// The character that a code stands for: the code itself in fonts that
+    /// are not from a PDF.
+    pub fn character(&self, code: u32, len: usize) -> u32 {
+        if self.to_unicode.is_none() && self.cid.is_none() && self.code_to_gid.is_empty() {
+            return code;
+        }
+        self.unicode(code, len).and_then(|t| t.chars().next()).map_or(0, |c| c as u32)
+    }
+
     /// Unicode text for a character code.
     pub fn unicode(&self, code: u32, len: usize) -> Option<String> {
         if let Some(tu) = &self.to_unicode {

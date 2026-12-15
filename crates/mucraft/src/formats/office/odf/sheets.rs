@@ -2,6 +2,7 @@
 
 use super::super::book::{self, Book, Column, Exact, Font, Look, Sheet, Value};
 use super::super::dom::El;
+use super::super::fonts;
 use super::super::package::Package;
 use super::super::word::{emu, Chars, Line};
 use super::body::{self, Runs};
@@ -9,7 +10,7 @@ use super::formats;
 use super::inline::{is_shape, walk};
 use super::shapes::{self, Style, Target};
 use super::text::gather;
-use super::{attr_in, border, color, get2, len, percent, prop, Odf, Scope};
+use super::{attr_in, border, color, degrees, get2, is_dark, len, percent, prop, Odf, Scope};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -32,6 +33,7 @@ pub fn read<'a>(o: &Odf<'a>, body: El<'a>, info: (String, String)) -> Package {
     let first = chars(o, 0, "Default");
     let mut r = Reader { o, book: Book::new(look(o, 0, "Default", &first).0), looks: HashMap::new(), images: HashMap::new(), title: title.clone() };
     (r.book.title, r.book.author) = (title, author);
+    r.book.package.put("fonts.xml", fonts::table(&o.font_kinds()));
     for n in body.elements().filter(|e| e.name() == "named-expressions").flat_map(|e| e.elements()) {
         let (Some(name), Some(v)) = (n.attr_text("name"), n.attr_text("cell-range-address").or(n.attr_text("expression"))) else { continue };
         r.book.names.push((name.into_owned(), formats::formula(&if n.name() == "named-range" { format!("[{v}]") } else { v.into_owned() })));
@@ -56,8 +58,6 @@ fn chars(o: &Odf, scope: Scope, name: &str) -> Chars {
 }
 
 fn font(c: &Chars, fill: Option<[u8; 3]>) -> Font {
-    // Text without a colour of its own is white on dark cells.
-    let dark = |c: [u8; 3]| (c[0] as u32 * 77 + c[1] as u32 * 151 + c[2] as u32 * 28) >> 8 <= 62;
     Font {
         name: c.font.clone(),
         size: c.size,
@@ -66,7 +66,7 @@ fn font(c: &Chars, fill: Option<[u8; 3]>) -> Font {
         underline: !c.underline.is_empty(),
         double_underline: c.underline == "double",
         strike: c.strike || c.double_strike,
-        color: c.color.or_else(|| fill.filter(|f| dark(*f)).map(|_| [255; 3])),
+        color: c.color.or_else(|| fill.filter(|f| is_dark(*f)).map(|_| [255; 3])),
         script: c.vert,
     }
 }
@@ -116,7 +116,7 @@ fn look<'a>(o: &Odf<'a>, scope: Scope, name: &str, c: &Chars) -> (Look, bool) {
         Some("justify") => "justify",
         _ => "",
     };
-    let angle = cell("rotation-angle").and_then(|v| v.trim_end_matches("deg").parse::<f32>().ok()).unwrap_or(0.0).rem_euclid(360.0).round() as u32;
+    let angle = cell("rotation-angle").and_then(|v| degrees(v, 1.0)).unwrap_or(0.0).rem_euclid(360.0).round() as u32;
     let turn = match angle {
         _ if cell("direction") == Some("ttb") => 255,
         a @ 0..=90 => a as u8,

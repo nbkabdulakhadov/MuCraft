@@ -504,6 +504,7 @@ pub fn open(package: Package, main: &str, kind: &'static str) -> Result<Box<dyn 
     let root = dom.root();
     let theme = Theme::parse(rels.of_kind("theme").and_then(|p| package.part(p)));
     let fonts = Fonts::new();
+    fonts.kinds(package.xml("fonts.xml"));
     let base1904 = root.child("workbookPr").and_then(|p| p.flag("date1904")).unwrap_or(false);
 
     // Styles.

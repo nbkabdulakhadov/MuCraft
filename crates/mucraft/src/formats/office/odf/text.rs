@@ -929,7 +929,15 @@ impl<'a> Target<'a> for Writer<'_, 'a> {
         (self.width, self.after, self.break_page, self.skip, self.waiting) = keep;
         self.lists = lists;
         self.base = base;
-        format!("<txbx><txbxContent>{t}</txbxContent></txbx>{}", shapes::body_props(e, style))
+        format!("<txbx><txbxContent>{t}</txbxContent></txbx>{}", shapes::body_props(e, style, o.old))
+    }
+
+    fn formula(&mut self, math: &str) -> String {
+        self.w.open();
+        self.w.raw(math);
+        self.w.para(&Para::default(), &Chars::default());
+        let t = self.w.close();
+        format!("<txbx><txbxContent>{t}</txbxContent></txbx><bodyPr wrap=\"none\" lIns=\"0\" rIns=\"0\" tIns=\"0\" bIns=\"0\" anchor=\"ctr\"/>")
     }
 
     fn label(&mut self, text: &str, size: f32, align: &str, left: f32) -> String {

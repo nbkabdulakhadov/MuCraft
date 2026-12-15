@@ -86,6 +86,8 @@ pub struct BodyFormat {
     pub columns: (usize, f32),
     /// Scale of the text, and of the spaces between lines.
     pub scale: (f32, f32),
+    /// The text is made as wide and as high as the box.
+    pub stretch: bool,
 }
 
 impl BodyFormat {
@@ -109,6 +111,7 @@ impl BodyFormat {
                 _ => 0.0,
             } + get("rot").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0) / 60_000.0,
             columns: (get("numCol").and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 16), len("spcCol", 0.0)),
+            stretch: chain.iter().any(|b| b.child("stretch").is_some()),
             scale: (pct("fontScale", 1.0), 1.0 - pct("lnSpcReduction", 0.0)),
         }
     }
@@ -191,6 +194,7 @@ impl<'a> RunFormat<'a> {
             serif: crate::render::fontsub::classify(self.latin, 0, None, 0.0).family == crate::render::fontsub::Family::Serif,
             size: if raised { size * 0.66 } else { size },
             color: self.color.0,
+            alpha: self.color.1,
             underline: self.underline,
             underline_color: None,
             strike: self.strike,
@@ -310,8 +314,10 @@ fn auto_number(n: i32, kind: &str) -> String {
 pub struct Block {
     lines: Vec<(f32, Line)>,
     pub h: f32,
-    /// Width that the lines use.
+    /// Width that the lines use, up to the end of the longest.
     pub w: f32,
+    /// Where the first of them starts.
+    pub x: f32,
 }
 
 impl Block {
@@ -379,7 +385,7 @@ pub fn set<'a>(c: &Context<'a>, body: El<'a>, styles: &[El<'a>], d: Defaults, wi
     };
     let (scale, tight) = f.scale;
     let mut lines: Vec<(f32, Line)> = Vec::new();
-    let (mut y, mut used) = (0f32, 0f32);
+    let (mut y, mut used, mut left) = (0f32, 0f32, f32::MAX);
     let mut after = 0f32;
     // Number reached at each level, and the kind of list.
     let mut counts: Vec<(i32, &str)> = vec![(0, ""); 10];
@@ -500,12 +506,13 @@ pub fn set<'a>(c: &Context<'a>, body: El<'a>, styles: &[El<'a>], d: Defaults, wi
         after = space(pf.after) * tight;
         for l in made {
             used = used.max(l.left + l.width);
+            left = left.min(l.left);
             let h = l.height;
             lines.push((y, l));
             y += h;
         }
     }
-    Block { lines, h: y, w: used }
+    Block { lines, h: y, w: used, x: left.min(used) }
 }
 
 /// Sets text in the box `area` (left, top, right, bottom) of a shape.
@@ -519,7 +526,7 @@ pub fn fill<'a>(c: &Context<'a>, body: El<'a>, styles: &[El<'a>], formats: &[El<
     let (cols, gap) = f.columns;
     let col = if cols > 1 { (w - gap * (cols - 1) as f32) / cols as f32 } else { w };
     let block = set(c, body, styles, d, col.max(1.0), &f);
-    let (used, height) = (block.w, block.h);
+    let (used, height, left) = (block.w - block.x, block.h, block.x);
     let mut items;
     let mut dy = (h - height) * f.anchor;
     if cols > 1 && height > h {
@@ -540,8 +547,11 @@ pub fn fill<'a>(c: &Context<'a>, body: El<'a>, styles: &[El<'a>], formats: &[El<
     if items.is_empty() {
         return items;
     }
-    let dx = if f.centered { (w - used) / 2.0 } else { 0.0 };
+    let dx = if f.centered { (w - used) / 2.0 - left } else { 0.0 };
     let mut m = Matrix::translate(dx, dy);
+    if f.stretch && used > 0.1 && height > 0.1 {
+        m = Matrix::translate(-left, 0.0).concat(&Matrix::scale(w / used, h / height));
+    }
     if f.turn != 0.0 {
         m = m.concat(&Matrix::translate(-w / 2.0, -h / 2.0)).concat(&Matrix::rotate(f.turn)).concat(&Matrix::translate(bw / 2.0, bh / 2.0));
     }

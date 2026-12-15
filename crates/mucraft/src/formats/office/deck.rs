@@ -192,8 +192,14 @@ impl Deck {
 
     /// Adds a slide: its background (a fill) and its shapes.
     pub fn slide(&mut self, background: &str, shapes: &str) {
+        self.page(background, shapes, None, true);
+    }
+
+    /// The same with a size of its own, or one that is not shown.
+    pub fn page(&mut self, background: &str, shapes: &str, size: Option<(f32, f32)>, shown: bool) {
+        let size = size.map(|s| format!("<sldSz cx=\"{}\" cy=\"{}\"/>", emu(s.0), emu(s.1))).unwrap_or_default();
         let bg = if background.is_empty() { String::new() } else { format!("<bg><bgPr>{background}</bgPr></bg>") };
-        self.slides.push(format!("<sld><cSld>{bg}<spTree>{shapes}</spTree></cSld></sld>"));
+        self.slides.push(format!("<sld show=\"{}\">{size}<cSld>{bg}<spTree>{shapes}</spTree></cSld></sld>", shown as u8));
     }
 
     pub fn len(&self) -> usize {

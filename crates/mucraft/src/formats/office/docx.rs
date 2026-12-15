@@ -741,6 +741,7 @@ impl<'a> Doc<'a> {
             face,
             symbol,
             size: (size * scale).clamp(0.5, 1638.0),
+            alpha: 1.0,
             color,
             underline: r.underline,
             underline_color: r.underline_color,
@@ -1300,6 +1301,7 @@ impl<'a> Doc<'a> {
         let style = ShapeStyle::parse(g.child("style"), &c, part.rels);
         let (fill, pen) = drawing::paint(sp, &style, &c, part.rels);
         let geo = Geometry::parse(sp, x.w, x.h).unwrap_or_else(|| Geometry::Preset("rect".into(), Vec::new()));
+        out.extend(drawing::shadow(sp, &c, &geo, x, fill.as_ref(), pen.as_ref()));
         let (draws, text) = geo.draws(x.w, x.h, fill.as_ref(), pen.as_ref());
         let text = x.text_area(text);
         out.push(Draw::group(x.matrix(), draws));
@@ -1500,6 +1502,7 @@ pub fn picture(g: El, sp: El, x: &Xfrm, rels: &Rels, c: &Colors, out: &mut Vec<D
     let (fill, pen) = drawing::paint(sp, &style, c, rels);
     let geo = Geometry::parse(sp, x.w, x.h).unwrap_or_else(|| Geometry::Preset("rect".into(), Vec::new()));
     let plain = matches!(&geo, Geometry::Preset(n, _) if n == "rect");
+    out.extend(drawing::shadow(sp, c, &geo, x, Some(&Fill::Solid([0; 3], 1.0)), pen.as_ref()));
     let mut items = Vec::new();
     if fill.is_some() {
         items.extend(geo.draws(x.w, x.h, fill.as_ref(), None).0);
