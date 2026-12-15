@@ -3,8 +3,10 @@
 
 mod cgm;
 mod dxf;
+mod met;
 mod pict;
 mod svm;
+mod wpg;
 
 use super::draw::{Draw, Fill, OfficeDocument, Page, Pen, Resources};
 use super::fonts::{symbol_char, Face, Fonts};
@@ -48,6 +50,12 @@ pub fn read(d: &[u8], ext: &str, fonts: &Fonts) -> Option<(&'static str, Pages)>
     }
     if let Some(p) = cgm::read(d, ext, fonts) {
         return Some(("CGM", p));
+    }
+    if let Some(p) = met::read(d, fonts) {
+        return Some(("MET", p));
+    }
+    if let Some(p) = wpg::read(d, fonts) {
+        return Some(("WPG", p));
     }
     if let Some(p) = dxf::read(d, fonts) {
         return Some(("DXF", p));
