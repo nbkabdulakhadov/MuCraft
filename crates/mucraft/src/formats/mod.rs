@@ -7,6 +7,7 @@ pub mod css;
 pub mod epub;
 pub mod html;
 pub mod image_doc;
+mod markdown;
 pub mod office;
 pub mod svg;
 pub mod svg_filter;
@@ -164,6 +165,13 @@ impl AnyDocument {
         }
         if let Some(i) = image_doc::ImageDocument::open(&shared, ext) {
             return Ok(AnyDocument::Other(Box::new(i)));
+        }
+        if office::plain::is_text(&shared, ext) {
+            if matches!(ext, "md" | "markdown") {
+                let html = markdown::to_html(&office::plain::decode(&shared));
+                return Ok(AnyDocument::Other(Box::new(epub::HtmlDocument::from_bytes(html.as_bytes(), dir)?)));
+            }
+            return Ok(AnyDocument::Other(office::plain::open(&shared)?));
         }
         Err(Error::Unsupported("unknown document format".into()))
     }

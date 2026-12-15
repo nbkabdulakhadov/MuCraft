@@ -97,6 +97,14 @@ pub struct Stylesheet {
     pub rules: Vec<Rule>,
     /// `@import` URLs, in order.
     pub imports: Vec<String>,
+    /// What `@font-face` and `@page` blocks say.
+    pub faces: Vec<Vec<(String, String)>>,
+    pub page: Vec<(String, String)>,
+}
+
+thread_local! {
+    /// Documents are laid out for paper, not for a screen.
+    pub static PRINT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // ---------------------------------------------------------------------------
@@ -430,7 +438,7 @@ pub fn parse_declarations(s: &str) -> Vec<Decl> {
 }
 
 /// Whether a media query list applies to an on-screen reader.
-fn media_applies(q: &str) -> bool {
+pub fn media_applies(q: &str) -> bool {
     let q = q.to_ascii_lowercase();
     q.split(',').any(|m| {
         let m = m.trim();
@@ -438,8 +446,9 @@ fn media_applies(q: &str) -> bool {
         let m = m.trim_start_matches("not ").trim_start_matches("only ").trim();
         let ty = m.split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("");
         let base = match ty {
-            "" | "all" | "screen" => true,
-            "print" | "speech" | "tv" | "projection" | "aural" | "braille" | "embossed" | "handheld" | "tty" => false,
+            "" | "all" => true,
+            "screen" => !PRINT.get(),
+            "print" => PRINT.get(),
             // amzn-kf8, amzn-mobi and other reader-specific types.
             _ => false,
         };
@@ -532,6 +541,8 @@ impl Stylesheet {
                 let cond = &at[name.len()..];
                 match name.to_ascii_lowercase().as_str() {
                     "media" if depth < 8 && media_applies(cond) => self.parse_block(body, order, depth + 1),
+                    "font-face" => self.faces.push(parse_declarations(body).into_iter().map(|d| (d.name, d.value)).collect()),
+                    "page" if cond.trim().is_empty() => self.page.extend(parse_declarations(body).into_iter().map(|d| (d.name, d.value))),
                     "supports" | "document" | "layer" | "container" if depth < 8 => self.parse_block(body, order, depth + 1),
                     _ => {}
                 }

@@ -138,7 +138,7 @@ pub fn unescape(s: &str) -> String {
 /// Parses an HTML or XHTML document into an element tree rooted at `html`.
 pub fn parse_document(d: &[u8]) -> Option<Element> {
     let text = decode(d);
-    let head = text[..text.len().min(1024)].to_ascii_lowercase();
+    let head = text[..(0..=text.len().min(1024)).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0)].to_ascii_lowercase();
     let xmlish = head.trim_start().starts_with("<?xml") || head.contains("xmlns=\"http://www.w3.org/1999/xhtml\"") || head.contains("<fictionbook");
     if xmlish {
         if let Some(e) = xml::parse(&text) {
@@ -369,6 +369,8 @@ pub fn parse_html(src: &str) -> Element {
             }
             _ => {}
         }
+        // A tag without an end goes past the last character.
+        i = i.min(c.len());
         let el = Element { name: name.clone(), attrs, children: Vec::new() };
         if VOID.contains(&name.as_str()) || self_closing {
             b.stack.last_mut().unwrap().children.push(Node::Element(el));

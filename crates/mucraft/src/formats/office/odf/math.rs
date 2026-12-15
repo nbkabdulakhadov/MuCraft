@@ -240,7 +240,7 @@ fn element(s: &mut String, e: El, depth: u8) {
                 s.push_str("</acc>");
                 return;
             }
-            let rule = |t: &str| matches!(t, "¯" | "‾" | "_" | "\u{332}" | "\u{305}" | "―" | "̅" | "\u{AF}" | "\u{2015}" | "\u{33F}");
+            let rule = |t: &str| matches!(t, "¯" | "‾" | "_" | "\u{332}" | "\u{305}" | "―" | "\u{33F}");
             let under = below.filter(|_| above.is_none()).map(|a| core(*a)).filter(|a| a.name() == "mo").map(word).unwrap_or_default();
             if rule(&mark) || rule(&under) {
                 s.push_str(&format!("<bar><barPr><pos val=\"{}\"/></barPr>", if rule(&mark) { "top" } else { "bot" }));

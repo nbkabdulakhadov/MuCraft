@@ -22,6 +22,7 @@ mod metafile;
 mod numfmt;
 pub(crate) mod odf;
 mod package;
+pub mod plain;
 mod ppt;
 mod ppt95;
 mod preset;
@@ -348,4 +349,9 @@ mod tests {
             (0..d.page_count().min(3)).for_each(|i| drop(d.page_text(i)));
         }
     }
+}
+
+/// The program of an installed font family, when there is one.
+pub fn program(family: &str, bold: bool, italic: bool) -> Option<std::sync::Arc<crate::render::font::FontProgram>> {
+    fonts::installed_program(family, bold, italic)
 }

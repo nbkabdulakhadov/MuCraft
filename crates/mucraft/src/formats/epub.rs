@@ -20,18 +20,79 @@ use crate::render::fontsub::load_unicode_fallback;
 use crate::render::image::Image;
 use std::sync::Arc;
 
-/// Layout parameters (points).
+/// The pages that a document is laid out on (points): their size and margins
+/// (top, right, bottom, left).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Paper {
+    w: f32,
+    h: f32,
+    margin: [f32; 4],
+}
+
 /// A5, like common reader defaults.
-const PAGE_W: f32 = 420.0;
-const PAGE_H: f32 = 595.0;
-const MARGIN: f32 = 27.0;
+const BOOK: Paper = Paper { w: 420.0, h: 595.0, margin: [27.0; 4] };
+/// A4 with a centimetre around it, as browsers print.
+const SHEET: Paper = Paper { w: 595.28, h: 841.89, margin: [28.35; 4] };
 const EM: f32 = 12.0;
+
+thread_local! {
+    /// The paper of the document that this thread lays out.
+    static PAPER: std::cell::Cell<Paper> = const { std::cell::Cell::new(BOOK) };
+}
+
+fn paper() -> Paper {
+    PAPER.get()
+}
+
+fn page_w() -> f32 {
+    paper().w
+}
+
+fn page_h() -> f32 {
+    paper().h
+}
+
+/// Where pages start.
+fn top() -> f32 {
+    paper().margin[0]
+}
+
+/// Where they end.
+fn bottom() -> f32 {
+    paper().h - paper().margin[2]
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct FontKey {
-    mono: bool,
+    family: u16,
     bold: bool,
     italic: bool,
+}
+
+/// Families by their numbers: a list of names as style sheets have them.
+const SERIF: u16 = 0;
+const MONO: u16 = 1;
+
+fn families() -> std::sync::MutexGuard<'static, Vec<String>> {
+    static NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut n = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if n.is_empty() {
+        n.extend(["serif".to_string(), "monospace".to_string()]);
+    }
+    n
+}
+
+/// The number of a list of families.
+fn family(list: &str) -> u16 {
+    let mut n = families();
+    match n.iter().position(|f| f == list) {
+        Some(i) => i as u16,
+        None if n.len() < 20_000 => {
+            n.push(list.to_string());
+            n.len() as u16 - 1
+        }
+        None => SERIF,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -234,20 +295,56 @@ struct Page {
 struct Fonts {
     fonts: Vec<(FontKey, Option<Arc<TextFont>>)>,
     fallback: Option<Arc<TextFont>>,
+    /// Fonts that came with the document: family, bold, italic.
+    own: Vec<(String, bool, bool, Arc<TextFont>)>,
 }
 
 impl Fonts {
     fn new() -> Fonts {
-        Fonts { fonts: Vec::new(), fallback: load_unicode_fallback().map(|p| Arc::new(TextFont::new(p))) }
+        Fonts { own: Vec::new(), fonts: Vec::new(), fallback: load_unicode_fallback().map(|p| Arc::new(TextFont::new(p))) }
     }
 
     fn get(&mut self, k: FontKey) -> Option<Arc<TextFont>> {
         if let Some((_, f)) = self.fonts.iter().find(|(key, _)| *key == k) {
             return f.clone();
         }
-        let f = system_font(if k.mono { "monospace" } else { "serif" }, k.bold, k.italic);
+        let f = self.find(k);
         self.fonts.push((k, f.clone()));
         f
+    }
+
+    /// The first family of a list that there is.
+    fn find(&self, k: FontKey) -> Option<Arc<TextFont>> {
+        let list = families().get(k.family as usize).cloned().unwrap_or_default();
+        for name in list.split(',') {
+            let name = name.trim().trim_matches(['"', '\'']).trim();
+            let own = self.own.iter().filter(|o| o.0 == name).max_by_key(|o| (o.1 == k.bold) as u8 * 2 + (o.2 == k.italic) as u8);
+            if let Some(o) = own {
+                return Some(o.3.clone());
+            }
+            let generic = match name {
+                "serif" | "ui-serif" | "times" => "serif",
+                "monospace" | "ui-monospace" | "courier" => "monospace",
+                "sans-serif" | "ui-sans-serif" | "system-ui" | "-apple-system" | "blinkmacsystemfont" | "cursive" | "fantasy" | "helvetica" => "sans-serif",
+                "" | "inherit" | "initial" => continue,
+                _ => {
+                    if let Some(p) = super::office::program(name, k.bold, k.italic) {
+                        return Some(Arc::new(TextFont::new(p)));
+                    }
+                    continue;
+                }
+            };
+            return system_font(generic, k.bold, k.italic);
+        }
+        // None of them: one of the same kind.
+        let like = if list.contains("mono") || list.contains("courier") || list.contains("consol") {
+            "monospace"
+        } else if ["arial", "helvet", "sans", "verdana", "tahoma", "calibri", "segoe", "roboto", "gothic"].iter().any(|n| list.contains(n)) {
+            "sans-serif"
+        } else {
+            "serif"
+        };
+        system_font(like, k.bold, k.italic)
     }
 
     /// Font and glyph for a character (falling back for missing glyphs).
@@ -336,11 +433,9 @@ struct Layout<'a> {
     floats: Vec<FloatBox>,
 }
 
-const BOTTOM: f32 = PAGE_H - MARGIN;
-
 impl<'a> Layout<'a> {
     fn new(fonts: &'a mut Fonts, x0: f32, x1: f32, paginate: bool) -> Layout<'a> {
-        Layout { fonts, pages: vec![Page::default()], y: if paginate { MARGIN } else { 0.0 }, pending_margin: 0.0, x0, x1, paginate, floats: Vec::new() }
+        Layout { fonts, pages: vec![Page::default()], y: if paginate { top() } else { 0.0 }, pending_margin: 0.0, x0, x1, paginate, floats: Vec::new() }
     }
 
     fn page(&mut self) -> &mut Page {
@@ -355,13 +450,13 @@ impl<'a> Layout<'a> {
             return;
         }
         self.pages.push(Page::default());
-        self.y = MARGIN;
+        self.y = top();
         self.pending_margin = 0.0;
         self.floats.clear();
     }
 
     fn ensure_space(&mut self, h: f32) {
-        if self.paginate && self.y + h > BOTTOM && self.y > MARGIN + 0.5 {
+        if self.paginate && self.y + h > bottom() && self.y > top() + 0.5 {
             self.new_page();
         }
     }
@@ -403,7 +498,7 @@ impl<'a> Layout<'a> {
         if bx.clear {
             self.clear_floats();
         }
-        if bx.page_break_before && self.y > MARGIN + 1.0 {
+        if bx.page_break_before && self.y > top() + 1.0 {
             self.new_page();
         }
         let (ox0, ox1) = (self.x0, self.x1);
@@ -456,8 +551,8 @@ impl<'a> Layout<'a> {
         let last = self.pages.len().saturating_sub(1);
         if bx.decorated() {
             for p in ob.page..=last {
-                let top = if p == ob.page { ob.y } else if self.paginate { MARGIN } else { 0.0 };
-                let bottom = if p == last { self.y } else { BOTTOM };
+                let top = if p == ob.page { ob.y } else if self.paginate { top() } else { 0.0 };
+                let bottom = if p == last { self.y } else { bottom() };
                 if bottom <= top {
                     continue;
                 }
@@ -624,7 +719,7 @@ impl<'a> Layout<'a> {
     fn image(&mut self, img: Arc<Image>, bs: &BlockStyle, size: (Option<f32>, Option<f32>)) {
         let bx = &bs.bx;
         let maxw = self.x1 - self.x0 - bx.margin[1] - bx.margin[3];
-        let maxh = PAGE_H - 2.0 * MARGIN;
+        let maxh = bottom() - top();
         // Images at 96 dpi unless sized, shrunk to fit.
         let (iw, ih) = (img.w.max(1) as f32 * 0.75, img.h.max(1) as f32 * 0.75);
         let (mut w, mut h) = match size {
@@ -639,7 +734,7 @@ impl<'a> Layout<'a> {
         if bx.float != Side::None {
             // Floats sit at the current line; text flows beside them.
             self.flush_margin();
-            if self.paginate && self.y + h > BOTTOM && self.y > MARGIN + 0.5 {
+            if self.paginate && self.y + h > bottom() && self.y > top() + 0.5 {
                 self.new_page();
             }
             let page = self.pages.len() - 1;
@@ -1082,7 +1177,7 @@ impl<'a> Chapter<'a> {
         match tag {
             "b" | "strong" => s.font.bold = true,
             "i" | "em" | "cite" | "var" | "dfn" => s.font.italic = true,
-            "code" | "tt" | "kbd" | "samp" => s.font.mono = true,
+            "code" | "tt" | "kbd" | "samp" => s.font.family = MONO,
             "u" | "ins" => s.underline = true,
             "sup" => {
                 s.size *= 0.7;
@@ -1129,7 +1224,7 @@ impl<'a> Chapter<'a> {
             }
             "dd" => b.bx.margin[3] = EM * 2.0,
             "pre" => {
-                s.font.mono = true;
+                s.font.family = MONO;
                 b.pre = true;
                 b.bx.margin[0] = EM * 0.5;
                 b.bx.margin[2] = EM * 0.5;
@@ -1210,7 +1305,7 @@ impl<'a> Chapter<'a> {
             match k.as_str() {
                 "font-weight" => s.font.bold = v == "bold" || v == "bolder" || v.parse::<u32>().map(|w| w >= 600).unwrap_or(false),
                 "font-style" => s.font.italic = v == "italic" || v == "oblique",
-                "font-family" => s.font.mono = v.contains("mono") || v.contains("courier"),
+                "font-family" if !matches!(v.as_str(), "inherit" | "initial" | "unset") => s.font.family = family(&v),
                 "font-size" => {
                     let named = match v.as_str() {
                         "xx-small" => Some(0.6),
@@ -1242,7 +1337,7 @@ impl<'a> Chapter<'a> {
                         _ => Align::Left,
                     }
                 }
-                "text-indent" => b.text_indent = css_abs(&v, em, PAGE_W).unwrap_or(0.0),
+                "text-indent" => b.text_indent = css_abs(&v, em, page_w()).unwrap_or(0.0),
                 "line-height" => {
                     b.line_height = match v.parse::<f32>() {
                         Ok(f) => f,
@@ -1251,7 +1346,7 @@ impl<'a> Chapter<'a> {
                     .clamp(0.8, 4.0)
                 }
                 "margin" => {
-                    let parsed: Vec<Option<f32>> = vals.iter().map(|t| if *t == "auto" { None } else { css_abs(t, em, PAGE_W) }).collect();
+                    let parsed: Vec<Option<f32>> = vals.iter().map(|t| if *t == "auto" { None } else { css_abs(t, em, page_w()) }).collect();
                     if let Some(m) = four(&parsed) {
                         for i in 0..4 {
                             b.bx.margin[i] = m[i].unwrap_or(0.0);
@@ -1259,25 +1354,25 @@ impl<'a> Chapter<'a> {
                         b.bx.margin_auto = [m[3].is_none(), m[1].is_none()];
                     }
                 }
-                "margin-top" => b.bx.margin[0] = css_abs(&v, em, PAGE_W).unwrap_or(0.0),
+                "margin-top" => b.bx.margin[0] = css_abs(&v, em, page_w()).unwrap_or(0.0),
                 "margin-right" | "margin-left" => {
                     let i = if k == "margin-right" { 1 } else { 3 };
                     if v == "auto" {
                         b.bx.margin_auto[if i == 3 { 0 } else { 1 }] = true;
                     } else {
-                        b.bx.margin[i] = css_abs(&v, em, PAGE_W).unwrap_or(0.0);
+                        b.bx.margin[i] = css_abs(&v, em, page_w()).unwrap_or(0.0);
                     }
                 }
-                "margin-bottom" => b.bx.margin[2] = css_abs(&v, em, PAGE_W).unwrap_or(0.0),
+                "margin-bottom" => b.bx.margin[2] = css_abs(&v, em, page_w()).unwrap_or(0.0),
                 "padding" => {
-                    let parsed: Vec<f32> = vals.iter().filter_map(|t| css_abs(t, em, PAGE_W)).collect();
+                    let parsed: Vec<f32> = vals.iter().filter_map(|t| css_abs(t, em, page_w())).collect();
                     if let Some(p) = four(&parsed) {
                         b.bx.padding = p.map(|x| x.max(0.0));
                     }
                 }
                 "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
                     let i = ["padding-top", "padding-right", "padding-bottom", "padding-left"].iter().position(|n| *n == k).unwrap();
-                    b.bx.padding[i] = css_abs(&v, em, PAGE_W).unwrap_or(0.0).max(0.0);
+                    b.bx.padding[i] = css_abs(&v, em, page_w()).unwrap_or(0.0).max(0.0);
                 }
                 "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
                     let (w, c, st) = border_parts(&v, em, s.color);
@@ -1327,7 +1422,7 @@ impl<'a> Chapter<'a> {
                 }
                 "width" => b.bx.width = css_len(&v, em),
                 "max-width" => b.bx.max_width = css_len(&v, em),
-                "height" | "min-height" => b.bx.height = css_abs(&v, em, PAGE_H),
+                "height" | "min-height" => b.bx.height = css_abs(&v, em, page_h()),
                 "float" => {
                     b.bx.float = match v.as_str() {
                         "left" => Side::Left,
@@ -1450,13 +1545,13 @@ impl<'a> Chapter<'a> {
                 "flex-basis" => b.bx.basis = if v == "auto" || v == "content" { None } else { css_len(&v, em) },
                 "order" => b.bx.order = v.parse().unwrap_or(0),
                 "gap" | "grid-gap" => {
-                    let g: Vec<f32> = vals.iter().filter_map(|t| css_abs(t, em, PAGE_W)).collect();
+                    let g: Vec<f32> = vals.iter().filter_map(|t| css_abs(t, em, page_w())).collect();
                     if let Some(&r) = g.first() {
                         b.bx.gap = [r, *g.get(1).unwrap_or(&r)];
                     }
                 }
-                "row-gap" | "grid-row-gap" => b.bx.gap[0] = css_abs(&v, em, PAGE_W).unwrap_or(0.0),
-                "column-gap" | "grid-column-gap" => b.bx.gap[1] = css_abs(&v, em, PAGE_W).unwrap_or(0.0),
+                "row-gap" | "grid-row-gap" => b.bx.gap[0] = css_abs(&v, em, page_w()).unwrap_or(0.0),
+                "column-gap" | "grid-column-gap" => b.bx.gap[1] = css_abs(&v, em, page_w()).unwrap_or(0.0),
                 "grid-template-columns" => b.bx.grid_cols = Some(v.clone()),
                 "grid-template" => {
                     if let Some((_, cols)) = v.split_once('/') {
@@ -1731,7 +1826,7 @@ impl<'a> Chapter<'a> {
         let d = self.detached(lay.fonts, e, s, b, w, None, anc, depth);
         let outer_h = d.h + bx.margin[0] + bx.margin[2];
         lay.flush_margin();
-        if lay.paginate && lay.y + outer_h > BOTTOM && lay.y > MARGIN + 0.5 {
+        if lay.paginate && lay.y + outer_h > bottom() && lay.y > top() + 0.5 {
             lay.new_page();
         }
         let page = lay.pages.len() - 1;
@@ -1946,7 +2041,7 @@ impl<'a> Chapter<'a> {
                 if li > 0 {
                     lay.y += row_gap;
                 }
-                if lay.paginate && lay.y + cross > BOTTOM && lay.y > MARGIN + 0.5 {
+                if lay.paginate && lay.y + cross > bottom() && lay.y > top() + 0.5 {
                     lay.new_page();
                 }
                 let order: Vec<usize> = if reverse { (0..n).rev().collect() } else { (0..n).collect() };
@@ -1995,7 +2090,7 @@ impl<'a> Chapter<'a> {
                     lay.y += row_gap;
                 }
                 lay.y += m[0];
-                if lay.paginate && lay.y + d.h > BOTTOM && lay.y > MARGIN + 0.5 {
+                if lay.paginate && lay.y + d.h > bottom() && lay.y > top() + 0.5 {
                     lay.new_page();
                 }
                 lay.place(&d, lay.x0 + x, lay.y);
@@ -2207,7 +2302,7 @@ impl<'a> Chapter<'a> {
             if r > 0 {
                 lay.y += row_gap;
             }
-            if lay.paginate && lay.y + row_h[r] > BOTTOM && lay.y > MARGIN + 0.5 {
+            if lay.paginate && lay.y + row_h[r] > bottom() && lay.y > top() + 0.5 {
                 lay.new_page();
             }
             row_pos[r] = (lay.pages.len() - 1, lay.y);
@@ -2307,7 +2402,7 @@ impl<'a> Chapter<'a> {
             let mut maxs = Vec::new();
             for it in &items {
                 let m = if let CItem::El(_, _, cb) = it { cb.bx.margin[1] + cb.bx.margin[3] } else { 0.0 };
-                let (mn, mx) = self.item_widths(fonts, it, s, PAGE_W, anc, depth + 1);
+                let (mn, mx) = self.item_widths(fonts, it, s, page_w(), anc, depth + 1);
                 mins.push(mn + m);
                 maxs.push(mx + m);
             }
@@ -2315,7 +2410,7 @@ impl<'a> Chapter<'a> {
             let n = items.len().max(1) as f32;
             let gap = b.bx.gap[1];
             return if d.is_grid() {
-                let cols = parse_tracks(b.bx.grid_cols.as_deref().unwrap_or("none"), PAGE_W, gap, s.size).len().max(1) as f32;
+                let cols = parse_tracks(b.bx.grid_cols.as_deref().unwrap_or("none"), page_w(), gap, s.size).len().max(1) as f32;
                 let cmax = maxs.iter().copied().fold(0.0, f32::max);
                 (mins.iter().copied().fold(0.0, f32::max), cmax * cols.min(n) + gap * (cols.min(n) - 1.0))
             } else {
@@ -2377,7 +2472,7 @@ impl<'a> Chapter<'a> {
                                 .and_then(|v| css_abs(v, s.size, 0.0))
                                 .or_else(|| self.image(src).map(|i| i.w as f32 * 0.75))
                                 .unwrap_or(0.0)
-                                .min(PAGE_W - 2.0 * MARGIN);
+                                .min((page_w() - paper().margin[1] - paper().margin[3]));
                             *min = min.max(w);
                             *line += w;
                         }
@@ -2606,11 +2701,11 @@ impl<'a> Chapter<'a> {
         }
         // Place rows.
         lay.y += spacing;
-        let page_h = BOTTOM - MARGIN;
+        let page_h = bottom() - top();
         let mut row_pos: Vec<(usize, f32)> = vec![(0, 0.0); rows.len()];
         let mut row_text: Vec<Vec<String>> = vec![Vec::new(); rows.len()];
         for r in 0..rows.len() {
-            if lay.paginate && lay.y + row_h[r] > BOTTOM && lay.y > MARGIN + 0.5 && row_h[r] <= page_h {
+            if lay.paginate && lay.y + row_h[r] > bottom() && lay.y > top() + 0.5 && row_h[r] <= page_h {
                 lay.new_page();
             }
             row_pos[r] = (lay.pages.len() - 1, lay.y);
@@ -2622,9 +2717,9 @@ impl<'a> Chapter<'a> {
             if !lay.paginate {
                 return (page, y_top + rel);
             }
-            let global = (y_top - MARGIN) + rel;
+            let global = (y_top - top()) + rel;
             let extra_pages = (global / page_h).floor().max(0.0) as usize;
-            (page + extra_pages, MARGIN + global - extra_pages as f32 * page_h)
+            (page + extra_pages, top() + global - extra_pages as f32 * page_h)
         };
         let mut max_page = end_page;
         let nrows = rows.len();
@@ -2698,26 +2793,50 @@ impl<'a> Chapter<'a> {
         }
         if max_page > end_page && lay.paginate {
             // Continue after the overflowing row.
-            let last_y = lay.pages[max_page].items.iter().map(|i| i.y()).fold(MARGIN, f32::max);
+            let last_y = lay.pages[max_page].items.iter().map(|i| i.y()).fold(top(), f32::max);
             lay.y = last_y + EM;
         }
         lay.close_box(ob);
     }
 }
 
+/// A font that a style sheet brings, with the files it may be in.
+struct Face {
+    family: String,
+    files: Vec<String>,
+    bold: bool,
+    italic: bool,
+}
+
+fn face(decls: &[(String, String)], base: &str) -> Option<Face> {
+    let get = |n: &str| decls.iter().rev().find(|d| d.0 == n).map(|d| d.1.trim().to_string());
+    let family = get("font-family")?.trim_matches(['"', '\'']).trim().to_lowercase();
+    let files = get("src")?
+        .split("url(")
+        .skip(1)
+        .filter_map(|u| u.split(')').next())
+        .map(|u| u.trim().trim_matches(['"', '\'']).to_string())
+        .map(|u| if u.starts_with("data:") { u } else { resolve_path(base, u.split(['?', '#']).next().unwrap_or("")) })
+        .collect();
+    let weight = get("font-weight").unwrap_or_default().to_lowercase();
+    let style = get("font-style").unwrap_or_default().to_lowercase();
+    Some(Face { family, files, bold: weight == "bold" || weight.parse::<u32>().is_ok_and(|w| w >= 600), italic: style.starts_with("italic") || style.starts_with("oblique") })
+}
+
 /// The style sheets of an HTML document (linked, with @import, and
 /// embedded), as one text in document order.
-fn collect_css(html: &Element, path: &str, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> String {
-    fn with_imports(text: String, base: &str, read: &dyn Fn(&str) -> Option<Vec<u8>>, depth: u32) -> String {
+fn collect_css(html: &Element, path: &str, read: &dyn Fn(&str) -> Option<Vec<u8>>, faces: &mut Vec<Face>) -> String {
+    fn with_imports(text: String, base: &str, read: &dyn Fn(&str) -> Option<Vec<u8>>, faces: &mut Vec<Face>, depth: u32) -> String {
         if depth > 4 {
             return text;
         }
         let sheet = Stylesheet::parse(&text);
+        faces.extend(sheet.faces.iter().filter_map(|f| face(f, base)));
         let mut out = String::new();
         for imp in &sheet.imports {
             let p = resolve_path(base, imp);
             if let Some(d) = read(&p) {
-                out.push_str(&with_imports(String::from_utf8_lossy(&d).to_string(), &p, read, depth + 1));
+                out.push_str(&with_imports(String::from_utf8_lossy(&d).to_string(), &p, read, faces, depth + 1));
                 out.push('\n');
             }
         }
@@ -2725,7 +2844,7 @@ fn collect_css(html: &Element, path: &str, read: &dyn Fn(&str) -> Option<Vec<u8>
         out
     }
     let mut css = String::new();
-    fn walk(e: &Element, path: &str, read: &dyn Fn(&str) -> Option<Vec<u8>>, css: &mut String, depth: u32) {
+    fn walk(e: &Element, path: &str, read: &dyn Fn(&str) -> Option<Vec<u8>>, css: &mut String, faces: &mut Vec<Face>, depth: u32) {
         if depth > 8 {
             return;
         }
@@ -2735,24 +2854,24 @@ fn collect_css(html: &Element, path: &str, read: &dyn Fn(&str) -> Option<Vec<u8>
                     if let Some(h) = c.attr("href") {
                         let p = resolve_path(path, h);
                         if let Some(d) = read(&p) {
-                            css.push_str(&with_imports(String::from_utf8_lossy(&d).to_string(), &p, read, 0));
+                            css.push_str(&with_imports(String::from_utf8_lossy(&d).to_string(), &p, read, faces, 0));
                             css.push('\n');
                         }
                     }
                 }
                 "style" => {
-                    if c.attr("media").map(|m| !m.contains("print") || m.contains("screen") || m.contains("all")).unwrap_or(true) {
-                        css.push_str(&with_imports(c.text(), path, read, 0));
+                    if c.attr("media").is_none_or(super::css::media_applies) {
+                        css.push_str(&with_imports(c.text(), path, read, faces, 0));
                         css.push('\n');
                     }
                 }
-                "head" | "html" => walk(c, path, read, css, depth + 1),
+                "head" | "html" => walk(c, path, read, css, faces, depth + 1),
                 _ => {}
             }
         }
     }
     if html.tag() == "head" || html.tag() == "html" {
-        walk(html, path, read, &mut css, 0);
+        walk(html, path, read, &mut css, faces, 0);
     }
     css
 }
@@ -2762,14 +2881,31 @@ fn collect_css(html: &Element, path: &str, read: &dyn Fn(&str) -> Option<Vec<u8>
 fn layout_html(lay: &mut Layout<'_>, html: &Element, path: &str, read: &dyn Fn(&str) -> Option<Vec<u8>>, ua_css: &str) {
     let mut css = String::from(ua_css);
     css.push('\n');
-    css.push_str(&collect_css(html, path, read));
+    let mut faces = Vec::new();
+    css.push_str(&collect_css(html, path, read, &mut faces));
+    for f in faces {
+        if lay.fonts.own.iter().any(|o| o.0 == f.family && o.1 == f.bold && o.2 == f.italic) {
+            continue;
+        }
+        // The first of the files that is there and can be read.
+        let found = f.files.iter().find_map(|p| {
+            let d = match p.strip_prefix("data:").and_then(|d| d.split_once("base64,")) {
+                Some((_, b)) => crate::util::base64_decode(b),
+                None => read(p)?,
+            };
+            crate::render::font::FontProgram::from_file_bytes(crate::font::woff::unpack(&d).unwrap_or(d))
+        });
+        if let Some(p) = found {
+            lay.fonts.own.push((f.family, f.bold, f.italic, Arc::new(TextFont::new(Arc::new(p)))));
+        }
+    }
     let ch = Chapter { load: read, path: path.to_string(), css: Stylesheet::parse(&css) };
     let (body, anc): (&Element, Vec<&Element>) = match html.find("body") {
         Some(b) if html.tag() == "html" => (b, vec![html]),
         Some(b) => (b, Vec::new()),
         None => (html, Vec::new()),
     };
-    let inl = InlineStyle { font: FontKey { mono: false, bold: false, italic: false }, size: EM, color: [0, 0, 0], shift: 0.0, underline: false, link: None };
+    let inl = InlineStyle { font: FontKey { family: SERIF, bold: false, italic: false }, size: EM, color: [0, 0, 0], shift: 0.0, underline: false, link: None };
     let blk = BlockStyle { align: Align::Left, text_indent: 0.0, pre: false, line_height: 1.25, list_style: None, bx: BoxStyle::default() };
     let (inl, blk, _) = ch.styles(body, &anc, &inl, &blk, None, None);
     let ob = lay.open_box(&blk.bx);
@@ -2784,6 +2920,7 @@ fn layout_html(lay: &mut Layout<'_>, html: &Element, path: &str, read: &dyn Fn(&
 }
 
 pub struct EpubDocument {
+    paper: Paper,
     pages: Vec<Page>,
     fonts: std::sync::Mutex<Fonts>,
     pub title: String,
@@ -2806,8 +2943,70 @@ impl HtmlDocument {
             std::fs::read(d.join(p)).ok()
         };
         let title = html.find("title").map(|t| t.text().trim().to_string()).unwrap_or_default();
-        Ok(reflow("HTML", title, |lay| layout_html(lay, &html, "index.html", &read, "")))
+        // What is said for printing counts.
+        super::css::PRINT.set(true);
+        let css = collect_css(&html, "index.html", &read, &mut Vec::new());
+        let doc = reflow("HTML", title, page_of(&Stylesheet::parse(&css).page), |lay| layout_html(lay, &html, "index.html", &read, ""));
+        super::css::PRINT.set(false);
+        Ok(doc)
     }
+}
+
+/// The paper that `@page` rules ask for.
+fn page_of(decls: &[(String, String)]) -> Paper {
+    let mut p = SHEET;
+    for (k, v) in decls {
+        let v = v.trim().to_ascii_lowercase();
+        let len = |t: &str, of: f32| css_abs(t, EM, of).filter(|l| l.is_finite() && *l >= 0.0);
+        match k.as_str() {
+            "size" => {
+                let mut sides = Vec::new();
+                let mut turn = None;
+                for t in v.split_whitespace() {
+                    let named = match t {
+                        "a3" => Some((841.89, 1190.55)),
+                        "a4" => Some((595.28, 841.89)),
+                        "a5" => Some((419.53, 595.28)),
+                        "b4" => Some((708.66, 1000.63)),
+                        "b5" => Some((498.9, 708.66)),
+                        "letter" => Some((612.0, 792.0)),
+                        "legal" => Some((612.0, 1008.0)),
+                        "ledger" | "tabloid" => Some((792.0, 1224.0)),
+                        _ => None,
+                    };
+                    match (named, t) {
+                        (Some(s), _) => (p.w, p.h) = s,
+                        (_, "landscape") => turn = Some(true),
+                        (_, "portrait") => turn = Some(false),
+                        _ => sides.extend(len(t, 0.0).filter(|l| *l > 10.0)),
+                    }
+                }
+                if let Some(w) = sides.first() {
+                    (p.w, p.h) = (*w, *sides.last().unwrap_or(w));
+                }
+                if turn.is_some_and(|wide| wide != (p.w > p.h)) {
+                    (p.w, p.h) = (p.h, p.w);
+                }
+            }
+            "margin" => {
+                let list: Vec<f32> = v.split_whitespace().filter_map(|t| len(t, p.w)).collect();
+                if let Some(m) = four(&list) {
+                    p.margin = m;
+                }
+            }
+            "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
+                let i = ["margin-top", "margin-right", "margin-bottom", "margin-left"].iter().position(|n| n == k).unwrap_or(0);
+                p.margin[i] = len(&v, p.w).unwrap_or(p.margin[i]);
+            }
+            _ => {}
+        }
+    }
+    (p.w, p.h) = (p.w.clamp(30.0, 14_400.0), p.h.clamp(30.0, 14_400.0));
+    // Some room for the text remains.
+    if p.margin[1] + p.margin[3] > p.w - 20.0 || p.margin[0] + p.margin[2] > p.h - 20.0 {
+        p.margin = [0.0; 4];
+    }
+    p
 }
 
 /// FictionBook 2 documents.
@@ -2840,7 +3039,7 @@ impl Fb2Document {
         let html = fb2_to_html(&root);
         let title = root.find("book-title").map(|t| t.text().trim().to_string()).unwrap_or_default();
         let read = |_: &str| -> Option<Vec<u8>> { None };
-        Ok(reflow("FB2", title, |lay| layout_html(lay, &html, "book.fb2", &read, FB2_CSS)))
+        Ok(reflow("FB2", title, BOOK, |lay| layout_html(lay, &html, "book.fb2", &read, FB2_CSS)))
     }
 }
 
@@ -2924,17 +3123,18 @@ fn fb2_to_html(root: &Element) -> Element {
 }
 
 /// Lays out a reflowable document with `f` and wraps its pages.
-fn reflow(kind: &'static str, title: String, f: impl FnOnce(&mut Layout<'_>)) -> EpubDocument {
+fn reflow(kind: &'static str, title: String, on: Paper, f: impl FnOnce(&mut Layout<'_>)) -> EpubDocument {
+    PAPER.set(on);
     let mut fonts = Fonts::new();
     let mut pages = {
-        let mut lay = Layout::new(&mut fonts, MARGIN, PAGE_W - MARGIN, true);
+        let mut lay = Layout::new(&mut fonts, paper().margin[3], page_w() - paper().margin[1], true);
         f(&mut lay);
         std::mem::take(&mut lay.pages)
     };
     if pages.is_empty() {
         pages.push(Page::default());
     }
-    EpubDocument { pages, fonts: std::sync::Mutex::new(fonts), title, author: String::new(), kind, places: Default::default() }
+    EpubDocument { paper: on, pages, fonts: std::sync::Mutex::new(fonts), title, author: String::new(), kind, places: Default::default() }
 }
 
 impl EpubDocument {
@@ -2943,6 +3143,7 @@ impl EpubDocument {
     }
 
     fn load(zip: Zip) -> Result<EpubDocument> {
+        PAPER.set(BOOK);
         let container = zip.read_name("META-INF/container.xml").and_then(|d| xml::parse(&xml::decode_text(&d)));
         let opf_path = container
             .as_ref()
@@ -2966,7 +3167,7 @@ impl EpubDocument {
             return Err(Error::Syntax("EPUB has an empty spine".into()));
         }
         let mut fonts = Fonts::new();
-        let mut lay = Layout::new(&mut fonts, MARGIN, PAGE_W - MARGIN, true);
+        let mut lay = Layout::new(&mut fonts, paper().margin[3], page_w() - paper().margin[1], true);
         let mut first_chapter = true;
         let read = |p: &str| zip.read_name(p);
         for path in spine.iter() {
@@ -2983,7 +3184,7 @@ impl EpubDocument {
             pages.push(Page::default());
         }
         let author = opf.find("creator").map(|t| t.text()).unwrap_or_default();
-        Ok(EpubDocument { pages, fonts: std::sync::Mutex::new(fonts), title, author, kind: "EPUB", places: Default::default() })
+        Ok(EpubDocument { paper: BOOK, pages, fonts: std::sync::Mutex::new(fonts), title, author, kind: "EPUB", places: Default::default() })
     }
 }
 
@@ -2995,7 +3196,7 @@ impl PagedDocument for EpubDocument {
         self.pages.len()
     }
     fn page_size(&self, _: usize) -> (f32, f32) {
-        (PAGE_W, PAGE_H)
+        (self.paper.w, self.paper.h)
     }
     fn run_page(&self, i: usize, dev: &mut dyn Device, ctm: &Matrix) {
         let Some(p) = self.pages.get(i) else { return };
@@ -3079,6 +3280,9 @@ impl PagedDocument for EpubDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PAGE_W: f32 = BOOK.w;
+    const MARGIN: f32 = BOOK.margin[0];
 
     /// A minimal stored (uncompressed) ZIP archive.
     fn zip(files: &[(&str, &str)]) -> Vec<u8> {
@@ -3226,7 +3430,7 @@ mod tests {
             "<div class=\"row\"><div class=\"a\">A</div><div class=\"b\">B</div></div><div class=\"sb\"><span>L</span><span>R</span></div>",
             ".row { display: flex } .a { flex: 1; background: #ff0000 } .b { width: 50px; background: #00ff00 } .sb { display: flex; justify-content: space-between }",
         );
-        let content = PAGE_W - 2.0 * MARGIN;
+        let content = (page_w() - paper().margin[1] - paper().margin[3]);
         let a = rects(&d, [255, 0, 0])[0];
         let b = rects(&d, [0, 255, 0])[0];
         assert!((a.2 + b.2 - content).abs() < 0.1 && (b.2 - 37.5).abs() < 0.1, "{a:?} {b:?}");

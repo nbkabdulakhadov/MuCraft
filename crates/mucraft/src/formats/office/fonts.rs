@@ -361,6 +361,12 @@ fn pick(files: &[(&str, Suffixes)], (bold, italic): Style) -> Option<Found> {
     None
 }
 
+/// The program of a family that is installed, or of one with its metrics.
+pub fn installed_program(family: &str, bold: bool, italic: bool) -> Option<Arc<FontProgram>> {
+    let f = Fonts::installed(&normal(family), (bold, italic))?;
+    program(&f.path, f.index)
+}
+
 impl Fonts {
     pub fn new() -> Fonts {
         Fonts::default()
