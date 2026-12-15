@@ -520,12 +520,15 @@ impl PagedDocument for OfficeDocument {
     }
 
     fn page_text(&self, i: usize) -> String {
-        let mut t = TextOut { res: &self.res, out: String::new(), last: None };
-        if let Some(p) = self.pages.get(i) {
-            t.add(&p.items, &Matrix::default());
-        }
-        t.finish()
+        self.pages.get(i).map(|p| text_of(&p.items, &self.res)).unwrap_or_default()
     }
+}
+
+/// The text of a page.
+pub fn text_of(items: &[Draw], res: &Resources) -> String {
+    let mut t = TextOut { res, out: String::new(), last: None };
+    t.add(items, &Matrix::default());
+    t.finish()
 }
 
 /// Text of a page in drawing order, with line breaks where the baseline

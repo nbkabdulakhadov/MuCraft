@@ -1203,6 +1203,7 @@ impl<'a> Doc<'a> {
         let (fill, pen) = drawing::paint(sp, &style, &c, part.rels);
         let geo = Geometry::parse(sp, x.w, x.h).unwrap_or_else(|| Geometry::Preset("rect".into(), Vec::new()));
         let (draws, text) = geo.draws(x.w, x.h, fill.as_ref(), pen.as_ref());
+        let text = x.text_area(text);
         out.push(Draw::group(x.matrix(), draws));
         let Some(content) = g.at(&["txbx", "txbxContent"]) else { return };
         let body = g.child("bodyPr");

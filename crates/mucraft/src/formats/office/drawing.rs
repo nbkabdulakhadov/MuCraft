@@ -68,6 +68,15 @@ impl Theme {
         f.child(script)?.attr("typeface").filter(|t| !t.is_empty())
     }
 
+    /// A background of the format scheme, by its number (from 1001).
+    pub fn background(&self, idx: usize, c: &Colors, rels: &Rels) -> Option<Fill> {
+        let e = if idx > 1000 { self.format("bgFillStyleLst", idx - 1000) } else { self.format("fillStyleLst", idx) };
+        match e {
+            Some(e) => fill(e, c, rels)?,
+            None => c.placeholder.map(|(rgb, a)| Fill::Solid(rgb, a)),
+        }
+    }
+
     /// Entry `idx` of one of the format scheme's lists (from 1).
     fn format(&self, list: &str, idx: usize) -> Option<El<'_>> {
         self.elements("fmtScheme")?.child(list)?.elements().nth(idx.checked_sub(1)?)
@@ -171,6 +180,19 @@ pub fn color(e: El, c: &Colors) -> Option<Rgba> {
         }
     }
     Some((v.map(|x| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8), alpha.clamp(0.0, 1.0)))
+}
+
+/// A colour mixed with white, keeping this share of its light.
+pub fn tinted(c: [u8; 3], k: f32) -> [u8; 3] {
+    c.map(|v| (to_gamma(to_linear(v as f32 / 255.0) * k + 1.0 - k) * 255.0 + 0.5) as u8)
+}
+
+/// A colour with its lightness raised (or, below 0, lowered) by a share of
+/// what is left, as spreadsheets tint theirs.
+pub fn lighter(c: [u8; 3], t: f32) -> [u8; 3] {
+    let mut h = to_hsl(c.map(|v| v as f32 / 255.0));
+    h[2] = if t < 0.0 { h[2] * (1.0 + t) } else { h[2] * (1.0 - t) + t };
+    from_hsl(h)
 }
 
 fn to_linear(v: f32) -> f32 {
@@ -405,6 +427,12 @@ impl Xfrm {
         let (cx, cy) = (self.w / 2.0, self.h / 2.0);
         let rot = self.rot + if self.flip.1 { 180.0 } else { 0.0 };
         Matrix::translate(-cx, -cy).concat(&Matrix::rotate(rot)).concat(&Matrix::translate(self.x + cx, self.y + cy))
+    }
+
+    /// The part of the box for text, for use with [`text_matrix`](Self::text_matrix):
+    /// on the other side in a mirrored shape.
+    pub fn text_area(&self, a: [f32; 4]) -> [f32; 4] {
+        if self.flip.0 != self.flip.1 { [self.w - a[2], a[1], self.w - a[0], a[3]] } else { a }
     }
 
     /// For a group: maps its children's space to where it is.

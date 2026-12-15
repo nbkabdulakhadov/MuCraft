@@ -1,6 +1,7 @@
-//! Office documents (ECMA-376): Word, laid out on pages as Word does.
+//! Office documents (ECMA-376): Word documents and presentations, laid out on the pages they are printed on.
 
 mod bidi;
+mod body;
 mod chart;
 mod docx;
 mod dom;
@@ -10,6 +11,7 @@ mod flow;
 mod fonts;
 mod math;
 mod metafile;
+mod numfmt;
 mod package;
 mod preset;
 mod props;
@@ -32,6 +34,7 @@ pub fn open(z: Zip) -> Result<Box<dyn PagedDocument>> {
     let root = p.xml(&main).map(|d| d.root().name().to_string()).unwrap_or_default();
     match root.as_str() {
         "document" => Ok(Box::new(docx::open(p, &main)?)),
+        "presentation" => Ok(Box::new(slides::open(p, &main)?)),
         _ => Err(Error::Unsupported("this kind of Office document".into())),
     }
 }
@@ -187,6 +190,51 @@ mod tests {
         let square = shape.replace("wrapNone", "wrapSquare").replace("relativeFrom='page'><wp:posOffset>127000", "relativeFrom='column'><wp:posOffset>0").replace("relativeFrom='page'><wp:align>bottom</wp:align>", "relativeFrom='paragraph'><wp:posOffset>0</wp:posOffset>");
         let d = docx(&format!("<w:p>{square}<w:r><w:t>text</w:t></w:r></w:p>{}{}{PAGE}", p("more"), p("under")), &[]);
         assert_eq!((find(&d, 0, "text").0, find(&d, 0, "under").0), (150.0, 50.0));
+    }
+
+    /// Opens a presentation with one slide, its layout and its master.
+    fn pptx(slide: &str, layout: &str, master: &str) -> OfficeDocument {
+        let sheet = |n: &str, body: &str| format!("<p:{n}><p:cSld><p:spTree>{body}</p:spTree></p:cSld></p:{n}>");
+        let rel = |kind: &str, target: &str| format!("<Relationships><Relationship Id='r1' Type='{REL}/{kind}' Target='{target}'/></Relationships>");
+        let files = [
+            ("ppt/presentation.xml", "<p:presentation><p:sldIdLst><p:sldId id='256' r:id='r1'/></p:sldIdLst><p:sldSz cx='5080000' cy='2540000'/></p:presentation>".to_string()),
+            ("ppt/_rels/presentation.xml.rels", rel("slide", "slides/s1.xml")),
+            ("ppt/slides/s1.xml", sheet("sld", slide)),
+            ("ppt/slides/_rels/s1.xml.rels", rel("slideLayout", "../l1.xml")),
+            ("ppt/l1.xml", sheet("sldLayout", layout)),
+            ("ppt/_rels/l1.xml.rels", rel("slideMaster", "m1.xml")),
+            ("ppt/m1.xml", sheet("sldMaster", master).replace("</p:sldMaster>", "<p:txStyles><p:titleStyle><a:lvl1pPr algn='r'><a:defRPr sz='2000'/></a:lvl1pPr></p:titleStyle></p:txStyles></p:sldMaster>")),
+        ];
+        let files: Vec<(&str, &str)> = files.iter().map(|f| (f.0, f.1.as_str())).collect();
+        slides::open(package::Package::new(zip(&files)), "ppt/presentation.xml").unwrap()
+    }
+
+    #[test]
+    fn slides_inherit_place_and_style() {
+        let title = |pr: &str, text: &str| format!("<p:sp><p:nvSpPr><p:cNvPr id='2'/><p:nvPr><p:ph type='title'/></p:nvPr></p:nvSpPr><p:spPr>{pr}</p:spPr><p:txBody><a:bodyPr lIns='0' tIns='0' rIns='0'/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>");
+        let place = "<a:xfrm><a:off x='1270000' y='635000'/><a:ext cx='2540000' cy='635000'/></a:xfrm>";
+        let plain = "<p:sp><p:nvSpPr><p:cNvPr id='9'/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x='0' y='0'/><a:ext cx='1270000' cy='254000'/></a:xfrm></p:spPr><p:txBody><a:bodyPr lIns='0' tIns='0'/><a:p><a:r><a:t>logo</a:t></a:r></a:p></p:txBody></p:sp>";
+        let d = pptx(&title("", "Hello"), &title(place, "Click to add"), plain);
+        assert_eq!(d.pages[0].size, (400.0, 200.0));
+        let t = d.page_text(0);
+        assert!(t.contains("Hello") && t.contains("logo") && !t.contains("Click"), "{t}");
+        // Right-aligned in the layout's box, in the master's size.
+        let (x, y) = find(&d, 0, "Hello");
+        assert!(x > 240.0 && x < 270.0 && y > 60.0 && y < 75.0, "{x} {y}");
+        assert_eq!(find(&d, 0, "logo").0, 0.0);
+    }
+
+    #[test]
+    fn slide_tables_and_bullets() {
+        let cell = |t: &str| format!("<a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>{t}</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>");
+        let table = format!("<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id='4'/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x='127000' y='127000'/><a:ext cx='2540000' cy='508000'/></p:xfrm><a:graphic><a:graphicData><a:tbl><a:tblPr/><a:tblGrid><a:gridCol w='1270000'/><a:gridCol w='1270000'/></a:tblGrid><a:tr h='254000'>{}{}</a:tr><a:tr h='254000'>{}{}</a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>", cell("a"), cell("b"), cell("c"), cell("d"));
+        let item = |t: &str| format!("<a:p><a:pPr marL='254000' indent='-254000'><a:buAutoNum type='romanLcParenR'/></a:pPr><a:r><a:t>{t}</a:t></a:r></a:p>");
+        let list = format!("<p:sp><p:nvSpPr><p:cNvPr id='5'/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x='0' y='1270000'/><a:ext cx='2540000' cy='1270000'/></a:xfrm></p:spPr><p:txBody><a:bodyPr lIns='0'/>{}{}</p:txBody></p:sp>", item("one"), item("two"));
+        let d = pptx(&format!("{table}{list}"), "", "");
+        let (a, b, c) = (find(&d, 0, "a"), find(&d, 0, "b"), find(&d, 0, "c"));
+        assert!((b.0 - a.0 - 100.0).abs() < 0.01 && a.1 == b.1 && c.1 > a.1 + 19.0);
+        assert_eq!(find(&d, 0, "two").0, 20.0);
+        assert!(d.page_text(0).contains("ii)"));
     }
 
     #[test]
