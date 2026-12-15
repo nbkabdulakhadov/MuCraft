@@ -1,6 +1,7 @@
 //! Drawings in formats other than the Windows metafiles, each read into a
 //! list of drawings in points with y down.
 
+mod cgm;
 mod dxf;
 mod pict;
 mod svm;
@@ -44,6 +45,9 @@ pub fn read(d: &[u8], ext: &str, fonts: &Fonts) -> Option<(&'static str, Pages)>
     }
     if let Some(p) = svm::read(d, fonts) {
         return Some(("SVM", vec![p]));
+    }
+    if let Some(p) = cgm::read(d, ext, fonts) {
+        return Some(("CGM", p));
     }
     if let Some(p) = dxf::read(d, fonts) {
         return Some(("DXF", p));
