@@ -4,7 +4,7 @@
 
 use super::draw::{draw_line, Draw, Pen};
 use super::props::{Border, BorderKind};
-use super::text::{Line, LineStyle, Shaped};
+use super::text::{Line, LineStyle, Shaped, Spot};
 use crate::geom::{Matrix, Rect};
 use crate::raster::path::Path;
 use std::sync::Arc;
@@ -30,6 +30,8 @@ pub struct Para {
     pub anchors: Vec<Arc<Anchor>>,
     /// Marks of note references, with the notes' numbers.
     pub notes: Vec<(u32, usize)>,
+    /// Marks of places.
+    pub spots: Vec<(u32, Spot)>,
     /// A break right after it, and whether it goes on after such a break.
     pub then: Option<Break>,
     pub continued: bool,
@@ -717,6 +719,9 @@ impl<'a> Filler<'a> {
             if let Some(b) = p.borders[1] {
                 draw_border(&mut draws, &b, x1, r.y0, x1, r.y1);
             }
+        }
+        for (_, s) in p.spots.iter().filter(|(k, _)| l.marks.contains(k)) {
+            draws.push(Draw::Spot { y: y0, spot: s.clone() });
         }
         draw_line(&mut draws, l.clone(), dx, y0);
         self.parts.push(Part { top: y0, bottom: y1, draws });

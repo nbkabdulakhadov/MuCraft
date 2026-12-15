@@ -20,6 +20,7 @@ pub mod font;
 pub mod formats;
 pub mod geom;
 pub mod js;
+pub mod output;
 pub mod pdf;
 pub mod raster;
 pub mod render;

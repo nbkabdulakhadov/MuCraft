@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! mucraft info  FILE [-p PASSWORD]
-//! mucraft draw  [-r DPI] [-o OUT] [-F png|ppm|pam|txt] [-A] [--[no-]overprint] [-T THREADS] [-p PASSWORD] FILE [PAGES]
+//! mucraft draw  [-r DPI] [-o OUT] [-F png|ppm|pam|txt|pdf] [-A] [--[no-]overprint] [-T THREADS] [-p PASSWORD] FILE [PAGES]
 //! mucraft text  [-p PASSWORD] FILE [PAGES]
 //! mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]
 //! ```
@@ -23,8 +23,8 @@ static ALLOC: alloc::Alloc = alloc::Alloc;
 fn usage() -> ! {
     eprintln!(
         "MuCraft {} — fast MIT-licensed PDF/XPS/EPUB/SVG/CBZ toolkit\n\n\
-usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft draw  [-r DPI] [-o OUT] [-F png|ppm|pam|txt] [-A] [--[no-]overprint] [-T THREADS] [-p PASSWORD] FILE [PAGES]\n  \
-mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n  \
+usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft draw  [-r DPI] [-o OUT] [-F png|ppm|pam|txt|pdf] [-A] [--[no-]overprint] [-T THREADS] [-p PASSWORD] FILE [PAGES]\n  \
+mucraft convert [-o OUT.pdf] [-T THREADS] [-p PASSWORD] FILE [PAGES]   (a document of any kind as a PDF file)\n  mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n  \
 mucraft clean [-d] [-z] [-O] [-L] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -d decompress, -z compress, -O object streams,\n                -L linearize; drops encryption)\n  \
 mucraft merge [-z] [-O] [-L] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft form  FILE                 (list form fields)\n  \
 mucraft fill  [-g [-z]] [-p PASSWORD] IN OUT NAME=VALUE ...  (incremental update; -g rewrites the file)\n  mucraft verify [-t CA.pem]... [-T] [-o] FILE   (signatures, time stamps, trust, revocation; -T: no system CAs, -o: online revocation)\n  \
@@ -300,16 +300,44 @@ fn render_pages(pages: &[usize], threads: usize, render: &(dyn Fn(usize, Vec<u8>
     });
 }
 
+/// Writes a document of any kind as a PDF file.
+fn cmd_convert(a: &Args) {
+    let doc = open_other(&a.file).unwrap_or_else(|| mucraft::AnyDocument::Pdf(open(a)));
+    let pages = parse_pages(a.pages.as_deref(), doc.page_count());
+    let name = a.out.clone().unwrap_or_else(|| format!("{}.pdf", a.file.rsplit_once('.').filter(|(_, e)| !e.contains('/')).map_or(a.file.as_str(), |(b, _)| b)));
+    if std::fs::canonicalize(&name).is_ok_and(|o| std::fs::canonicalize(&a.file).is_ok_and(|i| i == o)) {
+        eprintln!("error: {name} is the file to convert; name another one with -o");
+        exit(1)
+    }
+    let t = Instant::now();
+    let r = std::fs::File::create(&name).map_err(mucraft::Error::from).and_then(|f| {
+        let mut f = std::io::BufWriter::with_capacity(1 << 18, f);
+        mucraft::output::write_pdf(&doc, &pages, &mut f)?;
+        Ok(f.flush()?)
+    });
+    if let Err(e) = r {
+        eprintln!("error: writing {name}: {e}");
+        let _ = std::fs::remove_file(&name);
+        exit(1)
+    }
+    eprintln!("{name}: {} page(s) in {:.1} ms", pages.len(), t.elapsed().as_secs_f64() * 1000.0);
+}
+
 fn cmd_draw(a: &Args) {
+    let fmt = a.format.clone().unwrap_or_else(|| a.out.as_deref().and_then(|o| o.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase())).unwrap_or_else(|| "png".into()));
+    match fmt.as_str() {
+        "pdf" => return cmd_convert(a),
+        "png" | "ppm" | "pam" | "txt" | "text" => {}
+        _ => {
+            eprintln!("error: unknown output format '{fmt}' (png, ppm, pam, txt or pdf)");
+            exit(1)
+        }
+    }
     if let Some(d) = open_other(&a.file) {
-        let fmt = a.format.clone().unwrap_or_else(|| a.out.as_deref().and_then(|o| o.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase())).unwrap_or_else(|| "png".into()));
         return other_draw(a, &d, &fmt);
     }
     let doc = open(a);
     let pages = parse_pages(a.pages.as_deref(), doc.page_count());
-    let fmt = a.format.clone().unwrap_or_else(|| {
-        a.out.as_deref().and_then(|o| o.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase())).unwrap_or_else(|| "png".into())
-    });
     if fmt == "txt" || fmt == "text" {
         let mut out = String::new();
         for &p in &pages {
@@ -895,6 +923,7 @@ fn main() {
     match cmd {
         "info" => cmd_info(&a),
         "draw" => cmd_draw(&a),
+        "convert" => cmd_convert(&a),
         "text" => cmd_text(&a),
         "bench" => cmd_bench(&a),
         _ => usage(),

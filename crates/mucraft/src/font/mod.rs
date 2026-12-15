@@ -8,4 +8,5 @@ pub mod glyphlist;
 pub mod outline;
 pub mod sfnt;
 pub mod std_strings;
+pub mod subset;
 pub mod type1;

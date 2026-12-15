@@ -8,10 +8,10 @@ use super::draw::{Draw, Fill, OfficeDocument, Page, Pen, Resources};
 use super::drawing::{self, color_in, emu, Colors, Geometry, Rgba, ShapeStyle, Theme, Xfrm, EMU};
 use super::fonts::Fonts;
 use super::package::{Package, Rels};
-use super::text::Align;
+use super::text::{Align, Spot};
 use crate::codec::par_map;
 use crate::error::{Error, Result};
-use crate::geom::Matrix;
+use crate::geom::{Matrix, Rect};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -88,7 +88,11 @@ pub fn open(package: Package, main: &str) -> Result<OfficeDocument> {
         let other = [Some(*s), layout].into_iter().flatten().find_map(|s| s.dom.root().at(&["clrMapOvr", "overrideClrMapping"])).map(super::docx::color_map);
         let colors = Colors { theme: master.map_or(&no_theme, |m| &m.theme), map: other.as_ref().or(master.map(|m| &m.map)), placeholder: None };
         let slide = Slide { deck: &deck, number: *number, colors, layout, master: master.map(|m| &m.sheet) };
-        Page { size, items: slide.draw(s, size) }
+        // Links lead to slides by the names of their parts.
+        let mut items = vec![Draw::Spot { y: 0.0, spot: Spot::Name(parts[*number - 1].clone()) }];
+        items.extend(slide.title(s).map(|t| Draw::Spot { y: 0.0, spot: Spot::Heading(1, t) }));
+        items.extend(slide.draw(s, size));
+        Page { size, items }
     });
     drop(shown);
     drop(deck);
@@ -96,7 +100,7 @@ pub fn open(package: Package, main: &str) -> Result<OfficeDocument> {
     if pages.is_empty() {
         return Err(Error::Syntax("presentation without slides".into()));
     }
-    Ok(OfficeDocument { kind: "PPTX", pages, res: Resources::new(package, fonts) })
+    Ok(OfficeDocument::new("PPTX", pages, Resources::new(package, fonts)))
 }
 
 /// What a placeholder is: its kind and number.
@@ -134,6 +138,23 @@ fn parent_of<'a>(sheet: &'a Sheet, h: Holder, by_kind: bool) -> Option<El<'a>> {
 }
 
 impl<'a> Slide<'a> {
+    /// The text of the title on a slide.
+    fn title(&self, s: &'a Sheet) -> Option<Arc<str>> {
+        let e = s.tree()?.elements().find(|e| holder(*e).is_some_and(|h| matches!(h.kind, "title" | "ctrTitle")))?;
+        let mut t = String::new();
+        for p in e.child("txBody")?.elements().filter(|p| p.name() == "p") {
+            t.push(' ');
+            for r in p.elements() {
+                match r.child("t") {
+                    Some(x) => x.push_text(&mut t),
+                    None => t.push(' '),
+                }
+            }
+        }
+        let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!t.is_empty()).then(|| t.into())
+    }
+
     fn draw(&self, s: &'a Sheet, size: (f32, f32)) -> Vec<Draw> {
         let mut out = Vec::new();
         let sheets = [Some(s), self.layout, self.master];
@@ -179,6 +200,11 @@ impl<'a> Slide<'a> {
             let hidden = e.elements().next().and_then(|n| n.child("cNvPr")).is_some_and(|c| c.flag("hidden") == Some(true));
             if hidden || !own && holder(e).is_some() {
                 continue;
+            }
+            if let Some(l) = e.elements().next().and_then(|n| n.at(&["cNvPr", "hlinkClick"])).and_then(|l| super::body::link(l, rels)) {
+                if let Some(x) = self.place(e) {
+                    out.push(Draw::group(x.matrix(), vec![Draw::Area { r: Rect::new(0.0, 0.0, x.w, x.h), link: l }]));
+                }
             }
             match e.name() {
                 "sp" | "cxnSp" => self.shape(e, rels, out),

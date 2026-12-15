@@ -63,6 +63,9 @@ The library has **no dependencies** beyond `std`.
 - XPS (OpenXPS/MS XPS): package and fixed-document structure, Canvas/Path/Glyphs, the abbreviated geometry syntax and PathGeometry (including arcs), solid/linear/radial/image and visual brushes (Viewbox to Viewport, TileMode None/Tile/FlipX/FlipY/FlipXY, brush transforms and opacity; images in JPEG, PNG, TIFF or HD Photo; visuals from resources or inline), transforms, clips, opacity, static resources (local and remote dictionaries), embedded and obfuscated fonts, italic simulation, text extraction.
 - Images as documents: JPEG, PNG (all colour types, bit depths, Adam7, transparency), TIFF (none/LZW/Deflate/PackBits/CCITT/JPEG, strips and tiles), JPEG 2000, JPEG XR, JBIG2, GIF (87a/89a: LZW, interlacing, transparency, animation frames composited with their disposal methods, one page per frame), BMP (OS/2 1.x/2.x and Windows V1–V5 headers; 1/2/4/8/16/24/32 bits; palettes, bit-field masks with alpha, RLE4/RLE8, embedded JPEG/PNG; bottom-up and top-down). Comic-book archives (CBZ/ZIP of images, natural page order). Own ZIP reader (stored/deflate, ZIP64).
 
+**Converting to PDF**
+- `convert` writes any document that can be opened as a PDF file. Text stays text: fonts are embedded with the glyphs in use (TrueType and CFF with their hinting, Type 1 as CFF) and a Unicode map, so it can be searched and copied. Paths, gradients, masks and transparency groups stay vectors. JPEG, JPEG 2000 and plain PNG files are kept byte for byte; other images are compressed without loss, black and white ones with one bit per pixel. Links, headings (as bookmarks), title and author are carried over. Pages are written on all cores, and the file is the same whatever their number.
+
 **Writing and editing**
 - PDF writer: copies objects from one or more documents with renumbering and garbage collection, writes a fresh unencrypted file, optionally decompressing (generic filters only; image codecs are kept) or Flate-compressing streams. `-O` packs the objects into compressed object streams with a cross-reference stream; `-L` writes a linearized file (fast web view: linearization dictionary, first-page cross-reference section, catalog and first page first, then the other pages, shared objects and the rest, with page offset, shared object and outline hint tables; checked with qpdf's `--check-linearization`).
 - `clean`: rewrite a file, optionally keeping only some pages; removes encryption.
@@ -98,6 +101,7 @@ mucraft info  file.pdf                      # version, metadata, encryption, pag
 mucraft draw  -r 150 -o page%d.png file.pdf 1-3,N
 mucraft draw  -F txt file.pdf               # text to stdout
 mucraft draw  -T 8 -r 300 -o p%d.png big.pdf   # on 8 threads (default: all cores)
+mucraft convert -o out.pdf letter.docx       # any document as PDF (default: letter.pdf)
 mucraft text  -p secret encrypted.pdf
 mucraft bench -r 150 -n 3 file.pdf          # rendering benchmark
 mucraft clean -z in.pdf out.pdf 1-10        # rewrite (compressed), first 10 pages
@@ -145,6 +149,7 @@ crates/mucraft/src/
   raster/   paths, scan converter, stroker, pixmaps and compositing/blend modes
   render/   colour spaces, functions, shadings, images, PDF fonts, interpreter, draw device
   text/     text extraction device and layout
+  output/   writing documents as PDF
 crates/mucraft-cli/   the `mucraft` tool
 tools/    mkpdf.py (feature test PDFs), compare.py (pixel comparison against a reference renderer), bench.py (speed against mutool)
 ```

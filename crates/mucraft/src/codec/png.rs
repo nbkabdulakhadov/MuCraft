@@ -22,28 +22,18 @@ const PART: usize = 1 << 19;
 /// image has more than one; the result does not depend on the core count.
 pub fn encode_png(width: u32, height: u32, channels: u8, pixels: &[u8], level: u8) -> Vec<u8> {
     let bpp = channels.clamp(1, 4) as usize;
-    let row_len = width as usize * bpp;
-    let rows = height as usize;
-    let per = PART.div_ceil(row_len + 1).max(1);
-    let starts: Vec<usize> = (0..rows.max(1)).step_by(per).collect();
-    let parts = par_map(&starts, |&y0| {
-        let y1 = (y0 + per).min(rows);
-        let mut filtered = Vec::with_capacity((row_len + 1) * (y1 - y0));
-        filter_rows(pixels, row_len, bpp, y0, y1, &mut filtered);
+    let parts = compress(width as usize, height as usize, bpp, pixels, level, &|out, start| {
         // An IDAT chunk: length, type, data, CRC.
-        let mut out = Vec::with_capacity(filtered.len() / 4 + 1024);
-        out.extend_from_slice(b"\0\0\0\0IDAT");
-        if y0 == 0 {
-            out.extend_from_slice(&zlib_header(level));
+        if start {
+            out.extend_from_slice(b"\0\0\0\0IDAT");
+        } else {
+            let len = out.len() as u32 - 8;
+            out[..4].copy_from_slice(&len.to_be_bytes());
+            let crc = crc32(&out[4..]);
+            out.extend_from_slice(&crc.to_be_bytes());
         }
-        let mut out = deflate_part(&filtered, level, out, y1 == rows);
-        let len = out.len() as u32 - 8;
-        out[..4].copy_from_slice(&len.to_be_bytes());
-        let crc = crc32(&out[4..]);
-        out.extend_from_slice(&crc.to_be_bytes());
-        (out, adler32(&filtered), filtered.len())
     });
-    let mut out = Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum::<usize>() + 128);
+    let mut out = Vec::with_capacity(parts.0.iter().map(|p| p.len()).sum::<usize>() + 128);
     out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
@@ -57,14 +47,42 @@ pub fn encode_png(width: u32, height: u32, channels: u8, pixels: &[u8], level: u
     });
     ihdr.extend_from_slice(&[0, 0, 0]);
     chunk(&mut out, b"IHDR", &ihdr);
-    let mut sum = 1;
-    for (data, adler, len) in &parts {
-        out.extend_from_slice(data);
-        sum = adler32_combine(sum, *adler, *len);
-    }
-    chunk(&mut out, b"IDAT", &sum.to_be_bytes());
+    parts.0.iter().for_each(|p| out.extend_from_slice(p));
+    chunk(&mut out, b"IDAT", &parts.1.to_be_bytes());
     chunk(&mut out, b"IEND", &[]);
     out
+}
+
+/// Pixels as the zlib stream of a PNG: rows with their filters, as PDF's
+/// FlateDecode reads them with a PNG predictor.
+pub fn flate_rows(width: usize, height: usize, bpp: usize, pixels: &[u8], level: u8) -> Vec<u8> {
+    let (parts, sum) = compress(width, height, bpp, pixels, level, &|_, _| {});
+    let mut out = parts.concat();
+    out.extend_from_slice(&sum.to_be_bytes());
+    out
+}
+
+/// The parts of the zlib stream of an image, without the checksum, which
+/// is returned beside them; `wrap` is called at the start and end of each.
+fn compress(width: usize, rows: usize, bpp: usize, pixels: &[u8], level: u8, wrap: &(dyn Fn(&mut Vec<u8>, bool) + Sync)) -> (Vec<Vec<u8>>, u32) {
+    let row_len = width * bpp;
+    let per = PART.div_ceil(row_len + 1).max(1);
+    let starts: Vec<usize> = (0..rows.max(1)).step_by(per).collect();
+    let parts = par_map(&starts, |&y0| {
+        let y1 = (y0 + per).min(rows);
+        let mut filtered = Vec::with_capacity((row_len + 1) * (y1 - y0));
+        filter_rows(pixels, row_len, bpp, y0, y1, &mut filtered);
+        let mut out = Vec::with_capacity(filtered.len() / 4 + 1024);
+        wrap(&mut out, true);
+        if y0 == 0 {
+            out.extend_from_slice(&zlib_header(level));
+        }
+        let mut out = deflate_part(&filtered, level, out, y1 == rows);
+        wrap(&mut out, false);
+        (out, adler32(&filtered), filtered.len())
+    });
+    let sum = parts.iter().fold(1, |s, p| adler32_combine(s, p.1, p.2));
+    (parts.into_iter().map(|p| p.0).collect(), sum)
 }
 
 /// Filters rows `y0..y1`, each with the filter whose output has the

@@ -26,6 +26,11 @@ use super::zip::Zip;
 use super::PagedDocument;
 use crate::error::{Error, Result};
 
+/// The letter that a joining form stands for, other characters as they are.
+pub(crate) fn plain_char(c: char) -> char {
+    bidi::unshaped(c).unwrap_or(c)
+}
+
 /// Whether a zip archive is an Office document.
 pub fn is_office(z: &Zip) -> bool {
     z.find("[Content_Types].xml").is_some() && (z.find("word/document.xml").is_some() || z.find("xl/workbook.xml").is_some() || z.find("ppt/presentation.xml").is_some() || z.find("_rels/.rels").is_some())

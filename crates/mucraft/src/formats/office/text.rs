@@ -48,6 +48,16 @@ pub struct CharStyle {
     pub spacing: f32,
     /// Horizontal scale.
     pub stretch: f32,
+    /// Where it leads: an address, or `#` and the name of a [`Spot`].
+    pub link: Option<Arc<str>>,
+}
+
+/// A place that links or the outline refer to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Spot {
+    Name(Arc<str>),
+    /// A heading of a level (from 1).
+    Heading(u8, Arc<str>),
 }
 
 impl CharStyle {
@@ -69,6 +79,7 @@ impl CharStyle {
             rise: 0.0,
             spacing: 0.0,
             stretch: 1.0,
+            link: None,
         }
     }
 }
@@ -155,7 +166,7 @@ pub struct Frag {
     pub style: Arc<CharStyle>,
     pub size: f32,
     /// Glyph and its offset from `x`.
-    pub glyphs: Vec<(u32, f32)>,
+    pub glyphs: Vec<(u32, f32, char)>,
     pub text: String,
 }
 
@@ -706,7 +717,7 @@ impl Shaped {
                     }
                     let f = line.frags.last_mut().unwrap();
                     if c.gid != 0 {
-                        f.glyphs.push((c.gid, pen - f.x));
+                        f.glyphs.push((c.gid, pen - f.x, c.c));
                     }
                     if c.c != '\u{200D}' {
                         f.text.push(c.c);
@@ -745,7 +756,7 @@ impl Shaped {
         // A line broken at a soft hyphen shows it.
         if let Some(c) = cells[..used].last().filter(|c| c.c == '\u{AD}' && !line.hard) {
             if let (Some(f), Some((g, _))) = (line.frags.last_mut(), self.faces[c.face as usize].glyph('-')) {
-                f.glyphs.push((g, f.width));
+                f.glyphs.push((g, f.width, '-'));
                 f.text.push('-');
             }
         }
@@ -758,12 +769,12 @@ impl Shaped {
         let at = x + w - line.x0;
         let leader = ls.tabs.iter().filter(|t| t.leader.is_some()).find(|t| t.at >= x - 0.5 && (t.at - at).abs() < 400.0 && t.at + 0.5 >= at).and_then(|t| t.leader);
         let mut frag = Frag { x, width: w, face: style.face.clone(), style: style.clone(), size: style.size, glyphs: Vec::new(), text: "\t".into() };
-        if let Some((g, a)) = leader.and_then(|l| style.face.glyph(l)) {
+        if let Some((l, (g, a))) = leader.and_then(|l| Some((l, style.face.glyph(l)?))) {
             let a = (a * style.size).max(0.5);
             // At multiples of their width, so that they line up.
             let mut p = (x / a).ceil() * a;
             while p + a <= x + w {
-                frag.glyphs.push((g, p - x));
+                frag.glyphs.push((g, p - x, l));
                 p += a;
             }
         }

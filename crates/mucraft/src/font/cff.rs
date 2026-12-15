@@ -13,6 +13,10 @@
 
 use std::sync::{Arc, OnceLock};
 
+#[path = "cff_subset.rs"]
+mod subset;
+pub(crate) use subset::cff_from_outlines;
+
 use super::outline::OutlineSink;
 use super::std_strings::{
     EXPERT_CHARSET, EXPERT_ENCODING_SIDS, EXPERT_SUBSET_CHARSET, ISO_ADOBE_LEN, NUM_STD_STRINGS,
@@ -281,6 +285,8 @@ fn parse_top_dict(d: &[u8]) -> TopDict {
 #[derive(Clone, Copy, Debug)]
 struct Private {
     subrs: Index,
+    /// Where the DICT is in the font data.
+    dict: (usize, usize),
     bias: i32,
     default_width: f32,
     nominal_width: f32,
@@ -291,7 +297,7 @@ struct Private {
 
 impl Default for Private {
     fn default() -> Self {
-        Private { subrs: Index::default(), bias: 107, default_width: 0.0, nominal_width: 0.0, xform: None }
+        Private { subrs: Index::default(), dict: (0, 0), bias: 107, default_width: 0.0, nominal_width: 0.0, xform: None }
     }
 }
 
@@ -302,6 +308,7 @@ fn parse_private(d: &[u8], size_off: Option<(usize, usize)>) -> Private {
         return p;
     }
     let end = off.saturating_add(size).min(d.len());
+    p.dict = (off, end);
     let mut subrs_off = None;
     parse_dict(&d[off..end], |op, a| match op {
         19 => subrs_off = last_off(a),
@@ -863,6 +870,8 @@ struct T2<'a, 's> {
     trans: [f32; 32],
     budget: u32,
     seed: u32,
+    /// Notes what the glyph uses, for subsetting.
+    uses: Option<&'s mut subset::Uses>,
 }
 
 impl<'a, 's> T2<'a, 's> {
@@ -890,6 +899,7 @@ impl<'a, 's> T2<'a, 's> {
             trans: [0.0; 32],
             budget: OP_BUDGET,
             seed: 0x2545_f491,
+            uses: None,
         }
     }
 
@@ -1152,6 +1162,9 @@ impl<'a, 's> T2<'a, 's> {
                         return Err(Bad);
                     }
                     let subr = index.get(&font.data, idx as u32).ok_or(Bad)?;
+                    if let Some(u) = &mut self.uses {
+                        u.subr(b0 == 10, idx as u32);
+                    }
                     if let Flow::End = self.run(subr, depth + 1)? {
                         return Ok(Flow::End);
                     }
@@ -1161,6 +1174,11 @@ impl<'a, 's> T2<'a, 's> {
                 // endchar
                 14 => {
                     let b = self.width_arg(self.sp == 1 || self.sp == 5);
+                    if self.sp >= b + 4 {
+                        if let Some(u) = &mut self.uses {
+                            u.seac = true;
+                        }
+                    }
                     if !self.width_only && self.sp >= b + 4 && self.seac_ok {
                         let a = [self.stack[b], self.stack[b + 1], self.stack[b + 2], self.stack[b + 3]];
                         self.seac(a)?;

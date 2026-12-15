@@ -7,7 +7,7 @@ use super::flow::{self, Anchor, Block, Break, Cell, Flow, Para, Place, Rel, Row,
 use super::fonts::{Fonts, Hint};
 use super::package::{Package, Rels};
 use super::props::{border, measure, number, twips, Border, Counters, Lists, ParaProps, RunProps, Styles, VertAlign, TWIP};
-use super::text::{Caps, CharStyle, LineStyle, Piece, Shaped};
+use super::text::{Caps, CharStyle, LineStyle, Piece, Shaped, Spot};
 use crate::codec::par_map;
 use crate::error::{Error, Result};
 use crate::geom::{Matrix, Rect};
@@ -194,7 +194,7 @@ pub fn open(package: Package, main: &str) -> Result<OfficeDocument> {
         .collect();
     drop(parts);
     drop(doc);
-    Ok(OfficeDocument { kind: "DOCX", pages, res: Resources::new(package, fonts) })
+    Ok(OfficeDocument::new("DOCX", pages, Resources::new(package, fonts)))
 }
 
 fn plain_row(f: &Flow, w: f32) -> Row {
@@ -532,7 +532,10 @@ struct Runs {
     pieces: Vec<Piece>,
     anchors: Vec<Arc<Anchor>>,
     notes: Vec<(u32, usize)>,
+    spots: Vec<(u32, Spot)>,
     marks: u32,
+    /// Where the text of open HYPERLINK fields starts, and its address.
+    links: Vec<(usize, usize, Arc<str>)>,
     /// Nested fields: their codes while those are read, `None` in results;
     /// and whether the result is replaced.
     fields: Vec<(Option<String>, bool)>,
@@ -540,7 +543,49 @@ struct Runs {
     done: Vec<(Vec<Piece>, Vec<Arc<Anchor>>, Vec<(u32, usize)>, Break)>,
 }
 
+/// The address in the code of a HYPERLINK field.
+fn link_in(code: &str) -> Option<Arc<str>> {
+    let rest = code.trim_start();
+    let rest = rest.get(..9).filter(|w| w.eq_ignore_ascii_case("HYPERLINK")).map(|_| &rest[9..])?;
+    let (mut url, mut place) = (String::new(), None);
+    let mut it = rest.split('"');
+    // Outside quotation marks, then within them, in turn.
+    while let Some(out) = it.next() {
+        let quoted = it.next();
+        let switch = out.trim().rsplit(char::is_whitespace).next().unwrap_or("");
+        match (quoted, switch) {
+            (Some(q), "\\l") => place = Some(q),
+            (Some(q), "") if url.is_empty() => url = q.replace("\\\\", "\\"),
+            (None, _) if url.is_empty() && place.is_none() => url = out.split_whitespace().next().filter(|w| !w.starts_with('\\')).unwrap_or("").to_string(),
+            _ => {}
+        }
+    }
+    if let Some(p) = place {
+        url = format!("{url}#{p}");
+    }
+    (!url.is_empty()).then(|| url.into())
+}
+
 impl Runs {
+    /// Makes the pieces from `from` on a link.
+    fn link(&mut self, from: usize, to: &Arc<str>) {
+        let mut last: Option<(Arc<CharStyle>, Arc<CharStyle>)> = None;
+        for p in self.pieces.iter_mut().skip(from) {
+            let Piece::Text(st, _) = p else { continue };
+            let new = match &last {
+                Some((old, new)) if Arc::ptr_eq(old, st) => new.clone(),
+                _ => Arc::new(CharStyle { link: Some(to.clone()), ..(**st).clone() }),
+            };
+            last = Some((std::mem::replace(st, new.clone()), new));
+        }
+    }
+
+    fn spot(&mut self, s: Spot) {
+        self.spots.push((self.marks, s));
+        self.pieces.push(Piece::Mark(self.marks));
+        self.marks += 1;
+    }
+
     fn hidden(&self) -> bool {
         self.fields.iter().any(|f| f.0.is_some() || f.1)
     }
@@ -704,6 +749,7 @@ impl<'a> Doc<'a> {
             rise: rise + r.position,
             spacing: r.spacing,
             stretch: r.stretch,
+            link: None,
         });
         self.styles_made.lock().unwrap().entry(key).or_insert(st).clone()
     }
@@ -723,16 +769,36 @@ impl<'a> Doc<'a> {
             end.apply(r, self.theme);
         }
         let back = p.shade.or(base.back);
-        let mut runs = Runs { pieces: Vec::new(), anchors: Vec::new(), notes: Vec::new(), marks: 0, fields: Vec::new(), done: Vec::new() };
+        let mut runs = Runs { pieces: Vec::new(), anchors: Vec::new(), notes: Vec::new(), spots: Vec::new(), marks: 0, links: Vec::new(), fields: Vec::new(), done: Vec::new() };
         let mut shift = 0.0;
+        if p.outline > 0 {
+            runs.spot(Spot::Heading(p.outline, "".into()));
+        }
         if let Some((label, (id, level))) = self.labels.get(&(part.id, e.key())).zip(p.num) {
             shift = self.label(label, id, level, &end, back, &mut runs, &p);
         }
         self.inlines(e, part, &run, back, width, &mut runs);
 
+        if p.outline > 0 {
+            let all = runs.done.iter().flat_map(|d| &d.0).chain(&runs.pieces);
+            let mut title = String::new();
+            for p in all {
+                match p {
+                    Piece::Text(_, t) => title.push_str(t),
+                    Piece::Tab(_) | Piece::Break(_) => title.push(' '),
+                    _ => {}
+                }
+            }
+            let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+            if title.is_empty() {
+                runs.spots.remove(0);
+            } else {
+                runs.spots[0].1 = Spot::Heading(p.outline, title.into());
+            }
+        }
         let end_style = self.char_style(&end, back);
         let ls = LineStyle { align: p.align, left: p.left, right: p.right, first: p.first + shift, line: p.line, tabs: p.tabs.clone(), tab: self.default_tab, rtl: p.rtl, nowrap: false };
-        let Runs { pieces, anchors, notes, mut done, .. } = runs;
+        let Runs { pieces, anchors, notes, spots, mut done, .. } = runs;
         // Nothing after a page break but the paragraph's end: that stays
         // before the break.
         let ends_here = !done.is_empty() && pieces.iter().all(|p| matches!(p, Piece::Mark(_)));
@@ -776,6 +842,7 @@ impl<'a> Doc<'a> {
                     width,
                     anchors,
                     notes,
+                    spots: spots.clone(),
                     then: if i + 1 < n { Some(then) } else { last_break },
                     continued: i > 0,
                 }))
@@ -867,7 +934,25 @@ impl<'a> Doc<'a> {
         for k in e.content() {
             match k.name() {
                 "r" => self.run(k, part, para, back, width, out),
-                "hyperlink" | "ins" | "moveTo" | "smartTag" | "customXml" | "bdo" | "dir" => self.inlines(k, part, para, back, width, out),
+                "hyperlink" => {
+                    let (from, pages) = (out.pieces.len(), out.done.len());
+                    self.inlines(k, part, para, back, width, out);
+                    let place = k.attr_text("anchor").filter(|a| !a.is_empty());
+                    let url = part.rels.address(k.rel("id"));
+                    let to = match (url, place) {
+                        (Some(u), Some(p)) => format!("{u}#{p}").into(),
+                        (Some(u), None) => u.clone(),
+                        (None, Some(p)) => format!("#{p}").into(),
+                        _ => continue,
+                    };
+                    out.link(if out.done.len() == pages { from } else { 0 }, &to);
+                }
+                "bookmarkStart" => {
+                    if let Some(n) = k.attr_text("name").filter(|n| *n != "_GoBack") {
+                        out.spot(Spot::Name((&*n).into()));
+                    }
+                }
+                "ins" | "moveTo" | "smartTag" | "customXml" | "bdo" | "dir" => self.inlines(k, part, para, back, width, out),
                 "sdt" => {
                     if let Some(c) = k.child("sdtContent") {
                         self.inlines(c, part, para, back, width, out);
@@ -954,6 +1039,9 @@ impl<'a> Doc<'a> {
                     Some("begin") => out.fields.push((Some(String::new()), false)),
                     Some("separate") => {
                         let code = out.fields.last_mut().and_then(|f| f.0.take());
+                        if let Some(l) = code.as_deref().and_then(link_in) {
+                            out.links.push((out.fields.len(), out.pieces.len(), l));
+                        }
                         if let Some(t) = code.and_then(|c| self.field(&c, part)) {
                             if !out.hidden() && !hidden {
                                 add(out, style(), &t);
@@ -962,6 +1050,9 @@ impl<'a> Doc<'a> {
                         }
                     }
                     Some("end") => {
+                        if let Some((_, from, to)) = out.links.pop_if(|l| l.0 == out.fields.len()) {
+                            out.link(from, &to);
+                        }
                         // A field without a result shows what it comes to.
                         if let Some((Some(code), _)) = out.fields.pop() {
                             if let (Some(t), false, false) = (self.field(&code, part), out.hidden(), hidden) {

@@ -14,6 +14,15 @@ use std::sync::{Arc, Mutex};
 
 /// Decodes a standalone image file.
 pub fn decode_image_file(d: &[u8]) -> Option<Image> {
+    let mut i = decode(d)?;
+    let jpx = d.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]) || d.get(4..8) == Some(b"jP  ");
+    if d.starts_with(&[0xFF, 0xD8]) || (jpx || d.starts_with(b"\x89PNG")) && i.n != 4 {
+        i.file = Some(Arc::new(d.to_vec()));
+    }
+    Some(i)
+}
+
+fn decode(d: &[u8]) -> Option<Image> {
     if d.starts_with(&[0xFF, 0xD8]) {
         let j = jpeg::decode(d, &jpeg::DecodeOptions::default()).ok()?;
         let px = if j.components == 4 {
@@ -84,7 +93,7 @@ pub fn decode_image_file(d: &[u8]) -> Option<Image> {
             for (c, &al) in colour.chunks_exact(3).zip(&a) {
                 px.extend_from_slice(&[c[0].min(al), c[1].min(al), c[2].min(al), al]);
             }
-            return Some(Image { w: j.width, h: j.height, n: 4, gray: false, data: Arc::new(px), interpolate: true });
+            return Some(Image { w: j.width, h: j.height, n: 4, gray: false, data: Arc::new(px), interpolate: true, file: None });
         }
         let px: Vec<u8> = colour.chunks_exact(ch as usize).zip(&a).flat_map(|(c, &al)| c.iter().copied().chain(std::iter::once(al))).collect();
         return Some(image_from_pixels(j.width, j.height, ch + 1, px));

@@ -12,7 +12,7 @@ use crate::geom::Matrix;
 use crate::raster::path::Path;
 use crate::raster::pixmap::BlendMode;
 use crate::raster::stroke::{LineCap, LineJoin, StrokeState};
-use crate::render::device::{Device, Paint, PaintState};
+use crate::render::device::{Device, GlyphPos, Paint, PaintState, TextRun};
 use crate::render::font::FontProgram;
 use crate::render::image::Image;
 use crate::render::shading::{ShadeKind, Shading};
@@ -535,6 +535,7 @@ impl XpsDocument {
         let ps = PaintState { paint: Paint::Solid(rgb), alpha: alpha * op, blend: BlendMode::Normal, ink: None };
         let sim_italic = e.attr("StyleSimulations").map(|s| s.contains("Italic")).unwrap_or(false);
         let n = text.len().max(indices.len());
+        let mut run = TextRun { font: font.font.clone(), glyphs: Vec::new(), wmode: 0 };
         let mut ci = 0usize;
         for i in 0..n {
             let spec = indices.get(i).copied().unwrap_or("");
@@ -550,15 +551,13 @@ impl XpsDocument {
             let adv = parts.get(1).and_then(|a| a.trim().parse::<f32>().ok()).map(|a| a / 100.0 * size).unwrap_or_else(|| font.advance(gid) * size);
             let uoff = parts.get(2).and_then(|a| a.trim().parse::<f32>().ok()).unwrap_or(0.0) / 100.0 * size;
             let voff = parts.get(3).and_then(|a| a.trim().parse::<f32>().ok()).unwrap_or(0.0) / 100.0 * size;
-            let path = font.outline(gid);
-            if !path.is_empty() {
-                // Italic simulation slants glyphs by about 20%.
-                let shear = if sim_italic { -0.2 * size } else { 0.0 };
-                let gm = Matrix::new(size, 0.0, shear, size, x + uoff, y - voff).concat(m);
-                ctx.dev.fill_path(&path, false, &gm, &ps);
-            }
+            // Italic simulation slants glyphs by about 20%.
+            let shear = if sim_italic { 0.2 * size } else { 0.0 };
+            let trm = Matrix::new(size, 0.0, shear, -size, x + uoff, y - voff).concat(m);
+            run.glyphs.push(GlyphPos { code: ch.map_or(0, |c| c as u32), gid, len: 1, trm, adv: 0.0 });
             x += adv;
         }
+        ctx.dev.fill_text(&run, &ps);
         ctx.text.extend(text.iter());
         ctx.text.push('\n');
     }

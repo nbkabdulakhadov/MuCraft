@@ -291,6 +291,8 @@ pub struct ParaProps<'a> {
     pub borders: [Option<Border>; 5],
     pub shade: Option<[u8; 3]>,
     pub rtl: bool,
+    /// Level in the outline, from 1 (0: body text).
+    pub outline: u8,
 }
 
 impl Default for ParaProps<'_> {
@@ -315,6 +317,7 @@ impl Default for ParaProps<'_> {
             borders: [None; 5],
             shade: None,
             rtl: false,
+            outline: 0,
         }
     }
 }
@@ -413,6 +416,7 @@ impl<'a> ParaProps<'a> {
                         self.tabs.push(Tab { at, align, leader });
                     }
                 }
+                "outlineLvl" => self.outline = e.num::<u8>("val").filter(|v| *v < 9).map_or(0, |v| v + 1),
                 "keepNext" => self.keep_next = on(e),
                 "keepLines" => self.keep_lines = on(e),
                 "pageBreakBefore" => self.page_break_before = on(e),

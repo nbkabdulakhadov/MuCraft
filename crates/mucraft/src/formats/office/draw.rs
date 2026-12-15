@@ -2,8 +2,8 @@
 
 use super::metafile;
 use super::package::Package;
-use super::text::{Frag, Line, Underline};
-use crate::formats::PagedDocument;
+use super::text::{Frag, Line, Spot, Underline};
+use crate::formats::{Heading, Info, Link, PagedDocument, Target};
 use crate::geom::{Matrix, Rect};
 use crate::raster::path::Path;
 use crate::raster::pixmap::BlendMode;
@@ -88,6 +88,9 @@ pub enum Draw {
     Picture { part: Arc<str>, crop: [f32; 4], alpha: f32, m: Matrix, clip: Option<Arc<Path>> },
     /// An image at hand; the matrix maps the unit square (y down).
     Image { img: Arc<Image>, m: Matrix },
+    /// Nothing to see: a place at a height, and an area that is a link.
+    Spot { y: f32, spot: Spot },
+    Area { r: Rect, link: Arc<str> },
     /// Other drawings moved, turned or clipped (in their own space).
     Group { m: Matrix, clip: Option<Rect>, items: Arc<Vec<Draw>> },
 }
@@ -259,6 +262,7 @@ impl Resources {
                         dev.pop_clip();
                     }
                 }
+                Draw::Spot { .. } | Draw::Area { .. } => {}
                 Draw::Image { img, m } => {
                     let m = Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 1.0).concat(m).concat(ctm);
                     dev.fill_image(img, &m, 1.0, BlendMode::Normal);
@@ -286,7 +290,6 @@ impl Resources {
         if b.is_empty() && !dev.clip_bounds().is_infinite() {
             return;
         }
-        let pic = self.picture(part);
         let [l, t, r, b] = crop;
         let cropped = crop.iter().any(|c| *c != 0.0);
         let (kw, kh) = (1.0 - l - r, 1.0 - t - b);
@@ -300,8 +303,15 @@ impl Resources {
             p.rect(0.0, 0.0, 1.0, 1.0);
             dev.clip_path(&p, false, m);
         }
-        match &*pic {
-            Pic::Raster(i) => dev.fill_image(i, &Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 1.0).concat(&whole), alpha, BlendMode::Normal),
+        let up = Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 1.0).concat(&whole);
+        if dev.keeps_image_files() && self.package.part(part).is_some_and(|d| dev.fill_image_file(&d, &up, alpha)) {
+            if cropped {
+                dev.pop_clip();
+            }
+            return;
+        }
+        match &*self.picture(part) {
+            Pic::Raster(i) => dev.fill_image(i, &up, alpha, BlendMode::Normal),
             Pic::Drawn { w, h, items } => self.draw(items, dev, &Matrix::scale(1.0 / w.max(1e-3), 1.0 / h.max(1e-3)).concat(&whole)),
             Pic::Page(p) => {
                 let (w, h) = p.page_size(0);
@@ -407,19 +417,14 @@ fn draw_text(dev: &mut dyn Device, x: f32, y: f32, f: &Frag, ctm: &Matrix) {
     let mut run = TextRun { font: f.face.font.clone(), glyphs: Vec::with_capacity(f.glyphs.len()), wmode: 0 };
     let base = Matrix::new(sx, 0.0, skew, -f.size, 0.0, 0.0);
     let m = Matrix { e: 0.0, f: 0.0, ..base.concat(ctm) };
-    for &(gid, dx) in &f.glyphs {
+    for &(gid, dx, c) in &f.glyphs {
         let (e, g) = ctm.transform_xy(x + dx, y);
-        run.glyphs.push(GlyphPos { code: 0, gid, len: 1, trm: Matrix { e, f: g, ..m }, adv: 0.0 });
+        run.glyphs.push(GlyphPos { code: c as u32, gid, len: 1, trm: Matrix { e, f: g, ..m }, adv: 0.0 });
     }
     let ps = solid(f.style.color, 1.0);
-    dev.fill_text(&run, &ps);
     if f.face.fake_bold {
-        // A second time, a little to the right.
-        let (ox, oy) = ctm.transform_vector(f.size * 0.025, 0.0);
-        for g in &mut run.glyphs {
-            g.trm.e += ox;
-            g.trm.f += oy;
-        }
+        dev.fill_text_bold(&run, 0.025, &ps);
+    } else {
         dev.fill_text(&run, &ps);
     }
 }
@@ -483,6 +488,74 @@ pub fn ellipse(p: &mut Path, cx: f32, cy: f32, rx: f32, ry: f32) {
     p.close();
 }
 
+/// The links on pages, and the places they lead to.
+pub struct Places {
+    names: HashMap<Arc<str>, (usize, f32)>,
+    pub headings: Vec<Heading>,
+}
+
+impl Places {
+    /// Gathers them from the pages in order.
+    pub fn new<'a>(pages: impl Iterator<Item = &'a [Draw]>) -> Places {
+        fn walk(items: &[Draw], m: &Matrix, page: usize, out: &mut Places) {
+            for d in items {
+                match d {
+                    Draw::Group { m: g, items, .. } => walk(items, &g.concat(m), page, out),
+                    Draw::Spot { y, spot } => {
+                        let y = m.transform_xy(0.0, *y).1;
+                        match spot {
+                            Spot::Name(n) => {
+                                out.names.entry(n.clone()).or_insert((page, y));
+                            }
+                            Spot::Heading(level, t) => out.headings.push(Heading { title: t.to_string(), level: *level, page, y }),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Places { names: HashMap::new(), headings: Vec::new() };
+        for (i, p) in pages.enumerate() {
+            walk(p, &Matrix::IDENTITY, i, &mut out);
+        }
+        out
+    }
+
+    /// The links among the drawings of a page.
+    pub fn links(&self, items: &[Draw]) -> Vec<Link> {
+        fn walk(items: &[Draw], m: &Matrix, out: &mut Vec<(Rect, Arc<str>)>) {
+            for d in items {
+                match d {
+                    Draw::Group { m: g, items, .. } => walk(items, &g.concat(m), out),
+                    Draw::Area { r, link } => out.push((m.transform_rect(r), link.clone())),
+                    Draw::Text { x, y, frag } => {
+                        let Some(link) = &frag.style.link else { continue };
+                        let (up, down) = (frag.face.ascent * frag.size, frag.face.descent * frag.size);
+                        let r = m.transform_rect(&Rect::new(*x, y - up, x + frag.width, y + down));
+                        match out.last_mut() {
+                            // Goes on in another font.
+                            Some((l, t)) if t == link && (r.x0 - l.x1).abs() < 1.5 && r.y0 < l.y1 && l.y0 < r.y1 => *l = l.union(&r),
+                            _ => out.push((r, link.clone())),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut v = Vec::new();
+        walk(items, &Matrix::IDENTITY, &mut v);
+        v.into_iter()
+            .filter_map(|(rect, link)| {
+                let target = match link.strip_prefix('#') {
+                    Some(n) => self.names.get(n).map(|&(p, y)| Target::Page(p, y))?,
+                    None => Target::Uri(link.to_string()),
+                };
+                Some(Link { rect, target })
+            })
+            .collect()
+    }
+}
+
 #[derive(Default)]
 pub struct Page {
     pub size: (f32, f32),
@@ -494,6 +567,17 @@ pub struct OfficeDocument {
     pub kind: &'static str,
     pub pages: Vec<Page>,
     pub res: Resources,
+    places: std::sync::OnceLock<Places>,
+}
+
+impl OfficeDocument {
+    pub fn new(kind: &'static str, pages: Vec<Page>, res: Resources) -> OfficeDocument {
+        OfficeDocument { kind, pages, res, places: Default::default() }
+    }
+
+    fn places(&self) -> &Places {
+        self.places.get_or_init(|| Places::new(self.pages.iter().map(|p| &p.items[..])))
+    }
 }
 
 impl PagedDocument for OfficeDocument {
@@ -513,6 +597,18 @@ impl PagedDocument for OfficeDocument {
         if let Some(p) = self.pages.get(i) {
             self.res.draw(&p.items, dev, ctm);
         }
+    }
+
+    fn links(&self, i: usize) -> Vec<Link> {
+        self.pages.get(i).map(|p| self.places().links(&p.items)).unwrap_or_default()
+    }
+
+    fn headings(&self) -> Vec<Heading> {
+        self.places().headings.clone()
+    }
+
+    fn info(&self) -> Info {
+        self.res.package.info()
     }
 
     fn caches(&self) -> Option<&DocCaches> {

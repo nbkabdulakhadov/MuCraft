@@ -21,6 +21,8 @@ pub struct Image {
     pub gray: bool,
     pub data: Arc<Vec<u8>>,
     pub interpolate: bool,
+    /// The image file it was decoded from, where that can be used instead.
+    pub file: Option<Arc<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for Image {
@@ -339,13 +341,13 @@ impl Image {
             let (fx, fy) = bilevel_shrink(raw.w, raw.h, want);
             if raw.packed && fx * fy > 1 {
                 let (alpha, w, h) = shrink_bits(&raw.samples, raw.w, raw.h, fx, fy, [[clear], [set]]);
-                return Some(Image { w: w as u32, h: h as u32, n: 1, gray: false, data: Arc::new(alpha), interpolate });
+                return Some(Image { w: w as u32, h: h as u32, n: 1, gray: false, data: Arc::new(alpha), interpolate, file: None });
             }
             if raw.packed {
                 raw.samples = unpack(std::mem::take(&mut raw.samples), raw.w, raw.h, 1, 1);
             }
             let alpha: Vec<u8> = raw.samples.iter().map(|&s| if s == 0 { clear } else { set }).collect();
-            return Some(Image { w: raw.w as u32, h: raw.h as u32, n: 1, gray: false, data: Arc::new(alpha), interpolate });
+            return Some(Image { w: raw.w as u32, h: raw.h as u32, n: 1, gray: false, data: Arc::new(alpha), interpolate, file: None });
         }
         // Colour space.
         let cs_obj = get_any(doc, d, &[b"ColorSpace", b"CS"]);
@@ -398,10 +400,10 @@ impl Image {
             let t = table_1();
             if t.iter().all(|c| c[0] == c[1] && c[1] == c[2]) {
                 let (px, w, h) = shrink_bits(&raw.samples, w, h, fx, fy, [[t[0][0]], [t[1][0]]]);
-                return Some(Image { w: w as u32, h: h as u32, n: 1, gray: true, data: Arc::new(px), interpolate });
+                return Some(Image { w: w as u32, h: h as u32, n: 1, gray: true, data: Arc::new(px), interpolate, file: None });
             }
             let (rgb, w, h) = shrink_bits(&raw.samples, w, h, fx, fy, [t[0], t[1]]);
-            return Some(Image { w: w as u32, h: h as u32, n: 3, gray: false, data: Arc::new(rgb), interpolate });
+            return Some(Image { w: w as u32, h: h as u32, n: 3, gray: false, data: Arc::new(rgb), interpolate, file: None });
         }
         // The raw samples are looked at again for a colour key.
         let keyed = d.get_nn(b"SMask").is_none() && matches!(d.get_nn(b"Mask").map(|o| doc.resolve(o)), Some(Object::Array(_)));
@@ -525,7 +527,7 @@ impl Image {
             }
         }
         match alpha {
-            None => Some(Image { w: w as u32, h: h as u32, n: if gray { 1 } else { 3 }, gray, data: Arc::new(rgb), interpolate }),
+            None => Some(Image { w: w as u32, h: h as u32, n: if gray { 1 } else { 3 }, gray, data: Arc::new(rgb), interpolate, file: None }),
             Some(a) => {
                 let mut out = vec![0u8; npix * 4];
                 let n = if gray { 1 } else { 3 };
@@ -537,7 +539,7 @@ impl Image {
                         o[3] = al;
                     }
                 });
-                Some(Image { w: w as u32, h: h as u32, n: 4, gray: false, data: Arc::new(out), interpolate })
+                Some(Image { w: w as u32, h: h as u32, n: 4, gray: false, data: Arc::new(out), interpolate, file: None })
             }
         }
     }

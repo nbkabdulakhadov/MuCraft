@@ -10,12 +10,12 @@
 use super::css::Stylesheet;
 use super::xml::{self, Element, Node};
 use super::zip::{resolve_path, Zip};
-use super::{image_doc::decode_image_file, system_font, PagedDocument, TextFont};
+use super::{image_doc::decode_image_file, system_font, Heading, Info, Link, PagedDocument, Target, TextFont};
 use crate::error::{Error, Result};
-use crate::geom::Matrix;
+use crate::geom::{Matrix, Rect};
 use crate::raster::path::Path;
 use crate::raster::pixmap::BlendMode;
-use crate::render::device::{Device, Paint, PaintState};
+use crate::render::device::{Device, Paint, PaintState, TextRun};
 use crate::render::fontsub::load_unicode_fallback;
 use crate::render::image::Image;
 use std::sync::Arc;
@@ -41,6 +41,8 @@ struct InlineStyle {
     color: [u8; 3],
     shift: f32,
     underline: bool,
+    /// An address, or `#` and the name of a place.
+    link: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -200,12 +202,16 @@ enum Item {
     Text { x: f32, y: f32, size: f32, font: FontKey, color: [u8; 3], text: String },
     Image { x: f32, y: f32, w: f32, h: f32, img: Arc<Image> },
     Rect { x: f32, y: f32, w: f32, h: f32, color: [u8; 3] },
+    Link { x: f32, y: f32, w: f32, h: f32, to: Arc<str> },
+    /// A place that links lead to.
+    Place { x: f32, y: f32, name: Arc<str> },
+    Heading { x: f32, y: f32, level: u8, title: Arc<str> },
 }
 
 impl Item {
     fn shift(&mut self, dx: f32, dy: f32) {
         match self {
-            Item::Text { x, y, .. } | Item::Image { x, y, .. } | Item::Rect { x, y, .. } => {
+            Item::Text { x, y, .. } | Item::Image { x, y, .. } | Item::Rect { x, y, .. } | Item::Link { x, y, .. } | Item::Place { x, y, .. } | Item::Heading { x, y, .. } => {
                 *x += dx;
                 *y += dy;
             }
@@ -214,7 +220,7 @@ impl Item {
     fn y(&self) -> f32 {
         match self {
             Item::Text { y, size, .. } => *y - size * 0.8,
-            Item::Image { y, .. } | Item::Rect { y, .. } => *y,
+            Item::Image { y, .. } | Item::Rect { y, .. } | Item::Link { y, .. } | Item::Place { y, .. } | Item::Heading { y, .. } => *y,
         }
     }
 }
@@ -577,10 +583,19 @@ impl<'a> Layout<'a> {
                     self.page().items.push(item);
                 }
                 line_text.push_str(&wd.text);
+                let from = x;
                 x += wd.width;
                 if k + 1 < body.len() && wd.space_after {
                     x += self.fonts.width(wd.style.font, wd.style.size, " ") + extra;
                     line_text.push(' ');
+                }
+                if let Some(to) = &wd.style.link {
+                    let (y, h) = (baseline - wd.style.shift - wd.style.size * 0.9, wd.style.size * 1.15);
+                    match self.page().items.iter_mut().rev().find(|i| matches!(i, Item::Link { .. })) {
+                        // Goes on from the word before.
+                        Some(Item::Link { x: x0, y: y0, w, to: t, .. }) if t == to && *y0 == y && (*x0 + *w - from).abs() < EM * 2.5 => *w = from + wd.width - *x0,
+                        _ => self.page().items.push(Item::Link { x: from, y, w: wd.width, h, to: to.clone() }),
+                    }
                 }
             }
             let p = self.page();
@@ -1022,6 +1037,33 @@ impl<'a> Chapter<'a> {
         })
     }
 
+    /// The address a link leads to, or the name of the place in the book.
+    fn target(&self, href: &str) -> Option<Arc<str>> {
+        let href = href.trim();
+        let scheme = href.split_once(':').is_some_and(|(s, _)| s.len() > 1 && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.')));
+        if scheme {
+            return (!href.to_ascii_lowercase().starts_with("javascript:")).then(|| href.into());
+        }
+        let (file, id) = href.split_once('#').unwrap_or((href, ""));
+        let file = if file.is_empty() { self.path.clone() } else { resolve_path(&self.path, file) };
+        (!href.is_empty()).then(|| format!("#{file}#{id}").into())
+    }
+
+    /// Notes where an element is that links may lead to, or a heading.
+    fn note_place(&self, lay: &mut Layout<'_>, e: &Element) {
+        let y = lay.y + lay.pending_margin;
+        let x = lay.x0;
+        if let Some(id) = e.attr("id").or_else(|| e.attr("name").filter(|_| e.tag() == "a")).filter(|i| !i.is_empty()) {
+            lay.page().items.push(Item::Place { x, y, name: format!("{}#{id}", self.path).into() });
+        }
+        if let Some(level) = e.tag().strip_prefix('h').and_then(|l| l.parse::<u8>().ok()).filter(|l| (1..=6).contains(l)) {
+            let title = e.text().split_whitespace().collect::<Vec<_>>().join(" ");
+            if !title.is_empty() {
+                lay.page().items.push(Item::Heading { x, y, level, title: title.into() });
+            }
+        }
+    }
+
     fn image(&self, src: &str) -> Option<Image> {
         self.resource(src).and_then(|d| decode_image_file(&d))
     }
@@ -1052,7 +1094,12 @@ impl<'a> Chapter<'a> {
             }
             "small" => s.size *= 0.85,
             "big" => s.size *= 1.2,
-            "a" => s.color = [0, 0, 160],
+            "a" => {
+                if let Some(h) = e.attr("href") {
+                    s.link = self.target(h);
+                }
+                s.color = [0, 0, 160];
+            }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 let f = match tag {
                     "h1" => 2.0,
@@ -1462,6 +1509,9 @@ impl<'a> Chapter<'a> {
                     if hidden {
                         continue;
                     }
+                    if !b.bx.display.is_block_level() {
+                        self.note_place(lay, ch);
+                    }
                     match tag {
                         "br" => words.push(Word::text("\n".into(), s, 0.0, false)),
                         "img" | "image" => {
@@ -1484,6 +1534,7 @@ impl<'a> Chapter<'a> {
                         }
                         "table" if b.bx.display == Display::Table && b.bx.float == Side::None => {
                             lay.paragraph(&std::mem::take(words), blk);
+                            self.note_place(lay, ch);
                             self.table(lay, ch, &s, &b, anc, depth + 1);
                         }
                         _ => {
@@ -1518,6 +1569,7 @@ impl<'a> Chapter<'a> {
             list_counter.push(if t == "ol" { start } else { 0 });
         }
         let ob = lay.open_box(&b.bx);
+        self.note_place(lay, ch);
         if b.bx.display.is_flex() {
             self.flex(lay, ch, s, b, anc, depth);
         } else if b.bx.display.is_grid() {
@@ -2717,10 +2769,12 @@ fn layout_html(lay: &mut Layout<'_>, html: &Element, path: &str, read: &dyn Fn(&
         Some(b) => (b, Vec::new()),
         None => (html, Vec::new()),
     };
-    let inl = InlineStyle { font: FontKey { mono: false, bold: false, italic: false }, size: EM, color: [0, 0, 0], shift: 0.0, underline: false };
+    let inl = InlineStyle { font: FontKey { mono: false, bold: false, italic: false }, size: EM, color: [0, 0, 0], shift: 0.0, underline: false, link: None };
     let blk = BlockStyle { align: Align::Left, text_indent: 0.0, pre: false, line_height: 1.25, list_style: None, bx: BoxStyle::default() };
     let (inl, blk, _) = ch.styles(body, &anc, &inl, &blk, None, None);
     let ob = lay.open_box(&blk.bx);
+    let (x, y) = (lay.x0, lay.y);
+    lay.page().items.push(Item::Place { x, y, name: format!("{path}#").into() });
     let mut words = Vec::new();
     let mut counters = Vec::new();
     let mut anc = anc;
@@ -2733,7 +2787,10 @@ pub struct EpubDocument {
     pages: Vec<Page>,
     fonts: std::sync::Mutex<Fonts>,
     pub title: String,
+    author: String,
     kind: &'static str,
+    /// Where the places are that links lead to: page and height.
+    places: std::sync::OnceLock<std::collections::HashMap<Arc<str>, (usize, f32)>>,
 }
 
 /// Plain HTML (and XHTML) files, laid out like EPUB chapters.
@@ -2822,7 +2879,11 @@ fn fb2_to_html(root: &Element) -> Element {
                         "strong" => el("strong", None, kids(depth)),
                         "strikethrough" => el("s", None, kids(depth)),
                         "sub" | "sup" | "code" | "p" | "table" | "tr" | "td" | "th" => el(ch.tag(), None, kids(depth)),
-                        "a" => el("a", None, kids(depth)),
+                        "a" => {
+                            let mut a = el("a", None, kids(depth));
+                            a.attrs.extend(ch.attr("href").map(|h| ("href".to_string(), h.to_string())));
+                            a
+                        }
                         "image" => {
                             let href = ch.attr("href").unwrap_or("");
                             let src = bins.get(href.trim_start_matches('#')).cloned().unwrap_or_default();
@@ -2836,6 +2897,8 @@ fn fb2_to_html(root: &Element) -> Element {
                         "body" => el("div", if ch.attr("name").is_some() { Some("notes") } else { None }, kids(0)),
                         _ => el("div", None, kids(depth)),
                     };
+                    let mut node = node;
+                    node.attrs.extend(ch.attr("id").map(|i| ("id".to_string(), i.to_string())));
                     out.push(Node::Element(node));
                 }
             }
@@ -2871,7 +2934,7 @@ fn reflow(kind: &'static str, title: String, f: impl FnOnce(&mut Layout<'_>)) ->
     if pages.is_empty() {
         pages.push(Page::default());
     }
-    EpubDocument { pages, fonts: std::sync::Mutex::new(fonts), title, kind }
+    EpubDocument { pages, fonts: std::sync::Mutex::new(fonts), title, author: String::new(), kind, places: Default::default() }
 }
 
 impl EpubDocument {
@@ -2919,7 +2982,8 @@ impl EpubDocument {
         if pages.is_empty() {
             pages.push(Page::default());
         }
-        Ok(EpubDocument { pages, fonts: std::sync::Mutex::new(fonts), title, kind: "EPUB" })
+        let author = opf.find("creator").map(|t| t.text()).unwrap_or_default();
+        Ok(EpubDocument { pages, fonts: std::sync::Mutex::new(fonts), title, author, kind: "EPUB", places: Default::default() })
     }
 }
 
@@ -2935,23 +2999,25 @@ impl PagedDocument for EpubDocument {
     }
     fn run_page(&self, i: usize, dev: &mut dyn Device, ctm: &Matrix) {
         let Some(p) = self.pages.get(i) else { return };
-        let mut fonts = self.fonts.lock().unwrap();
         for it in &p.items {
             match it {
                 Item::Text { x, y, size, font, color, text } => {
                     let ps = PaintState { paint: Paint::Solid(*color), alpha: 1.0, blend: BlendMode::Normal, ink: None };
                     let mut pen = *x;
+                    // Runs of one font.
+                    let mut runs: Vec<TextRun> = Vec::new();
+                    let mut fonts = self.fonts.lock().unwrap();
                     for c in text.chars() {
                         if let Some((f, g)) = fonts.glyph(*font, c) {
-                            let path = f.outline(g);
-                            if !path.is_empty() {
-                                // Synthesize italics when the font lacks them? Fonts are true italics here.
-                                let m = Matrix::new(*size, 0.0, 0.0, *size, pen, *y).concat(ctm);
-                                dev.fill_path(&path, false, &m, &ps);
+                            if runs.last().is_none_or(|r| r.font.id != f.font.id) {
+                                runs.push(TextRun { font: f.font.clone(), glyphs: Vec::new(), wmode: 0 });
                             }
+                            runs.last_mut().unwrap().glyphs.push(super::glyph_at(g, c, *size, pen, *y, ctm));
                             pen += f.advance(g) * size;
                         }
                     }
+                    drop(fonts);
+                    runs.iter().for_each(|r| dev.fill_text(r, &ps));
                 }
                 Item::Image { x, y, w, h, img } => {
                     let m = Matrix::new(*w, 0.0, 0.0, -*h, *x, *y + *h).concat(ctm);
@@ -2962,11 +3028,51 @@ impl PagedDocument for EpubDocument {
                     path.rect(*x, *y, *w, *h);
                     dev.fill_path(&path, false, ctm, &PaintState { paint: Paint::Solid(*color), alpha: 1.0, blend: BlendMode::Normal, ink: None });
                 }
+                Item::Link { .. } | Item::Place { .. } | Item::Heading { .. } => {}
             }
         }
     }
     fn page_text(&self, i: usize) -> String {
         self.pages.get(i).map(|p| p.text.clone()).unwrap_or_default()
+    }
+    fn links(&self, i: usize) -> Vec<Link> {
+        let places = self.places.get_or_init(|| {
+            let mut m = std::collections::HashMap::new();
+            for (i, p) in self.pages.iter().enumerate() {
+                for it in &p.items {
+                    if let Item::Place { y, name, .. } = it {
+                        m.entry(name.clone()).or_insert((i, *y));
+                    }
+                }
+            }
+            m
+        });
+        let items = self.pages.get(i).map(|p| &p.items[..]).unwrap_or_default();
+        items
+            .iter()
+            .filter_map(|it| {
+                let Item::Link { x, y, w, h, to } = it else { return None };
+                let target = match to.strip_prefix('#') {
+                    // The start of the file when the place in it is unknown.
+                    Some(n) => places.get(n).or_else(|| places.get(&n[..=n.rfind('#')?])).map(|&(p, y)| Target::Page(p, y))?,
+                    None => Target::Uri(to.to_string()),
+                };
+                Some(Link { rect: Rect::new(*x, *y, x + w, y + h), target })
+            })
+            .collect()
+    }
+    fn headings(&self) -> Vec<Heading> {
+        let mut v = Vec::new();
+        for (page, p) in self.pages.iter().enumerate() {
+            v.extend(p.items.iter().filter_map(|it| match it {
+                Item::Heading { y, level, title, .. } => Some(Heading { title: title.to_string(), level: *level, page, y: *y }),
+                _ => None,
+            }));
+        }
+        v
+    }
+    fn info(&self) -> Info {
+        Info { title: self.title.clone(), author: self.author.clone(), ..Info::default() }
     }
 }
 

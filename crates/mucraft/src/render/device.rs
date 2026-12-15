@@ -107,11 +107,31 @@ pub trait Device {
     fn stroke_text(&mut self, run: &TextRun, stroke: &StrokeState, ctm: &Matrix, ps: &PaintState);
     /// Intersects the clip with the union of the glyphs of `runs`.
     fn clip_text(&mut self, runs: &[TextRun]);
+    /// Text of a font without a bold face, its strokes made wider by
+    /// `extra` ems.
+    fn fill_text_bold(&mut self, run: &TextRun, extra: f32, ps: &PaintState) {
+        self.fill_text(run, ps);
+        // A second time, a little to the right.
+        let mut again = run.clone();
+        for g in &mut again.glyphs {
+            (g.trm.e, g.trm.f) = (g.trm.e + g.trm.a * extra, g.trm.f + g.trm.b * extra);
+        }
+        self.fill_text(&again, ps);
+    }
     /// Text that is not drawn by this call (invisible text, Type 3 glyphs
     /// drawn separately); used by text extraction.
     fn ignore_text(&mut self, _run: &TextRun) {}
 
     fn fill_image(&mut self, img: &Image, ctm: &Matrix, alpha: f32, blend: BlendMode);
+    /// Paints an image file without decoding it, when the device can keep
+    /// it; returns whether it did.
+    fn fill_image_file(&mut self, _data: &[u8], _ctm: &Matrix, _alpha: f32) -> bool {
+        false
+    }
+    /// Whether [`fill_image_file`](Self::fill_image_file) is worth trying.
+    fn keeps_image_files(&self) -> bool {
+        false
+    }
     fn fill_image_mask(&mut self, img: &Image, ctm: &Matrix, ps: &PaintState);
     fn clip_image_mask(&mut self, img: &Image, ctm: &Matrix);
     fn fill_shade(&mut self, shade: &Shading, ctm: &Matrix, alpha: f32, blend: BlendMode);
@@ -126,6 +146,12 @@ pub trait Device {
 
     fn begin_group(&mut self, _area: Rect, _isolated: bool, _knockout: bool, _blend: BlendMode, _alpha: f32) {}
     fn end_group(&mut self) {}
+
+    /// Maps device space to pixels with y down, for what can only be drawn
+    /// as an image.
+    fn pixel_space(&self) -> Matrix {
+        Matrix::IDENTITY
+    }
 
     /// Whether the device simulates overprinting (and wants `PaintState::ink`).
     fn simulates_overprint(&self) -> bool {

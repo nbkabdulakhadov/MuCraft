@@ -170,7 +170,7 @@ impl<'a> Sampler<'a> {
     pub fn new(img: &'a Image, ctm: &Matrix, area: IRect) -> Option<Sampler<'a>> {
         if ctm.a == 0.0 && ctm.d == 0.0 && ctm.b != 0.0 && ctm.c != 0.0 {
             // A quarter turn: the transposed image is upright.
-            let turned = Image { w: img.h, h: img.w, data: Arc::new(transpose(img)?), ..img.clone() };
+            let turned = Image { w: img.h, h: img.w, data: Arc::new(transpose(img)?), file: None, ..img.clone() };
             let m = Matrix::new(-ctm.c, 0.0, 0.0, -ctm.b, ctm.c + ctm.e, ctm.b + ctm.f);
             return Some(Sampler::make(&turned, &m, area)?.owned());
         }
@@ -443,7 +443,7 @@ mod tests {
 
     fn image(w: u32, h: u32, n: u8) -> Image {
         let data = (0..w * h * n as u32).map(|i| (i * 37 % 251) as u8).collect();
-        Image { w, h, n, data: Arc::new(data), interpolate: true, gray: n == 1 }
+        Image { w, h, n, data: Arc::new(data), interpolate: true, gray: n == 1, file: None }
     }
 
     fn draw(img: &Image, ctm: Matrix, area: IRect) -> Vec<(usize, Range<usize>, Vec<u8>)> {
@@ -512,7 +512,7 @@ mod tests {
 
     #[test]
     fn small_stencils_keep_their_weight() {
-        let img = Image { w: 12, h: 12, n: 1, gray: false, data: Arc::new(vec![255; 144]), interpolate: false };
+        let img = Image { w: 12, h: 12, n: 1, gray: false, data: Arc::new(vec![255; 144]), interpolate: false, file: None };
         for (x, y) in [(0.0, 0.0), (0.3, 0.75), (0.5, 0.5), (0.99, 0.01)] {
             let m = Matrix::new(5.0, 0.0, 0.0, -4.0, 2.0 + x, 6.0 + y);
             let sum: u32 = draw(&img, m, IRect::new(0, 0, 10, 10)).iter().flat_map(|r| &r.2).map(|&v| v as u32).sum();

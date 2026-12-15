@@ -36,6 +36,16 @@ struct RunFormat<'a> {
     spacing: f32,
     baseline: f32,
     back: Option<[u8; 3]>,
+    link: Option<Arc<str>>,
+}
+
+/// Where a `hlinkClick` element leads.
+pub fn link(e: El, rels: &Rels) -> Option<Arc<str>> {
+    let id = e.rel("id").filter(|i| !i.is_empty())?;
+    match rels.part(Some(id)) {
+        Some(p) => Some(format!("#{p}").into()),
+        None => rels.address(Some(id)).cloned(),
+    }
 }
 
 #[derive(Clone)]
@@ -161,6 +171,7 @@ impl<'a> RunFormat<'a> {
                             self.color = (v, 1.0);
                         }
                         self.underline = Some(Underline::Single);
+                        self.link = link(k, c.rels);
                     }
                 }
                 _ => {}
@@ -188,6 +199,7 @@ impl<'a> RunFormat<'a> {
             rise: self.baseline * size,
             spacing: self.spacing * scale,
             stretch: 1.0,
+            link: self.link.clone(),
             face,
         })
     }
@@ -347,6 +359,7 @@ pub fn set<'a>(c: &Context<'a>, body: El<'a>, styles: &[El<'a>], d: Defaults, wi
         spacing: 0.0,
         baseline: 0.0,
         back: None,
+        link: None,
     };
     let base_para = ParaFormat {
         align: d.align,
@@ -446,7 +459,7 @@ pub fn set<'a>(c: &Context<'a>, body: El<'a>, styles: &[El<'a>], d: Defaults, wi
             }
         };
         if let Some(text) = label {
-            let mut b = RunFormat { underline: None, strike: 0, baseline: 0.0, back: None, caps: Caps::None, spacing: 0.0, ..lead.clone() };
+            let mut b = RunFormat { link: None, underline: None, strike: 0, baseline: 0.0, back: None, caps: Caps::None, spacing: 0.0, ..lead.clone() };
             b.color = pf.bullet_color.unwrap_or(b.color);
             b.size = if pf.bullet_size.1 { b.size * pf.bullet_size.0 } else { pf.bullet_size.0 };
             if let (Some(n), Bullet::Char(_)) = (pf.bullet_font, &pf.bullet) {

@@ -5,7 +5,7 @@
 use super::body::Context;
 use super::docx::picture;
 use super::dom::{is_on, Dom, El};
-use super::draw::{draw_line, text_of, Draw, Pen, Resources};
+use super::draw::{draw_line, text_of, Draw, Pen, Places, Resources};
 use super::drawing::{emu, hex, rgb, Colors, Theme, Xfrm};
 use super::flow::draw_border;
 use super::fonts::Fonts;
@@ -13,10 +13,10 @@ use super::formula::{self, Calc, Cells, Content, Criterion, Value};
 use super::numfmt;
 use super::package::Package;
 use super::props::{Border, BorderKind};
-use super::text::{Align, CharStyle, Line, LineStyle, Piece, Shaped, Underline};
+use super::text::{Align, CharStyle, Line, LineStyle, Piece, Shaped, Spot, Underline};
 use crate::codec::par_map;
 use crate::error::{Error, Result};
-use crate::formats::PagedDocument;
+use crate::formats::{Heading, Info, Link, PagedDocument};
 use crate::geom::{Matrix, Rect};
 use crate::raster::path::Path;
 use crate::render::cache::DocCaches;
@@ -125,6 +125,8 @@ struct Sheet {
     drawings: Vec<(Rect, Vec<Draw>)>,
     setup: Setup,
     zeros: bool,
+    /// Cells that are links.
+    links: Vec<([u32; 4], Arc<str>)>,
 }
 
 struct Setup {
@@ -231,6 +233,8 @@ pub struct Workbook {
     usual: Arc<CharStyle>,
     base1904: bool,
     res: Resources,
+    /// Where each sheet starts.
+    places: Places,
 }
 
 // --- reading ---------------------------------------------------------------
@@ -639,7 +643,19 @@ pub fn open(package: Package, main: &str) -> Result<Box<dyn PagedDocument>> {
     }
     drop(book);
     drop((doms, styles_dom, dom));
-    Ok(Box::new(Workbook { sheets, styles, pages, digit: digit_px * PX, usual, base1904, res: Resources::new(package, fonts) }))
+    let starts: Vec<Vec<Draw>> = pages
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if i > 0 && pages[i - 1].sheet == p.sheet {
+                return Vec::new();
+            }
+            let name: Arc<str> = sheets[p.sheet].name.as_str().into();
+            [Spot::Name(name.clone()), Spot::Heading(1, name)].map(|spot| Draw::Spot { y: 0.0, spot }).into()
+        })
+        .collect();
+    let places = Places::new(starts.iter().map(|s| &s[..]));
+    Ok(Box::new(Workbook { sheets, styles, pages, places, digit: digit_px * PX, usual, base1904, res: Resources::new(package, fonts) }))
 }
 
 /// Reads the rows of a sheet, with formulas for the cells without values.
@@ -750,7 +766,7 @@ impl SheetContext<'_> {
             let full = Rect::new(0.0, 0.0, setup.size.0 - l - r, setup.size.1 - t - b);
             let edges = || Edges::new(48.0, Vec::new());
             let drawings = drawing.map(|d| self.drawings(&d, &edges(), &edges(), Some(full))).unwrap_or_default();
-            let s = Sheet { name: name.into(), xs: edges(), ys: edges(), rows, col_styles: Vec::new(), merges: Merges::default(), changes: HashMap::new(), drawings, setup, zeros: true };
+            let s = Sheet { name: name.into(), xs: edges(), ys: edges(), rows, col_styles: Vec::new(), merges: Merges::default(), changes: HashMap::new(), drawings, setup, zeros: true, links: Vec::new() };
             let p = PageSpec { sheet: 0, rows: 0..0, cols: 0..0, title_rows: 0..0, title_cols: 0..0, number: 1, first: true, whole: Some(0) };
             return Some((s, vec![p]));
         }
@@ -911,7 +927,22 @@ impl SheetContext<'_> {
                 pages.extend(cols.iter().flat_map(|c| rows.iter().map(move |r| (r, c))).map(|(r, c)| spec(r, c)));
             }
         }
-        let s = Sheet { name: name.into(), xs, ys, rows, col_styles, merges: merged, changes, drawings, setup, zeros: ws.at(&["sheetViews", "sheetView"]).and_then(|v| v.flag("showZeros")) != Some(false) };
+        let links = ws
+            .child("hyperlinks")
+            .into_iter()
+            .flat_map(|h| h.elements())
+            .filter_map(|h| {
+                let to = match (rels.address(h.rel("id")), h.attr_text("location")) {
+                    (Some(u), Some(l)) => format!("{u}#{l}").into(),
+                    (Some(u), None) => u.clone(),
+                    // Within the workbook: to the sheet.
+                    (None, Some(l)) => format!("#{}", l.rsplit_once('!').map_or(name, |l| l.0.trim_matches('\''))).into(),
+                    _ => return None,
+                };
+                Some((area_ref(h.attr("ref")?)?, to))
+            })
+            .collect();
+        let s = Sheet { name: name.into(), xs, ys, rows, col_styles, merges: merged, changes, drawings, links, setup, zeros: ws.at(&["sheetViews", "sheetView"]).and_then(|v| v.flag("showZeros")) != Some(false) };
         // Pages with nothing on them are not printed.
         if area.is_none() {
             pages.retain(|p| s.has_content(p, self.styles));
@@ -1522,7 +1553,15 @@ impl Workbook {
             let mut x = heads.0;
             for (last, cols) in [(false, &col_runs[0]), (true, &col_runs[1])] {
                 if !rows.is_empty() && !cols.is_empty() {
-                    let items = self.block(s, rows, cols);
+                    let mut items = self.block(s, rows, cols);
+                    for (a, link) in &s.links {
+                        let (r0, r1) = (a[0].max(rows.start), (a[2] + 1).min(rows.end));
+                        let (c0, c1) = (a[1].max(cols.start), (a[3] + 1).min(cols.end));
+                        if r0 < r1 && c0 < c1 {
+                            let (dx, dy) = (s.xs.at(cols.start), s.ys.at(rows.start));
+                            items.push(Draw::Area { r: Rect::new(s.xs.at(c0) - dx, s.ys.at(r0) - dy, s.xs.at(c1) - dx, s.ys.at(r1) - dy), link: link.clone() });
+                        }
+                    }
                     let (bw, bh) = (width(cols), height(rows));
                     // Lines at the edges reach over them by half their width.
                     // Text goes on into the empty part of the page.
@@ -2043,6 +2082,22 @@ impl PagedDocument for Workbook {
 
     fn run_page(&self, i: usize, dev: &mut dyn Device, ctm: &Matrix) {
         self.res.draw(&self.page(i), dev, ctm);
+    }
+
+    fn links(&self, i: usize) -> Vec<Link> {
+        if self.pages.get(i).is_none_or(|p| self.sheets[p.sheet].links.is_empty()) {
+            return Vec::new();
+        }
+        self.places.links(&self.page(i))
+    }
+
+    fn headings(&self) -> Vec<Heading> {
+        // A single sheet needs no outline.
+        if self.places.headings.len() > 1 { self.places.headings.clone() } else { Vec::new() }
+    }
+
+    fn info(&self) -> Info {
+        self.res.package.info()
     }
 
     fn caches(&self) -> Option<&DocCaches> {

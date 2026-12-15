@@ -2,6 +2,7 @@
 //! between them (ECMA-376 part 2).
 
 use super::dom::Dom;
+use crate::formats::Info;
 use crate::formats::zip::{resolve_path, Zip};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,6 +30,11 @@ impl Rels {
     /// The part an id refers to.
     pub fn part(&self, id: Option<&str>) -> Option<&Arc<str>> {
         self.0.get(id?).filter(|r| !r.external).map(|r| &r.target)
+    }
+
+    /// The address an id refers to, when it is outside the package.
+    pub fn address(&self, id: Option<&str>) -> Option<&Arc<str>> {
+        self.0.get(id?).filter(|r| r.external).map(|r| &r.target)
     }
 
     /// The first part of a kind.
@@ -67,6 +73,13 @@ impl Package {
             m.insert(id.into_owned(), Rel { kind, target: target.into(), external });
         }
         Rels(m)
+    }
+
+    /// Title and author, from the core properties.
+    pub fn info(&self) -> Info {
+        let dom = self.rels("").of_kind("core-properties").and_then(|p| self.xml(p));
+        let get = |n: &str| dom.as_ref().and_then(|d| d.root().child(n)).map(|e| e.text()).unwrap_or_default();
+        Info { title: get("title"), author: get("creator"), subject: get("subject"), keywords: get("keywords") }
     }
 
     /// The part with the document itself, and its root element's name.

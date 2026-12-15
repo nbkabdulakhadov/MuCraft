@@ -17,14 +17,14 @@ pub mod zip;
 use crate::codec::par_bands;
 use crate::error::{Error, Result};
 use crate::font::outline::OutlineSink;
-use crate::geom::{IRect, Matrix};
+use crate::geom::{IRect, Matrix, Rect};
 use crate::pdf::document::Document;
 use crate::raster::path::Path;
 use crate::raster::pixmap::Pixmap;
 use crate::render::cache::DocCaches;
-use crate::render::device::{Device, PaintState};
+use crate::render::device::{Device, GlyphPos, PaintState, TextRun};
 use crate::render::draw::DrawDevice;
-use crate::render::font::FontProgram;
+use crate::render::font::{FontProgram, PdfFont};
 use crate::render::image::Image;
 use std::sync::Arc;
 
@@ -40,10 +40,52 @@ pub trait PagedDocument: Send + Sync {
     fn page_text(&self, _page: usize) -> String {
         String::new()
     }
+    /// The links on a page.
+    fn links(&self, _page: usize) -> Vec<Link> {
+        Vec::new()
+    }
+    /// Its headings in order, for an outline.
+    fn headings(&self) -> Vec<Heading> {
+        Vec::new()
+    }
+    fn info(&self) -> Info {
+        Info::default()
+    }
     /// Caches that rendering its pages may share.
     fn caches(&self) -> Option<&DocCaches> {
         None
     }
+}
+
+/// An area of a page (in points, y down) that leads somewhere.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub rect: Rect,
+    pub target: Target,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    Uri(String),
+    /// A height on a page of the document.
+    Page(usize, f32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Heading {
+    pub title: String,
+    /// From 1.
+    pub level: u8,
+    pub page: usize,
+    pub y: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Info {
+    pub title: String,
+    pub author: String,
+    pub subject: String,
+    pub keywords: String,
 }
 
 pub enum AnyDocument {
@@ -187,7 +229,12 @@ pub fn image_from_pixels(w: u32, h: u32, channels: u8, px: Vec<u8>) -> Image {
             px
         }
     };
-    Image { w, h, n: if channels % 2 == 0 { 4 } else { channels }, gray: channels == 1, data: Arc::new(data), interpolate: true }
+    Image { w, h, n: if channels % 2 == 0 { 4 } else { channels }, gray: channels == 1, data: Arc::new(data), interpolate: true, file: None }
+}
+
+/// A glyph of a given size with its origin at `(x, y)`, where y points down.
+pub(crate) fn glyph_at(gid: u32, c: char, size: f32, x: f32, y: f32, ctm: &Matrix) -> GlyphPos {
+    GlyphPos { code: c as u32, gid, len: 1, trm: Matrix::new(size, 0.0, 0.0, -size, x, y).concat(ctm), adv: 0.0 }
 }
 
 struct Flip<'a>(&'a mut Path);
@@ -213,6 +260,8 @@ impl OutlineSink for Flip<'_> {
 /// A font program plus a glyph outline cache, for drawing text as paths.
 pub struct TextFont {
     pub prog: Arc<FontProgram>,
+    /// The same font for text runs.
+    pub font: Arc<PdfFont>,
     m: Matrix,
     cache: std::sync::Mutex<std::collections::HashMap<u32, Arc<Path>>>,
 }
@@ -220,7 +269,7 @@ pub struct TextFont {
 impl TextFont {
     pub fn new(prog: Arc<FontProgram>) -> TextFont {
         let m = prog.matrix();
-        TextFont { prog, m, cache: Default::default() }
+        TextFont { font: Arc::new(PdfFont::from_program(Some(prog.clone()))), prog, m, cache: Default::default() }
     }
 
     pub fn gid(&self, c: char) -> u32 {
@@ -281,15 +330,13 @@ impl TextFont {
     /// returns the advance.
     pub fn draw(&self, dev: &mut dyn Device, text: &str, x: f32, y: f32, size: f32, ctm: &Matrix, ps: &PaintState) -> f32 {
         let mut pen = 0f32;
+        let mut run = TextRun { font: self.font.clone(), glyphs: Vec::new(), wmode: 0 };
         for c in text.chars() {
             let g = self.gid(c);
-            let path = self.outline(g);
-            if !path.is_empty() {
-                let m = Matrix::new(size, 0.0, 0.0, size, x + pen, y).concat(ctm);
-                dev.fill_path(&path, false, &m, ps);
-            }
+            run.glyphs.push(glyph_at(g, c, size, x + pen, y, ctm));
             pen += self.advance(g) * size;
         }
+        dev.fill_text(&run, ps);
         pen
     }
 

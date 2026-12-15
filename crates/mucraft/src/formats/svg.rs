@@ -1547,7 +1547,8 @@ impl SvgDocument {
         let w = region_val(self.filter_attr(fe, "width"), units_bbox, 1.2, bb.width(), 0.0, ctx.vp.0);
         let h = region_val(self.filter_attr(fe, "height"), units_bbox, 1.2, bb.height(), 0.0, ctx.vp.1);
         let region = Rect::new(x, y, x + w, y + h);
-        let dev_r = m.transform_rect(&region).intersect(&ctx.dev.clip_bounds());
+        let px = ctx.dev.pixel_space();
+        let dev_r = px.transform_rect(&m.transform_rect(&region).intersect(&ctx.dev.clip_bounds()));
         if dev_r.is_empty() || !dev_r.x0.is_finite() || !dev_r.x1.is_finite() {
             return;
         }
@@ -1567,7 +1568,7 @@ impl SvgDocument {
         // Limit the offscreen image to 16 megapixels.
         let sc = (16_000_000.0 / (dw * dh)).sqrt().min(1.0);
         let (pw, ph) = ((dw * sc).ceil().max(1.0) as i32, (dh * sc).ceil().max(1.0) as i32);
-        let to_off = Matrix::translate(-ir.x0 as f32, -ir.y0 as f32).concat(&Matrix::scale(sc, sc));
+        let to_off = px.concat(&Matrix::translate(-ir.x0 as f32, -ir.y0 as f32).concat(&Matrix::scale(sc, sc)));
         let render = |this: &'d Self, ctx: &mut Ctx<'_, 'd>, f: &mut dyn FnMut(&'d Self, &mut Ctx<'_, 'd>)| -> super::svg_filter::Buf {
             let mut dd = DrawDevice::new(Pixmap::new(IRect::new(0, 0, pw, ph), 4, true), None);
             {
@@ -1603,8 +1604,8 @@ impl SvgDocument {
         };
         let geom = super::svg_filter::FilterGeom { to_px: m.concat(&to_off), bbox: bb, region, primitive_bbox_units: self.filter_attr(fe, "primitiveUnits") == Some("objectBoundingBox") };
         let out = super::svg_filter::apply(fe, prims, src, background, &geom);
-        let img = Image { w: pw as u32, h: ph as u32, n: 4, gray: false, data: Arc::new(out.to_rgba8()), interpolate: true };
-        let im = Matrix::new(dw, 0.0, 0.0, -dh, ir.x0 as f32, ir.y0 as f32 + dh);
+        let img = Image { w: pw as u32, h: ph as u32, n: 4, gray: false, data: Arc::new(out.to_rgba8()), interpolate: true, file: None };
+        let im = Matrix::new(dw, 0.0, 0.0, -dh, ir.x0 as f32, ir.y0 as f32 + dh).concat(&px.invert().unwrap_or_default());
         ctx.dev.fill_image(&img, &im, 1.0, BlendMode::Normal);
     }
 }
