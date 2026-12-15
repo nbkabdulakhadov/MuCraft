@@ -56,9 +56,10 @@ impl Enc {
     }
     fn encode(&mut self, cx: &mut Cx, d: u32) {
         use mucraft::codec::jpx::mq::QE;
-        let (qe, nmps, nlps, sw) = QE[cx.idx as usize];
+        let (qe, nmps, nlps, sw) = QE[(cx.0 >> 1) as usize];
+        let mps = cx.0 & 1;
         let qe = qe as u32;
-        if d == cx.mps as u32 {
+        if d == mps as u32 {
             self.a -= qe;
             if self.a & 0x8000 == 0 {
                 if self.a < qe {
@@ -66,7 +67,7 @@ impl Enc {
                 } else {
                     self.c += qe;
                 }
-                cx.idx = nmps;
+                cx.0 = nmps << 1 | mps;
                 self.renorm();
             } else {
                 self.c += qe;
@@ -78,10 +79,7 @@ impl Enc {
             } else {
                 self.a = qe;
             }
-            if sw == 1 {
-                cx.mps ^= 1;
-            }
-            cx.idx = nlps;
+            cx.0 = nlps << 1 | (mps ^ sw);
             self.renorm();
         }
     }

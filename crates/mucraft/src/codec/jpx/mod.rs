@@ -3,9 +3,11 @@
 //! EBCOT tier-1 with all code-block styles, 5/3 and 9/7 inverse DWT,
 //! RCT/ICT, palettes and reduced-resolution decoding.
 
+mod dwt;
 pub mod mq;
 mod t1;
 
+use dwt::{wide, Level, Sub, Wavelet};
 use std::fmt;
 
 #[derive(Debug, Clone)]
@@ -877,279 +879,6 @@ fn floor_log2(v: u32) -> u32 {
     31 - v.max(1).leading_zeros()
 }
 
-// ---------------------------------------------------------------------------
-// Inverse DWT
-//
-// Lifting on contiguous runs: a row's low and high samples are lifted as two
-// separate halves before they are interleaved, and the vertical steps combine
-// whole neighbouring rows, so both directions vectorise; the symmetric
-// extension only touches the ends.
-
-/// Symmetric extension of index `k` into `0..n`.
-#[inline]
-fn mirror(k: isize, n: isize) -> usize {
-    let mut k = k;
-    if k < 0 {
-        k = -k;
-    }
-    if k >= n {
-        k = 2 * (n - 1) - k;
-    }
-    k.clamp(0, n - 1) as usize
-}
-
-const A97: f32 = -1.586_134_3;
-const B97: f32 = -0.052_980_118;
-const G97: f32 = 0.882_911_1;
-const D97: f32 = 0.443_506_87;
-const K97: f32 = 1.230_174_1;
-
-/// `dst -= c · (a + b)` over whole rows.
-fn row_lift(dst: &mut [f32], a: &[f32], b: &[f32], c: f32) {
-    use crate::codec::simd::F4;
-    let n = dst.len().min(a.len()).min(b.len());
-    let cv = F4::splat(c);
-    let mut i = 0;
-    while i + 4 <= n {
-        let v = F4::load(&dst[i..]) - cv * (F4::load(&a[i..]) + F4::load(&b[i..]));
-        v.store(&mut dst[i..]);
-        i += 4;
-    }
-    while i < n {
-        dst[i] -= c * (a[i] + b[i]);
-        i += 1;
-    }
-}
-
-/// The two wavelets, as sample types: `f32` runs the irreversible 9/7,
-/// `i32` the reversible 5/3.
-trait Wavelet: Copy + Default + Send + Sync {
-    /// A lone sample at an odd coordinate.
-    fn half(x: &mut [Self]);
-    /// Scaling of the low (`true`) or high rows before the vertical steps.
-    fn scale(x: &mut [Self], low: bool);
-    /// The vertical lifting steps, each on low (`true`) or high rows.
-    const STEPS: &'static [bool];
-    /// Step `k` on row `dst` from its neighbours `a` and `b`.
-    fn step(k: usize, dst: &mut [Self], a: &[Self], b: &[Self]);
-}
-
-impl Wavelet for f32 {
-    fn half(x: &mut [f32]) {
-        x.iter_mut().for_each(|v| *v /= 2.0);
-    }
-    fn scale(x: &mut [f32], low: bool) {
-        let s = if low { K97 } else { 1.0 / K97 };
-        x.iter_mut().for_each(|v| *v *= s);
-    }
-    const STEPS: &'static [bool] = &[true, false, true, false];
-    fn step(k: usize, dst: &mut [f32], a: &[f32], b: &[f32]) {
-        row_lift(dst, a, b, [D97, G97, B97, A97][k]);
-    }
-}
-
-impl Wavelet for i32 {
-    fn half(x: &mut [i32]) {
-        x.iter_mut().for_each(|v| *v /= 2);
-    }
-    fn scale(_: &mut [i32], _: bool) {}
-    const STEPS: &'static [bool] = &[true, false];
-    fn step(k: usize, dst: &mut [i32], a: &[i32], b: &[i32]) {
-        if k == 0 {
-            for ((d, &l), &r) in dst.iter_mut().zip(a).zip(b) {
-                *d -= (l + r + 2) >> 2;
-            }
-        } else {
-            for ((d, &l), &r) in dst.iter_mut().zip(a).zip(b) {
-                *d += (l + r) >> 1;
-            }
-        }
-    }
-}
-
-/// Rows of a subband, or of the previous resolution still held as its
-/// low and high rows (`split`: the parity of the low rows), with the
-/// band's origin.
-#[derive(Clone, Copy)]
-struct Sub<'a, T> {
-    a: &'a [T],
-    b: &'a [T],
-    split: Option<usize>,
-    w: usize,
-    x0: i64,
-    y0: i64,
-}
-
-impl<'a, T: Copy> Sub<'a, T> {
-    fn band(buf: &'a [T], w: usize, x0: i64, y0: i64) -> Self {
-        Sub { a: buf, b: &[], split: None, w, x0, y0 }
-    }
-
-    /// Row `i` of the band (counted from its origin).
-    fn row(&self, i: i64) -> Option<&'a [T]> {
-        if i < 0 || self.w == 0 {
-            return None;
-        }
-        let i = i as usize;
-        let (buf, k) = match self.split {
-            None => (self.a, i),
-            Some(se) if i % 2 == se => (self.a, (i - se) / 2),
-            Some(se) => (self.b, (i - (1 - se)) / 2),
-        };
-        buf.get(k * self.w..(k + 1) * self.w)
-    }
-}
-
-/// `dst` holds the samples at positions `par`, `par + 2`… of an `n`-sample
-/// signal, `src` the others: `f` updates runs of `dst` from their left and
-/// right neighbours in `src` (mirrored at the ends).
-fn lift_split<T: Copy>(dst: &mut [T], src: &[T], par: usize, n: usize, f: impl Fn(&mut [T], &[T], &[T])) {
-    let (nd, ns) = (dst.len(), src.len());
-    if nd == 0 || ns == 0 {
-        return;
-    }
-    // Neighbours of dst[i] are src[i + d] and src[i + d + 1].
-    let d: isize = if par == 0 { -1 } else { 0 };
-    let lo = (-d) as usize;
-    let hi = ((ns as isize - 1 - d).min(nd as isize)).max(lo as isize) as usize;
-    if lo < hi {
-        let (a0, b0) = ((lo as isize + d) as usize, (lo as isize + d + 1) as usize);
-        f(&mut dst[lo..hi], &src[a0..a0 + hi - lo], &src[b0..b0 + hi - lo]);
-    }
-    let sp = 1 - par;
-    for i in (0..lo.min(nd)).chain(hi.max(lo.min(nd))..nd) {
-        let x = (par + 2 * i) as isize;
-        let l = (mirror(x - 1, n as isize) - sp) / 2;
-        let r = (mirror(x + 1, n as isize) - sp) / 2;
-        if l < ns && r < ns {
-            f(&mut dst[i..i + 1], &src[l..l + 1], &src[r..r + 1]);
-        }
-    }
-}
-
-/// Copies `n` samples of `row` from column `c0` into `out` (zeros where the
-/// band has none).
-fn gather<T: Copy + Default>(out: &mut Vec<T>, row: Option<&[T]>, c0: i64, n: usize) {
-    out.clear();
-    match row {
-        Some(r) if c0 >= 0 && c0 as usize + n <= r.len() => out.extend_from_slice(&r[c0 as usize..c0 as usize + n]),
-        Some(r) => out.extend((0..n as i64).map(|k| if c0 + k >= 0 { r.get((c0 + k) as usize).copied().unwrap_or_default() } else { T::default() })),
-        None => out.resize(n, T::default()),
-    }
-}
-
-/// Horizontal synthesis of one row from its low and high samples (lifted
-/// as two contiguous halves, then interleaved).
-fn hsynth<T: Wavelet>(out: &mut [T], l: &mut [T], h: &mut [T], x0: i32) {
-    let n = out.len();
-    let se = (x0 & 1) as usize;
-    if n == 1 {
-        if l.len() == 1 {
-            out[0] = l[0];
-        } else if h.len() == 1 {
-            T::half(h);
-            out[0] = h[0];
-        }
-        return;
-    }
-    T::scale(l, true);
-    T::scale(h, false);
-    for (k, &low) in T::STEPS.iter().enumerate() {
-        if low {
-            lift_split(l, h, se, n, |d, a, b| T::step(k, d, a, b));
-        } else {
-            lift_split(h, l, 1 - se, n, |d, a, b| T::step(k, d, a, b));
-        }
-    }
-    for (o, &v) in out.iter_mut().skip(se).step_by(2).zip(l.iter()) {
-        *o = v;
-    }
-    for (o, &v) in out.iter_mut().skip(1 - se).step_by(2).zip(h.iter()) {
-        *o = v;
-    }
-}
-
-/// Synthesises resolution `res` from the previous one (`ll`) and its three
-/// subbands: the vertically low and high rows are built and transformed
-/// horizontally, then lifted against each other vertically (whole rows at a
-/// time, vectorised). Returns them still apart (low rows, high rows, parity
-/// of the low rows), or the single row of a one-row resolution. Every pass
-/// runs on all cores.
-#[allow(clippy::type_complexity)]
-fn synth<T: Wavelet>(res: &Resolution, ll: Sub<'_, T>, hl: Sub<'_, T>, lh: Sub<'_, T>, hh: Sub<'_, T>) -> (Vec<T>, Vec<T>, Option<usize>) {
-    use crate::codec::par_bands;
-    let (nw, nh) = ((res.x1 - res.x0).max(0) as usize, (res.y1 - res.y0).max(0) as usize);
-    if nw == 0 || nh == 0 {
-        return (Vec::new(), Vec::new(), None);
-    }
-    let se = (res.y0 & 1) as usize;
-    let ne = if se == 0 { nh.div_ceil(2) } else { nh / 2 };
-    let no = nh - ne;
-    let xl = (res.x0 & 1) as usize;
-    let nl = if xl == 0 { nw.div_ceil(2) } else { nw / 2 };
-    let (rx0, ry0) = (res.x0 as i64, res.y0 as i64);
-    let build = |n: usize, par: usize, lo: Sub<'_, T>, hi: Sub<'_, T>| -> Vec<T> {
-        let mut v = vec![T::default(); n * nw];
-        par_bands(&mut v, nw, 16, |i0, band| {
-            let (mut l, mut h) = (Vec::with_capacity(nl), Vec::with_capacity(nw - nl));
-            for (di, row) in band.chunks_mut(nw).enumerate() {
-                let ay = ry0 + (par + 2 * (i0 + di)) as i64;
-                gather(&mut l, lo.row((ay >> 1) - lo.y0), ((rx0 + xl as i64) >> 1) - lo.x0, nl);
-                gather(&mut h, hi.row((ay >> 1) - hi.y0), ((rx0 + 1 - xl as i64) >> 1) - hi.x0, nw - nl);
-                hsynth(row, &mut l, &mut h, res.x0);
-                if nh > 1 {
-                    T::scale(row, par == se);
-                }
-            }
-        });
-        v
-    };
-    let mut e = build(ne, se, ll, hl);
-    let mut o = build(no, 1 - se, lh, hh);
-    if nh == 1 {
-        if ne == 1 {
-            return (e, Vec::new(), None);
-        }
-        T::half(&mut o);
-        return (o, Vec::new(), None);
-    }
-    fn vstep<T: Wavelet>(k: usize, dst: &mut [T], src: &[T], par: usize, nw: usize, nh: usize) {
-        par_bands(dst, nw, 16, |i0, band| {
-            for (di, row) in band.chunks_mut(nw).enumerate() {
-                let m = (par + 2 * (i0 + di)) as isize;
-                let sp = 1 - par;
-                let l = (mirror(m - 1, nh as isize) - sp) / 2;
-                let r = (mirror(m + 1, nh as isize) - sp) / 2;
-                T::step(k, row, &src[l * nw..(l + 1) * nw], &src[r * nw..(r + 1) * nw]);
-            }
-        });
-    }
-    for (k, &low) in T::STEPS.iter().enumerate() {
-        if low {
-            vstep(k, &mut e, &o, se, nw, nh);
-        } else {
-            vstep(k, &mut o, &e, 1 - se, nw, nh);
-        }
-    }
-    (e, o, Some(se))
-}
-
-/// Interleaves low rows `e` and high rows `o` (low rows at parity `se`),
-/// converting the samples.
-fn interleave_rows<T: Copy + Sync, U: Copy + Default + Send>(e: &[T], o: &[T], se: usize, nw: usize, nh: usize, conv: impl Fn(T) -> U + Sync) -> Vec<U> {
-    let mut out = vec![U::default(); nw * nh];
-    crate::codec::par_bands(&mut out, nw, 32, |y0, band| {
-        for (dy, row) in band.chunks_mut(nw).enumerate() {
-            let m = y0 + dy;
-            let (src, i) = if m % 2 == se { (e, (m - se) / 2) } else { (o, (m - (1 - se)) / 2) };
-            for (d, &v) in row.iter_mut().zip(&src[i * nw..(i + 1) * nw]) {
-                *d = conv(v);
-            }
-        }
-    });
-    out
-}
-
 /// A tile component's subbands, in reconstruction order: real-valued
 /// (9/7) or integer (5/3).
 enum Bands {
@@ -1157,105 +886,283 @@ enum Bands {
     I(Vec<Vec<i32>>),
 }
 
-/// Reconstructs a tile component from its subbands (up to `max_r`).
-fn reconstruct(tc: &TileComp, bands: &Bands, max_r: usize) -> (Vec<f32>, usize, usize) {
-    fn run<T: Wavelet, U: Copy + Default + Send>(tc: &TileComp, bufs: &[Vec<T>], max_r: usize, conv: impl Fn(T) -> U + Sync) -> (Vec<U>, usize, usize) {
-        let r0 = &tc.res[0];
-        let mut w = (r0.x1 - r0.x0).max(0) as usize;
-        let mut h = (r0.y1 - r0.y0).max(0) as usize;
-        let mut cur: Option<(Vec<T>, Vec<T>, Option<usize>)> = None;
-        for r in 1..=max_r {
-            let (res, prev) = (&tc.res[r], &tc.res[r - 1]);
-            let bi = 1 + (r - 1) * 3;
-            let sub = |k: usize| {
-                let b = &res.bands[k];
-                Sub::band(&bufs[bi + k][..], (b.x1 - b.x0).max(0) as usize, b.x0 as i64, b.y0 as i64)
-            };
-            let (px0, py0) = (prev.x0 as i64, prev.y0 as i64);
-            let ll = match &cur {
-                None => Sub::band(&bufs[0][..], w, px0, py0),
-                Some((a, b, split)) => Sub { a, b, split: *split, w, x0: px0, y0: py0 },
-            };
-            let next = synth(res, ll, sub(0), sub(1), sub(2));
-            cur = Some(next);
-            w = (res.x1 - res.x0).max(0) as usize;
-            h = (res.y1 - res.y0).max(0) as usize;
+/// The last synthesis of a tile component, from which its rows come.
+enum Last<'a> {
+    F(Level<'a, f32>),
+    I(Level<'a, i32>),
+}
+
+enum Rows<'a> {
+    F(dwt::Rows<'a, f32>),
+    I(dwt::Rows<'a, i32>),
+}
+
+/// A row of samples.
+enum Row<'a> {
+    F(&'a [f32]),
+    I(&'a [i32]),
+}
+
+impl Last<'_> {
+    fn rows(&self, y: usize) -> Rows<'_> {
+        match self {
+            Last::F(l) => Rows::F(l.rows(y)),
+            Last::I(l) => Rows::I(l.rows(y)),
         }
-        let out = match cur {
-            None => bufs[0].iter().map(|&v| conv(v)).collect(),
-            Some((a, _, None)) => a.into_iter().map(conv).collect(),
-            Some((e, o, Some(se))) => interleave_rows(&e, &o, se, w, h, conv),
-        };
-        (out, w, h)
-    }
-    match bands {
-        Bands::F(b) => run(tc, b, max_r, |v| v),
-        Bands::I(b) => run(tc, b, max_r, |v| v as f32),
     }
 }
 
-/// Inverse component transform in place: RCT (`rev`) or ICT.
-fn inverse_mct(p0: &mut [f32], p1: &mut [f32], p2: &mut [f32], rev: bool) {
-    use crate::codec::simd::F4;
-    let n = p0.len().min(p1.len()).min(p2.len());
-    let mut i = 0;
-    if !rev {
-        while i + 4 <= n {
-            let (y0, y1, y2) = (F4::load(&p0[i..]), F4::load(&p1[i..]), F4::load(&p2[i..]));
-            (y0 + F4::splat(1.402) * y2).store(&mut p0[i..]);
-            (y0 - F4::splat(0.344_13) * y1 - F4::splat(0.714_14) * y2).store(&mut p1[i..]);
-            (y0 + F4::splat(1.772) * y1).store(&mut p2[i..]);
-            i += 4;
+impl Rows<'_> {
+    fn next(&mut self) -> Row<'_> {
+        match self {
+            Rows::F(r) => Row::F(r.next_row()),
+            Rows::I(r) => Row::I(r.next_row()),
         }
     }
-    for i in i..n {
-        let (y0, y1, y2) = (p0[i], p1[i], p2[i]);
-        let (r, g, b) = if rev {
-            let g = y0 - ((y1 + y2) / 4.0).floor();
-            (y2 + g, g, y1 + g)
+}
+
+impl Row<'_> {
+    fn reals(&self, to: &mut Vec<f32>) {
+        to.clear();
+        match self {
+            Row::F(r) => to.extend_from_slice(r),
+            Row::I(r) => to.extend(r.iter().map(|&v| v as f32)),
+        }
+    }
+}
+
+/// Resolution `r` of a tile component from its subbands `bufs` and, after
+/// the first, the resolution before it.
+fn level<'a, T: Wavelet>(tc: &TileComp, bufs: &'a [Vec<T>], r: usize, before: &'a [T]) -> Level<'a, T> {
+    let res = &tc.res[r];
+    let (w, h) = ((res.x1 - res.x0).max(0) as usize, (res.y1 - res.y0).max(0) as usize);
+    let sub = |x0: i32, y0: i32, x1: i32, buf: &'a [T]| Sub { buf, w: (x1 - x0).max(0) as usize, x0: x0 as i64, y0: y0 as i64 };
+    if r == 0 {
+        return Level { x0: res.x0, y0: res.y0, w, h, ll: sub(res.x0, res.y0, res.x1, &bufs[0]), bands: None };
+    }
+    let first = 1 + (r - 1) * 3;
+    let band = |k: usize| sub(res.bands[k].x0, res.bands[k].y0, res.bands[k].x1, &bufs[first + k]);
+    let prev = &tc.res[r - 1];
+    let ll = if r == 1 { &bufs[0][..] } else { before };
+    Level { x0: res.x0, y0: res.y0, w, h, ll: sub(prev.x0, prev.y0, prev.x1, ll), bands: Some([band(0), band(1), band(2)]) }
+}
+
+/// The resolution before `max_r`, when it has to be made.
+fn before<T: Wavelet>(tc: &TileComp, bufs: &[Vec<T>], max_r: usize) -> Vec<T> {
+    (1..max_r).fold(Vec::new(), |ll, r| level(tc, bufs, r, &ll).all())
+}
+
+wide! {
+    /// Inverse reversible component transform of a row.
+    fn inverse_rct(a: &[i32], b: &[i32], c: &[i32], r: &mut [i32], g: &mut [i32], bl: &mut [i32]) {
+        let n = a.len();
+        let (b, c, r, g, bl) = (&b[..n], &c[..n], &mut r[..n], &mut g[..n], &mut bl[..n]);
+        for i in 0..n {
+            let v = a[i].wrapping_sub(b[i].wrapping_add(c[i]) >> 2);
+            r[i] = c[i].wrapping_add(v);
+            g[i] = v;
+            bl[i] = b[i].wrapping_add(v);
+        }
+    }
+}
+
+wide! {
+    /// Inverse component transform of a row in place: irreversible, or
+    /// reversible (`rev`) on real samples.
+    fn inverse_mct(p0: &mut [f32], p1: &mut [f32], p2: &mut [f32], rev: bool) {
+        let n = p0.len();
+        let (p1, p2) = (&mut p1[..n], &mut p2[..n]);
+        for i in 0..n {
+            let (y0, y1, y2) = (p0[i], p1[i], p2[i]);
+            (p0[i], p1[i], p2[i]) = if rev {
+                let g = y0 - ((y1 + y2) / 4.0).floor();
+                (y2 + g, g, y1 + g)
+            } else {
+                (y0 + 1.402 * y2, y0 - 0.344_13 * y1 - 0.714_14 * y2, y0 + 1.772 * y1)
+            };
+        }
+    }
+}
+
+wide! {
+    /// Rounds samples to 0–255 (`shift` + ½ moves them there).
+    fn bytes_of_reals(d: &mut [u8], s: &[f32], shift: f32) {
+        for (o, &v) in d.iter_mut().zip(s) {
+            // max() first: a NaN becomes 0.
+            // SAFETY: the value is between 0.5 and 255.5.
+            *o = unsafe { ((v + shift).max(0.0).min(255.0) + 0.5).to_int_unchecked::<i32>() } as u8;
+        }
+    }
+}
+
+wide! {
+    fn bytes_of_ints(d: &mut [u8], s: &[i32], shift: i32) {
+        for (o, &v) in d.iter_mut().zip(s) {
+            *o = v.saturating_add(shift).clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// How a component's samples become bytes: the DC level shift, then the
+/// range of its precision to 0–255.
+struct Depth {
+    prec: u32,
+    signed: bool,
+}
+
+impl Depth {
+    fn reals(&self, d: &mut [u8], s: &[f32]) {
+        let half = (1u64 << (self.prec - 1)) as f32;
+        let maxv = ((1u64 << self.prec) - 1) as f32;
+        let scale = 255.0 / maxv;
+        if self.signed || self.prec > 24 {
+            let (shift, min, max, off) = if self.signed { (0.0, -half, maxv - half, half) } else { (half, 0.0, maxv, 0.0) };
+            for (o, &v) in d.iter_mut().zip(s) {
+                let s = (v + shift).round().clamp(min, max) + off;
+                *o = (s * scale + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        } else if self.prec == 8 {
+            bytes_of_reals(d, s, half);
         } else {
-            (y0 + 1.402 * y2, y0 - 0.344_13 * y1 - 0.714_14 * y2, y0 + 1.772 * y1)
-        };
-        p0[i] = r;
-        p1[i] = g;
-        p2[i] = b;
+            // Clamped first, the value is not negative: rounding is
+            // truncation of v + ½ (vectorises, unlike round()).
+            for (o, &v) in d.iter_mut().zip(s) {
+                // max() first: a NaN becomes 0, so both values below are
+                // finite and in range.
+                let s = (v + half).max(0.0).min(maxv) + 0.5;
+                // SAFETY: 0.5 ≤ s ≤ maxv + 0.5 ≤ 2²⁴ + 0.5.
+                let s = unsafe { s.to_int_unchecked::<i32>() } as f32;
+                // SAFETY: 0.5 ≤ s · scale + 0.5 ≤ 255.5.
+                *o = unsafe { (s * scale + 0.5).to_int_unchecked::<i32>() } as u8;
+            }
+        }
+    }
+
+    fn ints(&self, d: &mut [u8], s: &[i32], spare: &mut Vec<f32>) {
+        if self.prec == 8 && !self.signed {
+            return bytes_of_ints(d, s, 128);
+        }
+        Row::I(s).reals(spare);
+        self.reals(d, spare);
+    }
+
+    fn row(&self, d: &mut [u8], s: Row<'_>, spare: &mut Vec<f32>) {
+        match s {
+            Row::F(s) => self.reals(d, s),
+            Row::I(s) => self.ints(d, s, spare),
+        }
     }
 }
 
-/// One code block for Tier-1: data, segments, size, band kind, magnitude
-/// bits, zero bit planes, passes, style; then ROI shift, reversibility and
-/// step for the dequantisation.
-type BlockJob<'a> = (&'a [u8], &'a [(u32, u32)], usize, usize, u8, u32, u32, u32, u8, u32, bool, f32);
-
-/// Dequantised code-block samples.
-enum Coefs {
-    F(Vec<f32>),
-    I(Vec<i32>),
-}
-
-/// Tier-1 decodes and dequantises code blocks on all cores (each job is
-/// independent).
-fn decode_blocks(jobs: &[BlockJob<'_>]) -> Vec<Coefs> {
-    let run = |j: &BlockJob<'_>| {
-        let roi = j.9;
-        let mut v = t1::decode_block(j.0, j.1, j.2, j.3, j.4, j.5, j.6, j.7, j.8);
-        for v in v.iter_mut() {
-            if roi > 0 {
-                let mag = v.unsigned_abs();
-                if mag >= (1u32 << roi.min(30)) {
-                    *v = v.signum() * (mag >> roi) as i32;
+/// Makes the rows of one component, or of three under a component
+/// transform, from row `y` on and writes them as bytes into `outs` (rows
+/// `stride` apart, the tile's samples at column `x`).
+fn finish(parts: &[(&Last<'_>, Depth)], rev: bool, y: usize, mut outs: Vec<&mut [u8]>, stride: usize, x: usize, w: usize) {
+    let n = outs.first().map_or(0, |o| o.len() / stride);
+    let mut rows: Vec<Rows<'_>> = parts.iter().map(|p| p.0.rows(y)).collect();
+    let mut spare = Vec::new();
+    let mut ints = [vec![0; w], vec![0; w], vec![0; w]];
+    let mut reals = [Vec::new(), Vec::new(), Vec::new()];
+    for i in 0..n {
+        let at = i * stride + x..i * stride + x + w;
+        match &mut rows[..] {
+            [a, b, c] => {
+                let (a, b, c) = (a.next(), b.next(), c.next());
+                if let (Row::I(a), Row::I(b), Row::I(c), true) = (&a, &b, &c, rev) {
+                    let [p, q, r] = &mut ints;
+                    inverse_rct(a, b, c, p, q, r);
+                    for ((o, p), s) in outs.iter_mut().zip(parts).zip(&ints) {
+                        p.1.ints(&mut o[at.clone()], s, &mut spare);
+                    }
+                } else {
+                    let [p, q, r] = &mut reals;
+                    a.reals(p);
+                    b.reals(q);
+                    c.reals(r);
+                    inverse_mct(p, q, r, rev);
+                    for ((o, p), s) in outs.iter_mut().zip(parts).zip(&reals) {
+                        p.1.reals(&mut o[at.clone()], s);
+                    }
+                }
+            }
+            rows => {
+                for ((o, p), r) in outs.iter_mut().zip(parts).zip(rows) {
+                    p.1.row(&mut o[at.clone()], r.next(), &mut spare);
                 }
             }
         }
-        if j.10 {
-            v.iter_mut().for_each(|v| *v /= 2);
-            Coefs::I(v)
-        } else {
-            let step = j.11;
-            Coefs::F(v.into_iter().map(|v| v as f32 * step / 2.0).collect())
-        }
-    };
-    crate::codec::par_map(jobs, run)
+    }
+}
+
+/// One code block for Tier-1, and where its samples go.
+struct BlockJob<'a> {
+    block: &'a CodeBlock,
+    /// Band kind, magnitude bits, code-block style, ROI shift, step.
+    kind: u8,
+    mb: u32,
+    style: u8,
+    roi: u32,
+    step: f32,
+    to: Place,
+}
+
+/// The first of a block's samples in its band, and the band's row length.
+#[derive(Clone, Copy)]
+enum Place {
+    F(*mut f32, usize),
+    I(*mut i32, usize),
+}
+
+// SAFETY: the blocks of a band do not overlap, and each is written by the
+// one thread that decodes it.
+unsafe impl Sync for BlockJob<'_> {}
+
+/// Tier-1 decodes code blocks on all cores and dequantises them into their
+/// bands.
+///
+/// # Safety
+/// Every job's block must lie inside the band buffer its place points into,
+/// and no two of them may overlap.
+unsafe fn decode_blocks(jobs: &[BlockJob<'_>]) {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<t1::Scratch> = std::cell::RefCell::default();
+    }
+    /// A sample with its sign on top, plus what is missing of it, in halves.
+    #[inline(always)]
+    fn doubled(m: u32, half: u32, roi: u32) -> i32 {
+        let v = if m == 0 { 0 } else { (m << 1) + half };
+        let v = if roi > 0 && v >= 1 << roi.min(30) { v >> roi.min(31) } else { v };
+        v as i32
+    }
+    crate::codec::par_map(jobs, |j| {
+        SCRATCH.with_borrow_mut(|scratch| {
+            let b = j.block;
+            let (w, h) = ((b.x1 - b.x0) as usize, (b.y1 - b.y0) as usize);
+            let out = t1::decode_block(scratch, &b.data, &b.segs, w, h, j.kind, j.mb, b.zero_bp, b.passes, j.style);
+            let (half, roi) = (out.half, j.roi);
+            for (y, row) in out.samples.chunks_exact(w.max(1)).enumerate() {
+                match j.to {
+                    Place::I(p, stride) => {
+                        // SAFETY: the caller's promise.
+                        let to = unsafe { std::slice::from_raw_parts_mut(p.add(y * stride), w) };
+                        for (d, &m) in to.iter_mut().zip(row) {
+                            let sign = m as i32 >> 31;
+                            *d = ((doubled(m & 0x7FFF_FFFF, half, roi) >> 1) ^ sign) - sign;
+                        }
+                    }
+                    Place::F(p, stride) => {
+                        let step = j.step / 2.0;
+                        // SAFETY: the caller's promise.
+                        let to = unsafe { std::slice::from_raw_parts_mut(p.add(y * stride), w) };
+                        for (d, &m) in to.iter_mut().zip(row) {
+                            let v = doubled(m & 0x7FFF_FFFF, half, roi) as f32 * step;
+                            *d = f32::from_bits(v.to_bits() | m & 0x8000_0000);
+                        }
+                    }
+                }
+            }
+        })
+    });
 }
 
 pub fn decode(data: &[u8], opts: &JpxOptions) -> Result<JpxImage, JpxError> {
@@ -1355,9 +1262,11 @@ pub fn decode(data: &[u8], opts: &JpxOptions) -> Result<JpxImage, JpxError> {
         }
     }
     // Output planes per component at (reduced) component resolution.
-    let mut planes: Vec<Vec<f32>> = Vec::with_capacity(nc);
+    let mut planes8: Vec<Vec<u8>> = Vec::with_capacity(nc);
     let mut plane_dims: Vec<(i64, i64, usize, usize)> = Vec::new();
-    for c in &h.comps {
+    let whole = tile_params.iter().all(|t| t.is_some());
+    let depth = |ci: usize| Depth { prec: h.comps[ci].prec, signed: h.comps[ci].signed };
+    for (ci, c) in h.comps.iter().enumerate() {
         let sh = 1i64 << reduce;
         let cx0 = ceil_div(ceil_div(h.x0 as i64, c.dx as i64), sh);
         let cy0 = ceil_div(ceil_div(h.y0 as i64, c.dy as i64), sh);
@@ -1365,7 +1274,12 @@ pub fn decode(data: &[u8], opts: &JpxOptions) -> Result<JpxImage, JpxError> {
         let cy1 = ceil_div(ceil_div(h.y1 as i64, c.dy as i64), sh);
         let w = (cx1 - cx0).max(0) as usize;
         let hh = (cy1 - cy0).max(0) as usize;
-        planes.push(vec![0f32; w * hh]);
+        // Where a tile is missing, the middle of the range.
+        let mut none = [0];
+        if !whole {
+            depth(ci).reals(&mut none, &[0.0]);
+        }
+        planes8.push(vec![none[0]; w * hh]);
         plane_dims.push((cx0, cy0, w, hh));
     }
     let mut ppm_pos = 0usize;
@@ -1405,35 +1319,14 @@ pub fn decode(data: &[u8], opts: &JpxOptions) -> Result<JpxImage, JpxError> {
                 break;
             }
         }
-        // Tier-1 on all code blocks of the tile at once, then
-        // reconstruction per component (in parallel).
-        let mut jobs = Vec::new();
-        let mut places = Vec::new();
-        for (ci, tc) in tcs.iter().enumerate() {
-            let cod = &params.cod[ci];
-            let max_r = (cod.levels - reduce) as usize;
-            let mut bi = 0;
-            for r in 0..=max_r {
-                for band in &tc.res[r].bands {
-                    for cb in &band.blocks {
-                        if cb.passes == 0 || cb.data.is_empty() {
-                            continue;
-                        }
-                        let (cw, ch) = ((cb.x1 - cb.x0) as usize, (cb.y1 - cb.y0) as usize);
-                        jobs.push((&cb.data[..], &cb.segs[..], cw, ch, band.kind, band.mb, cb.zero_bp, cb.passes, cod.cbstyle, params.roi[ci], cod.reversible, band.step));
-                        places.push((ci, bi, (cb.x0 - band.x0) as usize, (cb.y0 - band.y0) as usize, cw, ch, (band.x1 - band.x0).max(0) as usize));
-                    }
-                    bi += 1;
-                }
-            }
-        }
-        let decoded = decode_blocks(&jobs);
+        // Tier-1 on all code blocks of the tile at once, each into its
+        // band, then reconstruction per component (in parallel).
         let mut comp_bufs: Vec<Bands> = tcs
             .iter()
             .enumerate()
             .map(|(ci, tc)| {
                 let max_r = (params.cod[ci].levels - reduce) as usize;
-                let sizes = (0..=max_r).flat_map(|r| tc.res[r].bands.iter().map(|b| ((b.x1 - b.x0).max(0) * (b.y1 - b.y0).max(0)) as usize));
+                let sizes = (0..=max_r).flat_map(|r| tc.res[r].bands.iter().map(|b| (b.x1 - b.x0).max(0) as usize * (b.y1 - b.y0).max(0) as usize));
                 if params.cod[ci].reversible {
                     Bands::I(sizes.map(|n| vec![0; n]).collect())
                 } else {
@@ -1441,118 +1334,86 @@ pub fn decode(data: &[u8], opts: &JpxOptions) -> Result<JpxImage, JpxError> {
                 }
             })
             .collect();
-        // Blocks into their bands, one thread per component.
-        std::thread::scope(|s| {
-            for (ci, bufs) in comp_bufs.iter_mut().enumerate() {
-                let (places, decoded) = (&places, &decoded);
-                s.spawn(move || {
-                    for (&(pc, bi, ox, oy, cw, ch, bw), coefs) in places.iter().zip(decoded) {
-                        if pc != ci || cw == 0 {
-                            continue;
-                        }
-                        fn put<T: Copy>(buf: &mut [T], coefs: &[T], ox: usize, oy: usize, cw: usize, ch: usize, bw: usize) {
-                            for (y, src) in coefs.chunks_exact(cw).take(ch).enumerate() {
-                                let o = (oy + y) * bw + ox;
-                                if let Some(dst) = buf.get_mut(o..o + cw) {
-                                    dst.copy_from_slice(src);
-                                }
-                            }
-                        }
-                        match (&mut *bufs, coefs) {
-                            (Bands::F(b), Coefs::F(c)) => put(&mut b[bi], c, ox, oy, cw, ch, bw),
-                            (Bands::I(b), Coefs::I(c)) => put(&mut b[bi], c, ox, oy, cw, ch, bw),
-                            _ => {}
-                        }
+        let mut jobs = Vec::new();
+        for (ci, (tc, bufs)) in tcs.iter().zip(comp_bufs.iter_mut()).enumerate() {
+            let cod = &params.cod[ci];
+            let max_r = (cod.levels - reduce) as usize;
+            for (bi, band) in tc.res[..=max_r].iter().flat_map(|r| &r.bands).enumerate() {
+                let stride = (band.x1 - band.x0).max(0) as usize;
+                let (start, len) = match bufs {
+                    Bands::F(b) => (Place::F(b[bi].as_mut_ptr(), stride), b[bi].len()),
+                    Bands::I(b) => (Place::I(b[bi].as_mut_ptr(), stride), b[bi].len()),
+                };
+                for block in &band.blocks {
+                    let inside = block.x0 >= band.x0 && block.x1 <= band.x1 && block.y0 >= band.y0 && block.y1 <= band.y1;
+                    if block.passes == 0 || block.data.is_empty() || block.x1 <= block.x0 || block.y1 <= block.y0 || !inside {
+                        continue;
                     }
-                });
+                    let at = (block.y0 - band.y0) as usize * stride + (block.x0 - band.x0) as usize;
+                    debug_assert!(at < len);
+                    let to = match start {
+                        // SAFETY: the block is inside the band.
+                        Place::F(p, n) => Place::F(unsafe { p.add(at) }, n),
+                        Place::I(p, n) => Place::I(unsafe { p.add(at) }, n),
+                    };
+                    jobs.push(BlockJob { block, kind: band.kind, mb: band.mb, style: cod.cbstyle, roi: params.roi[ci], step: band.step, to });
+                }
             }
-        });
-        let mut comp_out: Vec<(Vec<f32>, usize, usize, i32, i32)> = tcs
+        }
+        // SAFETY: the blocks are inside their bands, as checked above, and
+        // are the cells of a grid.
+        unsafe { decode_blocks(&jobs) };
+        drop(jobs);
+        // The resolutions up to the one before the last, then the last one
+        // row by row through the component transform into the planes.
+        let top = |ci: usize| (params.cod[ci].levels - reduce) as usize;
+        let lower: Vec<Bands> = tcs
             .iter()
             .zip(&comp_bufs)
             .enumerate()
-            .map(|(ci, (tc, bufs))| {
-                let cod = &params.cod[ci];
-                let max_r = (cod.levels - reduce) as usize;
-                let (out, w, hgt) = reconstruct(tc, bufs, max_r);
-                (out, w, hgt, tc.res[max_r].x0, tc.res[max_r].y0)
+            .map(|(ci, (tc, bufs))| match bufs {
+                Bands::F(b) => Bands::F(vec![before(tc, b, top(ci))]),
+                Bands::I(b) => Bands::I(vec![before(tc, b, top(ci))]),
             })
             .collect();
-        // Multiple component transform.
-        if params.mct && nc >= 3 && comp_out[0].0.len() == comp_out[1].0.len() && comp_out[1].0.len() == comp_out[2].0.len() {
-            let n = comp_out[0].0.len();
+        let last: Vec<Last<'_>> = tcs
+            .iter()
+            .zip(comp_bufs.iter().zip(&lower))
+            .enumerate()
+            .filter_map(|(ci, (tc, b))| match b {
+                (Bands::F(b), Bands::F(l)) => Some(Last::F(level(tc, b, top(ci), &l[0]))),
+                (Bands::I(b), Bands::I(l)) => Some(Last::I(level(tc, b, top(ci), &l[0]))),
+                _ => None,
+            })
+            .collect();
+        let area = |ci: usize| {
+            let r = &tcs[ci].res[top(ci)];
+            (r.x0 as i64 - plane_dims[ci].0, r.y0 as i64 - plane_dims[ci].1, (r.x1 - r.x0).max(0) as usize, (r.y1 - r.y0).max(0) as usize)
+        };
+        let joined = params.mct && nc >= 3 && (1..3).all(|ci| area(ci) == area(0) && plane_dims[ci] == plane_dims[0]);
+        let mut tasks: Vec<Box<dyn FnOnce() + Send + '_>> = Vec::new();
+        let mut planes = planes8.iter_mut();
+        let mut ci = 0;
+        while ci < nc {
+            let count = if joined && ci == 0 { 3 } else { 1 };
+            let (x, y, w, hgt) = area(ci);
+            let (_, _, pw, ph) = plane_dims[ci];
+            let group: Vec<&mut Vec<u8>> = planes.by_ref().take(count).collect();
+            let comps = ci..ci + count;
+            ci += count;
+            if w == 0 || hgt == 0 || x < 0 || y < 0 || x as usize + w > pw || y as usize + hgt > ph {
+                continue;
+            }
+            let per = hgt.div_ceil(crate::codec::threads()).max(32);
+            let mut strips: Vec<_> = group.into_iter().map(|p| p[y as usize * pw..(y as usize + hgt) * pw].chunks_mut(per * pw)).collect();
             let rev = params.cod[0].reversible;
-            let (a, rest) = comp_out.split_at_mut(1);
-            let (b, c) = rest.split_at_mut(1);
-            let chunk = n.div_ceil(crate::codec::threads()).max(1 << 16);
-            std::thread::scope(|s| {
-                for ((p0, p1), p2) in a[0].0.chunks_mut(chunk).zip(b[0].0.chunks_mut(chunk)).zip(c[0].0.chunks_mut(chunk)) {
-                    s.spawn(move || inverse_mct(p0, p1, p2, rev));
-                }
-            });
-        }
-        // Place into planes.
-        for (ci, (out, w, hgt, rx0, ry0)) in comp_out.into_iter().enumerate() {
-            let (px0, py0, pw, ph) = plane_dims[ci];
-            if (rx0 as i64, ry0 as i64, w, hgt) == (px0, py0, pw, ph) && out.len() == pw * ph {
-                // The tile is the whole plane.
-                planes[ci] = out;
-                continue;
-            }
-            // Columns of the tile inside the plane.
-            let gx0 = (rx0 as i64 - px0).max(0);
-            let gx1 = (rx0 as i64 + w as i64 - px0).min(pw as i64);
-            if gx1 <= gx0 {
-                continue;
-            }
-            let sx = (gx0 - (rx0 as i64 - px0)) as usize;
-            let n = (gx1 - gx0) as usize;
-            for y in 0..hgt {
-                let gy = ry0 as i64 + y as i64 - py0;
-                if gy < 0 || gy >= ph as i64 {
-                    continue;
-                }
-                let d = gy as usize * pw + gx0 as usize;
-                planes[ci][d..d + n].copy_from_slice(&out[y * w + sx..y * w + sx + n]);
+            for from in (0..hgt).step_by(per) {
+                let outs: Vec<&mut [u8]> = strips.iter_mut().filter_map(|s| s.next()).collect();
+                let parts: Vec<(&Last<'_>, Depth)> = comps.clone().map(|ci| (&last[ci], depth(ci))).collect();
+                tasks.push(Box::new(move || finish(&parts, rev, from, outs, pw, x as usize, w)));
             }
         }
-    }
-    // Convert to 8-bit with DC level shift.
-    let mut planes8: Vec<Vec<u8>> = Vec::with_capacity(nc);
-    for (ci, c) in h.comps.iter().enumerate() {
-        let shift = if c.signed { 0.0 } else { (1u64 << (c.prec - 1)) as f32 };
-        let maxv = ((1u64 << c.prec) - 1) as f32;
-        let minv = if c.signed { -((1u64 << (c.prec - 1)) as f32) } else { 0.0 };
-        let off = if c.signed { (1u64 << (c.prec - 1)) as f32 } else { 0.0 };
-        let scale = 255.0 / maxv;
-        let src = &planes[ci];
-        let mut dst = vec![0u8; src.len()];
-        let chunk = src.len().div_ceil(crate::codec::threads()).max(1 << 16);
-        std::thread::scope(|s| {
-            for (d, sv) in dst.chunks_mut(chunk).zip(src.chunks(chunk)) {
-                s.spawn(move || {
-                    if c.signed || c.prec > 24 {
-                        for (o, &v) in d.iter_mut().zip(sv) {
-                            let s = (v + shift).round().clamp(minv, if c.signed { maxv - off } else { maxv }) + off;
-                            *o = (s * scale + 0.5).clamp(0.0, 255.0) as u8;
-                        }
-                    } else {
-                        // Clamped first, the value is not negative: rounding is
-                        // truncation of v + ½ (vectorises, unlike round()).
-                        for (o, &v) in d.iter_mut().zip(sv) {
-                            // max() first: a NaN becomes 0, so both values
-                            // below are finite and in range.
-                            let s = (v + shift).max(0.0).min(maxv) + 0.5;
-                            // SAFETY: 0.5 ≤ s ≤ maxv + 0.5 ≤ 2²⁴ + 0.5.
-                            let s = unsafe { s.to_int_unchecked::<i32>() } as f32;
-                            // SAFETY: 0.5 ≤ s · scale + 0.5 ≤ 255.5.
-                            *o = unsafe { (s * scale + 0.5).to_int_unchecked::<i32>() } as u8;
-                        }
-                    }
-                });
-            }
-        });
-        planes8.push(dst);
+        crate::codec::pool::run_all(tasks);
     }
     // Output geometry: full (reduced) image size; upsample subsampled components.
     let sh = 1i64 << reduce;
