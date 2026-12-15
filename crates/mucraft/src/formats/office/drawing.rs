@@ -54,8 +54,13 @@ impl Theme {
         t
     }
 
+    /// The part itself, when the document has one.
+    pub fn root(&self) -> Option<El<'_>> {
+        Some(self.dom.as_ref()?.root())
+    }
+
     fn elements(&self, name: &str) -> Option<El<'_>> {
-        self.dom.as_ref()?.root().at(&["themeElements", name])
+        self.root()?.at(&["themeElements", name])
     }
 
     pub fn color(&self, name: &str) -> Option<[u8; 3]> {

@@ -34,6 +34,7 @@ mod table;
 mod tabular;
 mod text;
 mod vector;
+mod visio;
 mod word;
 mod xls;
 mod xlsb;
@@ -71,6 +72,9 @@ pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
     if abw::is_abw(&String::from_utf8_lossy(&plain[..plain.len().min(2048)])) {
         return word(abw::read(plain.to_vec()), "ABW");
     }
+    if visio::is_vdx(&String::from_utf8_lossy(&d[..d.len().min(2048)])) {
+        return Some(visio::read(d.to_vec()).and_then(|p| slides::open(p, "ppt/presentation.xml", "VDX")).map(|d| Box::new(d) as Box<dyn PagedDocument>));
+    }
     if xls::is_bare(d) {
         return Some(xls::read(d, Default::default()).and_then(|p| xlsx::open(p, "xl/workbook.xml", "XLS")));
     }
@@ -106,6 +110,7 @@ pub fn open(z: Zip) -> Result<Box<dyn PagedDocument>> {
     let root = p.xml(&main).map(|d| d.root().name().to_string()).unwrap_or_default();
     match root.as_str() {
         "document" => Ok(Box::new(docx::open(p, &main)?)),
+        "VisioDocument" => Ok(Box::new(slides::open(visio::open(&p, &main)?, "ppt/presentation.xml", "VSDX")?)),
         "presentation" => Ok(Box::new(slides::open(p, &main, "PPTX")?)),
         "workbook" => xlsx::open(p, &main, "XLSX"),
         _ => Err(Error::Unsupported("this kind of Office document".into())),

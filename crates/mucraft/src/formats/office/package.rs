@@ -100,9 +100,10 @@ impl Package {
     /// The part with the document itself, and its root element's name.
     pub fn main_part(&self) -> Option<Arc<str>> {
         let r = self.rels("");
-        if let Some(p) = r.of_kind("officeDocument") {
+        // Visio has a kind of its own.
+        if let Some(p) = r.of_kind("officeDocument").or_else(|| r.of_kind("document")) {
             return Some(p.clone());
         }
-        ["word/document.xml", "xl/workbook.xml", "ppt/presentation.xml"].into_iter().find(|n| self.index.contains_key(*n) || self.own.contains_key(*n)).map(Arc::from)
+        ["word/document.xml", "xl/workbook.xml", "ppt/presentation.xml", "visio/document.xml"].into_iter().find(|n| self.index.contains_key(*n) || self.own.contains_key(*n)).map(Arc::from)
     }
 }
