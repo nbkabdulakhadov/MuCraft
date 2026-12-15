@@ -3,6 +3,7 @@
 //! file. Used for `clean`, `merge` and form filling. Edits can instead be
 //! appended as an incremental update ([`SaveMode::Incremental`]).
 
+use super::copy::{self, Output};
 use super::document::Document;
 use super::object::{Bytes, Dict, Name, ObjRef, Object, Stream};
 use crate::error::Result;
@@ -106,8 +107,8 @@ impl PdfWriter {
                     sd.set(b"Length", Object::Int(len));
                 }
                 let dict = self.import_dict(di, &sd, depth);
-                let raw = if s.id.is_some() { self.docs[di].stream_raw_decrypted(s) } else { s.raw.to_vec() };
-                let st = Object::Stream(Arc::new(Stream { dict, raw: Bytes::from_vec(raw), id: None }));
+                let raw = if s.id.is_some() && self.docs[di].is_encrypted() { Bytes::from_vec(self.docs[di].stream_raw_decrypted(s)) } else { s.raw.clone() };
+                let st = Object::Stream(Arc::new(Stream { dict, raw, id: None }));
                 if depth == 0 {
                     st
                 } else {
@@ -144,91 +145,64 @@ impl PdfWriter {
         }
     }
 
-    fn filters_of(d: &Dict) -> Vec<Vec<u8>> {
-        match d.get(b"Filter") {
-            Some(Object::Name(n)) => vec![n.as_bytes().to_vec()],
-            Some(Object::Array(a)) => a.iter().filter_map(|x| x.as_name().map(|n| n.to_vec())).collect(),
-            _ => vec![],
-        }
+    /// Serialises the file with catalog `root` (and optional info dict).
+    pub fn write(&mut self, root: Object, info: Option<Object>) -> Vec<u8> {
+        self.write_parts(root, info).into_vec()
     }
 
-    /// Applies decompress/compress options to a stream.
-    fn process_stream(&self, s: &Stream) -> (Dict, Vec<u8>) {
-        let mut dict = s.dict.clone();
-        let mut data = s.raw.to_vec();
-        let filters = Self::filters_of(&dict);
-        if self.opts.decompress && !filters.is_empty() && filters.iter().all(|f| GENERIC_FILTERS.contains(&f.as_slice())) {
-            let tmp = Stream { dict: dict.clone(), raw: Bytes::from_vec(data.clone()), id: None };
+    /// The same, in pieces that can be written to a file at once.
+    pub fn write_parts(&mut self, root: Object, info: Option<Object>) -> Output {
+        self.drain();
+        let sf = |s: &Stream| {
+            let (d, b) = process_stream(&self.opts, s);
+            (d, b.to_vec())
+        };
+        if self.opts.linearize {
+            if let Some(v) = super::linearize::write_linearized(&self.objs, &root, info.as_ref(), &sf) {
+                return Output::from_vec(v);
+            }
+        }
+        if self.opts.object_streams {
+            return Output::from_vec(super::linearize::write_object_streams(&self.objs, &root, info.as_ref(), &sf));
+        }
+        let items: Vec<copy::Item> = self.objs[1..].iter().map(|o| copy::Item { obj: o.as_ref().unwrap_or(&Object::Null), doc: None }).collect();
+        copy::file(&items, &|r| r.num, &root, info.as_ref(), self.opts)
+    }
+}
+
+fn filters_of(d: &Dict) -> Vec<Vec<u8>> {
+    match d.get(b"Filter") {
+        Some(Object::Name(n)) => vec![n.as_bytes().to_vec()],
+        Some(Object::Array(a)) => a.iter().filter_map(|x| x.as_name().map(|n| n.to_vec())).collect(),
+        _ => vec![],
+    }
+}
+
+/// Applies decompress/compress options to a stream.
+pub(super) fn process_stream(opts: &WriteOptions, s: &Stream) -> (Dict, Bytes) {
+    let mut dict = s.dict.clone();
+    let mut data = s.raw.clone();
+    if opts.decompress {
+        let filters = filters_of(&dict);
+        if !filters.is_empty() && filters.iter().all(|f| GENERIC_FILTERS.contains(&f.as_slice())) {
+            let tmp = Stream { dict: dict.clone(), raw: data.clone(), id: None };
             if let Ok(d) = super::stream::decode_direct(&tmp) {
-                data = d;
+                data = Bytes::from_vec(d);
                 dict.remove(b"Filter");
                 dict.remove(b"DecodeParms");
             }
         }
-        let filters = Self::filters_of(&dict);
-        if self.opts.compress && filters.is_empty() && data.len() > 32 {
-            let z = filter::flate_encode(&data, 6);
-            if z.len() < data.len() {
-                data = z;
-                dict.set(b"Filter", Object::name(b"FlateDecode"));
-                dict.remove(b"DecodeParms");
-            }
-        }
-        dict.set(b"Length", Object::Int(data.len() as i64));
-        (dict, data)
     }
-
-    /// Serialises the file with catalog `root` (and optional info dict).
-    pub fn write(&mut self, root: Object, info: Option<Object>) -> Vec<u8> {
-        self.drain();
-        let sf = |s: &Stream| self.process_stream(s);
-        if self.opts.linearize {
-            if let Some(v) = super::linearize::write_linearized(&self.objs, &root, info.as_ref(), &sf) {
-                return v;
-            }
+    if opts.compress && data.len() > 32 && filters_of(&dict).is_empty() {
+        let z = filter::flate_encode(&data, 6);
+        if z.len() < data.len() {
+            data = Bytes::from_vec(z);
+            dict.set(b"Filter", Object::name(b"FlateDecode"));
+            dict.remove(b"DecodeParms");
         }
-        if self.opts.object_streams {
-            return super::linearize::write_object_streams(&self.objs, &root, info.as_ref(), &sf);
-        }
-        let mut out: Vec<u8> = Vec::new();
-        out.extend_from_slice(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
-        let n = self.objs.len();
-        let mut offsets = vec![0usize; n];
-        for i in 1..n {
-            offsets[i] = out.len();
-            let _ = write!(out, "{i} 0 obj\n");
-            match &self.objs[i] {
-                Some(Object::Stream(s)) => {
-                    let (dict, data) = self.process_stream(s);
-                    write_dict(&mut out, &dict);
-                    out.extend_from_slice(b"\nstream\n");
-                    out.extend_from_slice(&data);
-                    out.extend_from_slice(b"\nendstream");
-                }
-                Some(o) => write_obj(&mut out, o),
-                None => out.extend_from_slice(b"null"),
-            }
-            out.extend_from_slice(b"\nendobj\n");
-        }
-        let xref = out.len();
-        let _ = write!(out, "xref\n0 {n}\n0000000000 65535 f \n");
-        for off in offsets.iter().skip(1) {
-            let _ = write!(out, "{off:010} 00000 n \n");
-        }
-        let mut trailer = Dict::new();
-        trailer.set(b"Size", Object::Int(n as i64));
-        trailer.set(b"Root", root);
-        if let Some(i) = info {
-            trailer.set(b"Info", i);
-        }
-        // A fresh file ID (derived from content).
-        let id = crate::crypt::md5(&out[..out.len().min(1 << 20)]);
-        trailer.set(b"ID", Object::from(vec![Object::string(&id), Object::string(&id)]));
-        out.extend_from_slice(b"trailer\n");
-        write_dict(&mut out, &trailer);
-        let _ = write!(out, "\nstartxref\n{xref}\n%%EOF\n");
-        out
     }
+    dict.set(b"Length", Object::Int(data.len() as i64));
+    (dict, data)
 }
 
 // ---------------------------------------------------------------------------
@@ -238,9 +212,7 @@ pub fn write_obj(out: &mut Vec<u8>, o: &Object) {
     match o {
         Object::Null => out.extend_from_slice(b"null"),
         Object::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
-        Object::Int(i) => {
-            let _ = write!(out, "{i}");
-        }
+        Object::Int(i) => write_int(out, *i),
         Object::Real(r) => write_real(out, *r),
         Object::String(s) => write_string(out, s),
         Object::Name(n) => write_name(out, n),
@@ -257,7 +229,10 @@ pub fn write_obj(out: &mut Vec<u8>, o: &Object) {
         Object::Dict(d) => write_dict(out, d),
         Object::Stream(s) => write_dict(out, &s.dict),
         Object::Ref(r) => {
-            let _ = write!(out, "{} {} R", r.num, r.gen);
+            write_int(out, r.num as i64);
+            out.push(b' ');
+            write_int(out, r.gen as i64);
+            out.extend_from_slice(b" R");
         }
     }
 }
@@ -272,27 +247,76 @@ pub fn write_dict(out: &mut Vec<u8>, d: &Dict) {
     out.extend_from_slice(b">>");
 }
 
+/// An integer in decimal digits.
+pub(super) fn write_int(out: &mut Vec<u8>, v: i64) {
+    let mut d = [0u8; 20];
+    let mut at = d.len();
+    let mut n = v.unsigned_abs();
+    loop {
+        at -= 1;
+        d[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if v < 0 {
+        out.push(b'-');
+    }
+    out.extend_from_slice(&d[at..]);
+}
+
 fn write_real(out: &mut Vec<u8>, r: f64) {
     if !r.is_finite() {
         out.push(b'0');
         return;
     }
     if r == r.trunc() && r.abs() < 1e15 {
-        let _ = write!(out, "{}", r as i64);
+        return write_int(out, r as i64);
+    }
+    if r.abs() >= 1e9 {
+        let s = format!("{r:.6}");
+        out.extend_from_slice(s.trim_end_matches('0').trim_end_matches('.').as_bytes());
         return;
     }
-    let s = format!("{r:.6}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    out.extend_from_slice(if s == "-0" { b"0" } else { s.as_bytes() });
+    // In millionths, without the zeros at the end.
+    let v = (r.abs() * 1e6).round() as i64;
+    if v == 0 {
+        out.push(b'0');
+        return;
+    }
+    if r < 0.0 {
+        out.push(b'-');
+    }
+    write_int(out, v / 1_000_000);
+    let (mut f, mut n) = (v % 1_000_000, 6);
+    if f > 0 {
+        while f % 10 == 0 {
+            f /= 10;
+            n -= 1;
+        }
+        out.push(b'.');
+        let at = out.len();
+        out.resize(at + n, b'0');
+        for d in out[at..].iter_mut().rev() {
+            *d = b'0' + (f % 10) as u8;
+            f /= 10;
+        }
+    }
 }
 
-fn write_name(out: &mut Vec<u8>, n: &Name) {
+pub(super) fn write_name(out: &mut Vec<u8>, n: &Name) {
+    let plain = |c: &u8| !(*c <= b' ' || *c >= 0x7F || matches!(c, b'#' | b'/' | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'%'));
+    let b = n.as_bytes();
     out.push(b'/');
-    for &c in n.as_bytes() {
-        if c <= b' ' || c >= 0x7F || matches!(c, b'#' | b'/' | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'%') {
-            let _ = write!(out, "#{c:02X}");
-        } else {
+    if b.iter().all(plain) {
+        return out.extend_from_slice(b);
+    }
+    for &c in b {
+        if plain(&c) {
             out.push(c);
+        } else {
+            let _ = write!(out, "#{c:02X}");
         }
     }
 }
@@ -379,20 +403,31 @@ pub fn save_changes_info(doc: &Document, changes: Vec<(ObjRef, Object)>, info: O
 /// Rewrites a document (garbage-collected, renumbered, unencrypted).
 /// With `pages`, only those pages (0-based) are kept.
 pub fn clean(doc: &Document, pages: Option<&[usize]>, opts: WriteOptions) -> Result<Vec<u8>> {
+    clean_parts(doc, pages, opts).map(Output::into_vec)
+}
+
+/// The same, in pieces that can be written to a file at once.
+pub fn clean_parts(doc: &Document, pages: Option<&[usize]>, opts: WriteOptions) -> Result<Output> {
     match pages {
+        None if !opts.linearize && !opts.object_streams => Ok(copy::whole(doc, opts)),
         None => {
             let mut w = PdfWriter::new(vec![doc.clone()], opts);
             let root_src = doc.trailer().get(b"Root").cloned().unwrap_or(Object::Null);
             let root = w.import(0, &root_src);
             let info = doc.trailer().get(b"Info").cloned().map(|i| w.import(0, &i)).filter(|o| !o.is_null());
-            Ok(w.write(root, info))
+            Ok(w.write_parts(root, info))
         }
-        Some(p) => merge(&[(doc.clone(), p.to_vec())], opts),
+        Some(p) => merge_parts(&[(doc.clone(), p.to_vec())], opts),
     }
 }
 
 /// Builds a new document from pages of several documents.
 pub fn merge(inputs: &[(Document, Vec<usize>)], opts: WriteOptions) -> Result<Vec<u8>> {
+    merge_parts(inputs, opts).map(Output::into_vec)
+}
+
+/// The same, in pieces that can be written to a file at once.
+pub fn merge_parts(inputs: &[(Document, Vec<usize>)], opts: WriteOptions) -> Result<Output> {
     let docs: Vec<Document> = inputs.iter().map(|(d, _)| d.clone()).collect();
     let mut w = PdfWriter::new(docs, opts);
     // Unselected pages, the old page tree and catalog must not be dragged in
@@ -471,7 +506,7 @@ pub fn merge(inputs: &[(Document, Vec<usize>)], opts: WriteOptions) -> Result<Ve
     cat.set(b"Type", Object::name(b"Catalog"));
     cat.set(b"Pages", Object::Ref(ObjRef::new(pages_num, 0)));
     let root = w.add(Object::from(cat));
-    Ok(w.write(root, None))
+    Ok(w.write_parts(root, None))
 }
 
 #[cfg(test)]

@@ -1,5 +1,7 @@
 //! Small internal utilities.
 
+pub mod file;
+
 use std::hash::{BuildHasherDefault, Hasher};
 
 /// Fast non-cryptographic hasher for small integer keys (FxHash-style).

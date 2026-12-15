@@ -85,8 +85,7 @@ impl std::fmt::Debug for Document {
 
 impl Document {
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Document> {
-        let data = std::fs::read(path)?;
-        Document::from_bytes(data)
+        Document::from_shared(crate::util::file::read(path.as_ref())?)
     }
 
     pub fn from_bytes(data: Vec<u8>) -> Result<Document> {
@@ -428,6 +427,15 @@ impl Document {
             encrypt_metadata: cs.encrypt_metadata,
             encrypt_dict: enc,
         })
+    }
+
+    /// Decodes the streams that hold other objects, on all cores: all of
+    /// them are needed soon.
+    pub(super) fn load_all_object_streams(&self) {
+        let mut list: Vec<u32> = self.inner.entries.iter().flatten().filter_map(|e| if let XrefEntry::InStream { stm, .. } = e { Some(*stm) } else { None }).collect();
+        list.sort_unstable();
+        list.dedup();
+        crate::codec::par_map(&list, |s| drop(self.load_objstm(*s)));
     }
 
     pub fn object_count(&self) -> usize {

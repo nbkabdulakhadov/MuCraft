@@ -174,11 +174,7 @@ fn other_info(file: &str, d: &mucraft::AnyDocument) {
 fn other_draw(a: &Args, d: &mucraft::AnyDocument, fmt: &str) {
     let pages = parse_pages(a.pages.as_deref(), d.page_count());
     if fmt == "txt" || fmt == "text" {
-        let out: String = pages.iter().map(|&p| d.text(p) + "\u{c}").collect();
-        match &a.out {
-            Some(o) => std::fs::write(o, out).unwrap_or_else(|e| eprintln!("error: {e}")),
-            None => print!("{out}"),
-        }
+        write_texts(&pages, a, &|p| Some(d.text(p)));
         return;
     }
     let pattern = a.out.clone().unwrap_or_else(|| format!("out%d.{fmt}"));
@@ -300,6 +296,49 @@ fn render_pages(pages: &[usize], threads: usize, render: &(dyn Fn(usize, Vec<u8>
     });
 }
 
+/// Writes the text of pages, each followed by a form feed, to the output
+/// file or the standard output. Pages are read on all cores.
+fn write_texts(pages: &[usize], a: &Args, text: &(dyn Fn(usize) -> Option<String> + Sync)) {
+    let total = if a.threads > 0 { a.threads } else { std::thread::available_parallelism().map_or(1, |n| n.get()) };
+    let workers = total.min(pages.len().div_ceil(2).max(1));
+    // A few pages at a time, so that threads seldom meet.
+    let step = (pages.len() / (workers * 16)).clamp(1, 32);
+    let parts: Vec<std::sync::OnceLock<String>> = pages.chunks(step).map(|_| Default::default()).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || loop {
+        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(cell) = parts.get(i) else { break };
+        let mut out = String::new();
+        for &p in pages[i * step..].iter().take(step) {
+            if let Some(t) = text(p) {
+                out.push_str(&t);
+                out.push('\u{c}');
+            }
+        }
+        let _ = cell.set(out);
+    };
+    std::thread::scope(|s| {
+        for _ in 1..workers {
+            s.spawn(work);
+        }
+        work();
+    });
+    let parts: Vec<&[u8]> = parts.iter().filter_map(|p| p.get()).map(|p| p.as_bytes()).collect();
+    let r = match a.out.as_ref().filter(|o| *o != "-") {
+        Some(o) => mucraft::util::file::write(std::path::Path::new(o), &parts),
+        None => {
+            let mut o = std::io::stdout().lock();
+            parts.iter().try_for_each(|p| o.write_all(p)).and_then(|_| o.flush())
+        }
+    };
+    if let Err(e) = r {
+        eprintln!("error: writing the text: {e}");
+        exit(1)
+    }
+    // Giving the memory of a large document back takes longer than leaving.
+    exit(0)
+}
+
 /// Writes a document of any kind as a PDF file.
 fn cmd_convert(a: &Args) {
     let doc = open_other(&a.file).unwrap_or_else(|| mucraft::AnyDocument::Pdf(open(a)));
@@ -339,17 +378,7 @@ fn cmd_draw(a: &Args) {
     let doc = open(a);
     let pages = parse_pages(a.pages.as_deref(), doc.page_count());
     if fmt == "txt" || fmt == "text" {
-        let mut out = String::new();
-        for &p in &pages {
-            if let Ok(pg) = doc.page(p) {
-                out.push_str(&mucraft::text::extract_text(&pg));
-                out.push('\u{c}');
-            }
-        }
-        match &a.out {
-            Some(o) => std::fs::write(o, out).unwrap_or_else(|e| eprintln!("error: {e}")),
-            None => print!("{out}"),
-        }
+        write_texts(&pages, a, &|p| doc.page(p).ok().map(|p| mucraft::text::extract_text(&p)));
         return;
     }
     let pattern = a.out.clone().unwrap_or_else(|| format!("out%d.{fmt}"));
@@ -378,12 +407,7 @@ fn cmd_text(a: &Args) {
     }
     let doc = open(a);
     let pages = parse_pages(a.pages.as_deref(), doc.page_count());
-    for &p in &pages {
-        if let Ok(pg) = doc.page(p) {
-            print!("{}", mucraft::text::extract_text(&pg));
-            print!("\u{c}");
-        }
-    }
+    write_texts(&pages, a, &|p| doc.page(p).ok().map(|p| mucraft::text::extract_text(&p)));
 }
 
 fn cmd_bench(a: &Args) {
@@ -437,6 +461,17 @@ fn write_out(path: &str, data: mucraft::Result<Vec<u8>>) {
     }
 }
 
+fn write_parts(path: &str, data: mucraft::Result<mucraft::pdf::copy::Output>) {
+    match data.and_then(|d| d.write_file(path).map_err(|e| e.into())) {
+        // Nothing is left to do but to give memory back.
+        Ok(()) => exit(0),
+        Err(e) => {
+            eprintln!("error: writing {path}: {e}");
+            exit(1)
+        }
+    }
+}
+
 fn write_opts(argv: &[String]) -> mucraft::pdf::writer::WriteOptions {
     mucraft::pdf::writer::WriteOptions {
         decompress: argv.iter().any(|a| a == "-d"),
@@ -453,7 +488,7 @@ fn cmd_clean(argv: &[String]) {
     let pages_spec = rest.get(2).map(|s| s.as_str());
     let doc = open(&a);
     let pages = pages_spec.map(|p| parse_pages(Some(p), doc.page_count()));
-    write_out(&out, mucraft::pdf::writer::clean(&doc, pages.as_deref(), write_opts(argv)));
+    write_parts(&out, mucraft::pdf::writer::clean_parts(&doc, pages.as_deref(), write_opts(argv)));
 }
 
 fn cmd_merge(argv: &[String]) {
@@ -498,7 +533,7 @@ fn cmd_merge(argv: &[String]) {
             (d, pages)
         })
         .collect();
-    write_out(&out, mucraft::pdf::writer::merge(&list, write_opts(argv)));
+    write_parts(&out, mucraft::pdf::writer::merge_parts(&list, write_opts(argv)));
 }
 
 fn cmd_form(argv: &[String]) {
