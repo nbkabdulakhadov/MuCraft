@@ -2,6 +2,31 @@
 
 pub mod file;
 
+/// Defines a function over slices that is also compiled for AVX2 and runs
+/// that way where the processor has it.
+macro_rules! wide {
+    ($(#[$m:meta])* $v:vis fn $name:ident $(<$g:ident: $b:ident>)? ($($a:ident: $t:ty),* $(,)?) $body:block) => {
+        $(#[$m])*
+        $v fn $name $(<$g: $b>)? ($($a: $t),*) {
+            #[inline(always)]
+            fn plain $(<$g: $b>)? ($($a: $t),*) $body
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2")]
+                unsafe fn avx2 $(<$g: $b>)? ($($a: $t),*) {
+                    plain $(::<$g>)? ($($a),*)
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: the processor has AVX2.
+                    return unsafe { avx2 $(::<$g>)? ($($a),*) };
+                }
+            }
+            plain $(::<$g>)? ($($a),*)
+        }
+    };
+}
+pub(crate) use wide;
+
 use std::hash::{BuildHasherDefault, Hasher};
 
 /// Fast non-cryptographic hasher for small integer keys (FxHash-style).

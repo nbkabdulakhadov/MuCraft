@@ -5,6 +5,7 @@
 //! `MUCRAFT_FONTS` names more directories to look in first (separated like
 //! `PATH`).
 
+use crate::font::data::FontData;
 use crate::font::{encodings, glyphlist};
 use crate::render::font::{FontProgram, PdfFont};
 use crate::render::fontsub::{self, classify, load_cjk, load_cjk_style, Cjk, Family};
@@ -315,9 +316,9 @@ fn program(path: &Path, index: u32) -> Option<Arc<FontProgram>> {
     if let Some(p) = c.lock().unwrap().get(&(path.to_path_buf(), index)) {
         return p.clone();
     }
-    let p = std::fs::read(path)
+    let p = FontData::open(path)
         .ok()
-        .and_then(|d| if d.starts_with(b"ttcf") { FontProgram::from_sfnt_index(Arc::from(d), index) } else { FontProgram::from_file_bytes(d) })
+        .and_then(|d| if d.starts_with(b"ttcf") { FontProgram::from_sfnt_index(d, index) } else { FontProgram::from_file_bytes(d) })
         .map(Arc::new);
     c.lock().unwrap().insert((path.to_path_buf(), index), p.clone());
     p

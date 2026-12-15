@@ -243,7 +243,8 @@ pub fn paint_solid_span(
     let (r, g, b) = (color[0] as u32, color[1] as u32, color[2] as u32);
     match (n, alpha_dst) {
         (3, false) => {
-            for i in 0..len {
+            let done = if ca == 255 && mask.is_none() && len >= 8 { wide::rows(row, 0, cov, 0, len & !7, 1, color) } else { false };
+            for i in if done { len & !7 } else { 0 }..len {
                 let mut a = cov[i] as u32;
                 if a == 0 {
                     continue;
@@ -308,6 +309,89 @@ pub fn paint_solid_span(
             }
         }
         _ => {}
+    }
+}
+
+/// Paints an opaque colour through a bitmap of coverage (rows `w` apart in
+/// `cov`, which goes on for at least 8 bytes after the last one) at a place
+/// inside an RGB pixmap. Returns `false` when there is no fast way to.
+pub fn paint_bitmap(dst: &mut Pixmap, area: IRect, cov: &[u8], w: usize, color: [u8; 3]) -> bool {
+    if dst.n != 3 || dst.alpha || area.is_empty() {
+        return false;
+    }
+    let stride = dst.stride();
+    let at = (area.y0 - dst.y) as usize * stride + (area.x0 - dst.x) as usize * 3;
+    wide::rows(&mut dst.data[at..], stride, cov, w, area.width() as usize, area.height() as usize, color)
+}
+
+/// Blending of RGB rows eight pixels at a time.
+mod wide {
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn rows(_: &mut [u8], _: usize, _: &[u8], _: usize, _: usize, _: usize, _: [u8; 3]) -> bool {
+        false
+    }
+
+    /// Paints `h` rows of `w` pixels through `cov`, if the processor can and
+    /// both slices go on long enough: 32 bytes are read and written (the
+    /// last 8 unchanged) for every 8 pixels begun, and 8 bytes of `cov`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub fn rows(dst: &mut [u8], stride: usize, cov: &[u8], cstride: usize, w: usize, h: usize, color: [u8; 3]) -> bool {
+        if w == 0 || h == 0 {
+            return true;
+        }
+        let last = (w - 1) / 8;
+        if (h - 1) * stride + last * 24 + 32 > dst.len() || (h - 1) * cstride + last * 8 + 8 > cov.len() || !std::arch::is_x86_feature_detected!("avx2") {
+            return false;
+        }
+        // SAFETY: the processor has AVX2, and every access is inside the
+        // slices as just checked.
+        unsafe { rows_avx2(dst.as_mut_ptr(), stride, cov.as_ptr(), cstride, w, h, color) };
+        true
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn rows_avx2(dst: *mut u8, stride: usize, cov: *const u8, cstride: usize, w: usize, h: usize, color: [u8; 3]) {
+        use std::arch::x86_64::*;
+        let mut rgb = [0u8; 32];
+        for (i, v) in rgb[..24].iter_mut().enumerate() {
+            *v = color[i % 3];
+        }
+        unsafe {
+            let zero = _mm256_setzero_si256();
+            let rgb = _mm256_loadu_si256(rgb.as_ptr() as *const __m256i);
+            let (c0, c1) = (_mm256_unpacklo_epi8(rgb, zero), _mm256_unpackhi_epi8(rgb, zero));
+            // Each coverage byte three times, none in the last eight.
+            let each = _mm256_setr_epi8(0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7, 7, -1, -1, -1, -1, -1, -1, -1, -1);
+            let (half, full) = (_mm256_set1_epi16(128), _mm256_set1_epi16(255));
+            // x · a / 255, rounded, as mul255() does.
+            let mul = |x: __m256i, a: __m256i| {
+                let t = _mm256_add_epi16(_mm256_mullo_epi16(x, a), half);
+                _mm256_srli_epi16::<8>(_mm256_add_epi16(t, _mm256_srli_epi16::<8>(t)))
+            };
+            for y in 0..h {
+                let (d, c) = (dst.add(y * stride), cov.add(y * cstride));
+                let mut x = 0;
+                while x < w {
+                    let mut a = (c.add(x) as *const u64).read_unaligned();
+                    if w - x < 8 {
+                        a &= (1 << (8 * (w - x))) - 1;
+                    }
+                    if a != 0 {
+                        let a = _mm256_shuffle_epi8(_mm256_set1_epi64x(a as i64), each);
+                        let p = d.add(3 * x) as *mut __m256i;
+                        let v = _mm256_loadu_si256(p);
+                        let (a0, a1) = (_mm256_unpacklo_epi8(a, zero), _mm256_unpackhi_epi8(a, zero));
+                        let (v0, v1) = (_mm256_unpacklo_epi8(v, zero), _mm256_unpackhi_epi8(v, zero));
+                        let r0 = _mm256_add_epi16(mul(c0, a0), mul(v0, _mm256_sub_epi16(full, a0)));
+                        let r1 = _mm256_add_epi16(mul(c1, a1), mul(v1, _mm256_sub_epi16(full, a1)));
+                        _mm256_storeu_si256(p, _mm256_packus_epi16(r0, r1));
+                    }
+                    x += 8;
+                }
+            }
+        }
     }
 }
 
@@ -572,5 +656,41 @@ mod tests {
         assert_eq!(p.data[6], 255);
         paint_solid_span(&mut p, 0, 2, &[255], None, [255, 0, 0], 255, BlendMode::Multiply);
         assert_eq!(&p.data[6..9], &[255, 0, 0]);
+    }
+
+    /// The fast ways give what blending pixel by pixel does.
+    #[test]
+    fn bitmaps_as_pixel_by_pixel() {
+        let mut s = 0x1234_5678_9ABC_DEFFu64;
+        let mut rnd = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for round in 0..400 {
+            let mut a = Pixmap::filled(IRect::new(3, 5, 60, 40), 3, false, 0);
+            a.data.iter_mut().for_each(|v| *v = rnd() as u8);
+            let (x0, y0) = (3 + (rnd() % 50) as i32, 5 + (rnd() % 30) as i32);
+            let r = IRect::new(x0, y0, (x0 + 1 + (rnd() % 30) as i32).min(60), (y0 + 1 + (rnd() % 9) as i32).min(40));
+            let (w, h) = (r.width() as usize, r.height() as usize);
+            let cov: Vec<u8> = (0..w * h + 8).map(|_| [0, 255, rnd() as u8, rnd() as u8][(rnd() % 4) as usize]).collect();
+            let color = [rnd() as u8, if round % 2 == 0 { 0 } else { rnd() as u8 }, rnd() as u8];
+            let (mut b, mut c) = (Pixmap { data: a.data.clone(), ..a }, Pixmap { data: a.data.clone(), ..a });
+            for j in 0..h {
+                let row = &cov[j * w..(j + 1) * w];
+                for (i, &v) in row.iter().enumerate() {
+                    let p = b.row_mut(r.y0 + j as i32, r.x0 + i as i32);
+                    for k in 0..3 {
+                        p[k] = (mul255(color[k] as u32, v as u32) + mul255(p[k] as u32, 255 - v as u32)) as u8;
+                    }
+                }
+                paint_solid_span(&mut c, r.y0 + j as i32, r.x0, row, None, color, 255, BlendMode::Normal);
+            }
+            assert_eq!(c.data, b.data);
+            if paint_bitmap(&mut a, r, &cov, w, color) {
+                assert_eq!(a.data, b.data);
+            }
+        }
     }
 }

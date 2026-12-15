@@ -7,7 +7,8 @@ mod dwt;
 pub mod mq;
 mod t1;
 
-use dwt::{wide, Level, Sub, Wavelet};
+use crate::util::wide;
+use dwt::{Level, Sub, Wavelet};
 use std::fmt;
 
 #[derive(Debug, Clone)]

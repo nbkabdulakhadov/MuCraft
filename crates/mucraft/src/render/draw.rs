@@ -9,7 +9,7 @@ use super::shading::{ShadeKind, Shading};
 use crate::codec::par_bands;
 use crate::geom::{IRect, Matrix, Rect};
 use crate::raster::path::Path;
-use crate::raster::pixmap::{composite, fill_opaque, mul255, paint_rgba_span, paint_solid_span, BlendMode, Pixmap};
+use crate::raster::pixmap::{composite, fill_opaque, mul255, paint_bitmap, paint_rgba_span, paint_solid_span, BlendMode, Pixmap};
 use crate::raster::rasterizer::{FillRule, Rasterizer};
 use crate::raster::stroke::{stroke_path, StrokeState};
 use std::sync::Arc;
@@ -501,7 +501,8 @@ impl<'a> DrawDevice<'a> {
         self.rast.add_path(path, &m, TOL);
         let w = bb.width();
         let h = bb.height();
-        let mut data = vec![0u8; (w * h) as usize];
+        // With what paint_bitmap() reads past the last row.
+        let mut data = vec![0u8; (w * h) as usize + 8];
         self.rast.render(FillRule::NonZero, &mut |y, x, cov| {
             let off = ((y - bb.y0) * w + (x - bb.x0)) as usize;
             data[off..off + cov.len()].copy_from_slice(cov);
@@ -521,6 +522,13 @@ impl<'a> DrawDevice<'a> {
         let cx = Cx { conv: self.sim.as_deref(), ink: self.cur_ink };
         let layer = self.layers.last_mut().unwrap();
         let w = r.width() as usize;
+        let plain = clip.mask.is_none() && layer.shape.is_none() && layer.galpha.is_none() && layer.ink.is_none();
+        if plain && a8 == 255 && blend == BlendMode::Normal {
+            let from = ((r.y0 - gy0) * g.w + (r.x0 - gx0)) as usize;
+            if paint_bitmap(&mut layer.pix, r, &g.data[from..], g.w as usize, rgb) {
+                return;
+            }
+        }
         for y in r.y0..r.y1 {
             let off = ((y - gy0) * g.w + (r.x0 - gx0)) as usize;
             let c = &g.data[off..off + w];

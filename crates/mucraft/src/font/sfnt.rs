@@ -15,8 +15,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
+use super::data::FontData;
 use super::outline::OutlineSink;
 
 /// Error returned when a font cannot be parsed at all.
@@ -107,7 +108,7 @@ struct LocaInfo {
 
 /// A parsed SFNT font (TrueType, OpenType-CFF, or one face of a collection).
 pub struct SfntFont {
-    data: Arc<[u8]>,
+    data: FontData,
     tables: Vec<TableRec>,
     hmtx: Option<Span>,
     loca: Option<Span>,
@@ -161,7 +162,7 @@ fn cmap_format_supported(format: u16) -> bool {
 impl SfntFont {
     /// Accepts TrueType ('\0\1\0\0', 'true'), OpenType-CFF ('OTTO') and
     /// TrueType Collections ('ttcf', pick `index`).
-    pub fn parse(data: Arc<[u8]>, index: u32) -> Result<SfntFont, FontError> {
+    pub fn parse(data: FontData, index: u32) -> Result<SfntFont, FontError> {
         let d: &[u8] = &data;
         let magic = d.get(0..4).ok_or_else(|| err("file too short"))?;
         let dir = if magic == b"ttcf" {
@@ -325,6 +326,12 @@ impl SfntFont {
     fn span(&self, s: Option<Span>) -> Option<&[u8]> {
         let s = s?;
         self.data.get(s.off..s.off + s.len)
+    }
+
+    /// The `CFF ` table, sharing the font's bytes.
+    pub fn cff_data(&self) -> Option<FontData> {
+        let s = self.cff?;
+        self.data.part(s.off..s.off + s.len)
     }
 
     /// Raw bytes of an arbitrary table (clamped to the end of the file).
@@ -1615,7 +1622,7 @@ mod tests {
         let mut header_mismatch = Vec::new();
         let mut out_of_head_bbox = 0usize;
         for path in &files {
-            let data: Arc<[u8]> = std::fs::read(path).unwrap().into();
+            let data: FontData = std::fs::read(path).unwrap().into();
             let n_faces = if &data[0..4] == b"ttcf" { rd_u32(&data, 8).unwrap() } else { 1 };
             for idx in 0..n_faces {
                 let f = SfntFont::parse(data.clone(), idx).unwrap_or_else(|e| panic!("{path:?}#{idx}: {e}"));
@@ -1764,7 +1771,7 @@ mod tests {
     fn collection() {
         let path = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
         let Ok(data) = std::fs::read(path) else { return };
-        let data: Arc<[u8]> = data.into();
+        let data: FontData = data.into();
         let n = rd_u32(&data, 8).unwrap();
         assert!(n > 1);
         let mut names = Vec::new();
@@ -2185,7 +2192,7 @@ mod tests {
     fn collection_and_header_errors() {
         let one = tt_font(&[vec![], square(0, 0, 10)], false, Some(0), Some(2));
         let two = tt_font(&[vec![], square(0, 0, 20), square(0, 0, 30)], true, Some(1), Some(3));
-        let c: Arc<[u8]> = ttc(&[one.clone(), two]).into();
+        let c: FontData = ttc(&[one.clone(), two]).into();
         let f0 = SfntFont::parse(c.clone(), 0).unwrap();
         let f1 = SfntFont::parse(c.clone(), 1).unwrap();
         assert_eq!(f0.num_glyphs(), 2);

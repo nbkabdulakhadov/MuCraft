@@ -2,6 +2,8 @@
 //! font directories (no fonts are bundled, keeping MuCraft MIT-clean).
 
 use super::font::FontProgram;
+use crate::font::data::FontData;
+use crate::font::sfnt::SfntFont;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -134,7 +136,7 @@ pub fn load(key: SubstKey) -> Option<Arc<FontProgram>> {
     let mut found = None;
     for cand in candidates(key) {
         if let Some(path) = find_file(cand) {
-            if let Ok(data) = std::fs::read(&path) {
+            if let Ok(data) = FontData::open(&path) {
                 if let Some(p) = FontProgram::from_file_bytes(data) {
                     found = Some(Arc::new(p));
                     break;
@@ -161,7 +163,7 @@ pub fn load_unicode_fallback() -> Option<Arc<FontProgram>> {
     F.get_or_init(|| {
         for cand in ["DejaVuSans.ttf", "LiberationSans-Regular.ttf", "NotoSans-Regular.ttf", "FreeSans.ttf", "arial.ttf"] {
             if let Some(path) = find_file(cand) {
-                if let Ok(data) = std::fs::read(path) {
+                if let Ok(data) = FontData::open(&path) {
                     if let Some(p) = FontProgram::from_file_bytes(data) {
                         return Some(Arc::new(p));
                     }
@@ -297,7 +299,7 @@ pub fn load_cjk_style(cjk: Cjk, serif: bool, bold: bool) -> Option<Arc<FontProgr
     }
     let mut found = None;
     if let Some(p) = std::env::var("MUCRAFT_CJK_FONT").ok().filter(|_| !bold) {
-        if let Ok(d) = std::fs::read(&p) {
+        if let Ok(d) = FontData::open(Path::new(&p)) {
             found = FontProgram::from_file_bytes(d).map(Arc::new);
         }
     }
@@ -315,21 +317,23 @@ pub fn load_cjk_style(cjk: Cjk, serif: bool, bold: bool) -> Option<Arc<FontProgr
             name = name.replace("-regular", "-bold");
         }
         let Some(path) = index.get(&name) else { continue };
-        let Ok(data) = std::fs::read(path) else { continue };
-        let data: Arc<[u8]> = Arc::from(data);
+        let Ok(data) = FontData::open(path) else { continue };
         let faces = if data.get(0..4) == Some(b"ttcf") { u32::from_be_bytes(data[8..12].try_into().unwrap()).min(64) } else { 1 };
         let mut first = None;
         for i in 0..faces {
-            let Some(p) = FontProgram::from_sfnt_index(data.clone(), i) else { continue };
+            let Ok(p) = SfntFont::parse(data.clone(), i) else { continue };
             let fam = p.family_name().unwrap_or_default();
             if faces == 1 || cjk.tags().iter().any(|t| fam.contains(t)) {
-                found = Some(Arc::new(p));
-                break;
+                found = FontProgram::of_sfnt(p).map(Arc::new);
+                if found.is_some() {
+                    break;
+                }
+                continue;
             }
             first.get_or_insert(p);
         }
         if found.is_none() {
-            found = first.map(Arc::new);
+            found = first.and_then(FontProgram::of_sfnt).map(Arc::new);
         }
     }
     cache.lock().unwrap().insert((cjk, serif, bold), found.clone());

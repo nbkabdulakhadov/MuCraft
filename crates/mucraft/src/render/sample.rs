@@ -7,6 +7,7 @@
 
 use super::image::Image;
 use crate::codec::par_bands;
+use crate::util::wide;
 use crate::geom::{IRect, Matrix};
 use std::borrow::Cow;
 use std::ops::Range;
@@ -61,12 +62,105 @@ impl Axis {
         s
     }
 
+    /// The weights two and two, the same number of pairs for every device
+    /// pixel, when the weights of each add up to 256 (`cover` is not used).
+    fn pairs(&self) -> Pairs {
+        let per = self.taps.iter().map(|t| (t.2 - t.1).div_ceil(2)).max().unwrap_or(0) as usize;
+        let mut w = Vec::with_capacity(per * self.taps.len());
+        for t in &self.taps {
+            let of = &self.weights[t.1 as usize..t.2 as usize];
+            w.extend((0..per).map(|k| {
+                let at = |i: usize| of.get(i).map_or(0, |&w| w as u32);
+                at(2 * k) | at(2 * k + 1) << 16
+            }));
+        }
+        Pairs { per, w }
+    }
+
     /// First and past-the-end source pixel used.
     fn extent(&self) -> (usize, usize) {
         let lo = self.taps.iter().map(|t| t.0).min().unwrap_or(0);
         let hi = self.taps.iter().map(|t| t.0 + t.2 - t.1).max().unwrap_or(0);
         (lo as usize, hi as usize)
     }
+}
+
+/// Weights of an [`Axis`] in a form for [`across`]: the second of a pair in
+/// the upper half.
+struct Pairs {
+    per: usize,
+    w: Vec<u32>,
+}
+
+wide! {
+    /// `tmp = row · w`.
+    fn first_row(tmp: &mut [u16], row: &[u8], w: u16) {
+        for (t, &v) in tmp.iter_mut().zip(row) {
+            *t = (v as u16).wrapping_mul(w);
+        }
+    }
+}
+
+wide! {
+    /// `tmp += row · w`.
+    fn next_row(tmp: &mut [u16], row: &[u8], w: u16) {
+        for (t, &v) in tmp.iter_mut().zip(row) {
+            *t = t.wrapping_add((v as u16).wrapping_mul(w));
+        }
+    }
+}
+
+wide! {
+    /// `out = tmp / 256`, rounded.
+    fn rounded(out: &mut [u8], tmp: &[u16]) {
+        for (o, &t) in out.iter_mut().zip(tmp) {
+            *o = ((t as u32 + 128) >> 8) as u8;
+        }
+    }
+}
+
+/// Puts the weighted sums of the pixels of `tmp` (which starts at source
+/// pixel `lo`) into `out`, for pixels of `N` bytes; does as many as it has a
+/// fast way for and returns how many. `tmp` must go on for `2 · per + 8`
+/// pixels after the last one used.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn across<const N: usize>(out: &mut [u8], tmp: &[u16], taps: &[(u32, u32, u32)], lo: usize, pairs: &Pairs) -> usize {
+    use std::arch::x86_64::*;
+    let per = pairs.per;
+    // Four bytes are written for each pixel.
+    let n = taps.len().min(out.len().saturating_sub(4 - N) / N) & !1;
+    assert!(per > 0 && pairs.w.len() >= n * per && (N == 3 || N == 4));
+    assert!(taps[..n].iter().all(|t| t.0 as usize >= lo && (t.0 as usize - lo + 2 * per + 8) * N <= tmp.len()));
+    unsafe {
+        // Channel by channel, the values of two neighbouring pixels.
+        let order = if N == 3 {
+            _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 6, 7, 2, 3, 8, 9, 4, 5, 10, 11, -1, -1, -1, -1))
+        } else {
+            _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15))
+        };
+        // The products are of signed numbers: the values are moved down by
+        // half their range, the sums (of weights adding up to 256) back up.
+        let down = _mm256_set1_epi16(i16::MIN);
+        let up = _mm256_set1_epi32((32768 << 8) + 32768);
+        let bytes = _mm256_broadcastsi128_si256(_mm_setr_epi8(2, 6, 10, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1));
+        for i in (0..n).step_by(2) {
+            let (p, q) = (tmp.as_ptr().add((taps.get_unchecked(i).0 as usize - lo) * N), tmp.as_ptr().add((taps.get_unchecked(i + 1).0 as usize - lo) * N));
+            let w = pairs.w.as_ptr().add(i * per);
+            let mut sum = up;
+            for k in 0..per {
+                let v = _mm256_loadu2_m128i(q.add(2 * k * N) as *const __m128i, p.add(2 * k * N) as *const __m128i);
+                let v = _mm256_shuffle_epi8(_mm256_xor_si256(v, down), order);
+                let w = _mm256_set_m128i(_mm_set1_epi32(*w.add(per + k) as i32), _mm_set1_epi32(*w.add(k) as i32));
+                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(v, w));
+            }
+            let v = _mm256_shuffle_epi8(sum, bytes);
+            let o = out.as_mut_ptr().add(i * N);
+            (o as *mut i32).write_unaligned(_mm256_cvtsi256_si32(v));
+            (o.add(N) as *mut i32).write_unaligned(_mm256_extract_epi32::<4>(v));
+        }
+    }
+    n
 }
 
 /// Where a pixel of any other image samples one way: the two source
@@ -103,6 +197,7 @@ struct Upright {
     extent: (usize, usize),
     /// The columns are copied as they are.
     copy: bool,
+    pairs: Option<Pairs>,
 }
 
 fn tap(pos: f64, len: usize, nearest: bool) -> Tap {
@@ -225,7 +320,8 @@ impl<'a> Sampler<'a> {
             let (cols, x) = axis(m[0], m[2], w1, area.width() as usize);
             let (rows, y) = axis(m[4], m[5], h1, area.height() as usize);
             let copy = x.weights.len() == x.taps.len() && x.taps.windows(2).all(|t| t[1].0 == t[0].0 + 1);
-            Upright { cols, rows, extent: x.extent(), x, y, copy }
+            let pairs = (n > 1 && !copy && !img.is_stencil()).then(|| x.pairs());
+            Upright { cols, rows, extent: x.extent(), x, y, copy, pairs }
         });
         Some(Sampler { src, w: w1, h: h1, n, nearest, area, m, upright })
     }
@@ -270,20 +366,25 @@ impl<'a> Sampler<'a> {
             return;
         }
         // Down first, for the whole stretch at once, then across.
-        tmp.clear();
-        tmp.extend(src(0).iter().map(|&v| v as u16 * weights[0]));
+        let pad = u.pairs.as_ref().map_or(0, |p| 2 * p.per + 8);
+        tmp.resize((hi - lo + pad) * N, 0);
+        first_row(tmp, src(0), weights[0]);
         for (k, &w) in weights.iter().enumerate().skip(1) {
-            for (t, &v) in tmp.iter_mut().zip(src(k)) {
-                *t = t.wrapping_add((v as u16).wrapping_mul(w));
-            }
+            next_row(tmp, src(k), w);
         }
         if u.copy {
-            for (o, &t) in out.iter_mut().zip(&*tmp) {
-                *o = ((t as u32 + 128) >> 8) as u8;
-            }
+            rounded(out, tmp);
             return;
         }
-        for (o, &(first, a, b)) in out.chunks_exact_mut(N).zip(&u.x.taps) {
+        let mut done = 0;
+        #[cfg(target_arch = "x86_64")]
+        if let Some(p) = &u.pairs {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: the processor has AVX2.
+                done = unsafe { across::<N>(out, tmp, &u.x.taps, lo, p) };
+            }
+        }
+        for (o, &(first, a, b)) in out.chunks_exact_mut(N).zip(&u.x.taps).skip(done) {
             let w = &u.x.weights[a as usize..b as usize];
             let mut sum = [32768u32; N];
             for (p, &w) in tmp[(first as usize - lo) * N..].chunks_exact(N).zip(w) {

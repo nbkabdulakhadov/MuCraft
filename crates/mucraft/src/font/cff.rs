@@ -11,12 +11,13 @@
 //! Charstring interpretation is limited in subroutine depth, operand stack
 //! size and total work per glyph, so hostile fonts cannot loop forever.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 #[path = "cff_subset.rs"]
 mod subset;
 pub(crate) use subset::cff_from_outlines;
 
+use super::data::FontData;
 use super::outline::OutlineSink;
 use super::std_strings::{
     EXPERT_CHARSET, EXPERT_ENCODING_SIDS, EXPERT_SUBSET_CHARSET, ISO_ADOBE_LEN, NUM_STD_STRINGS,
@@ -493,7 +494,7 @@ fn mat_approx_eq(a: [f32; 6], b: [f32; 6]) -> bool {
 
 /// A parsed CFF font program (the first font of the FontSet).
 pub struct CffFont {
-    data: Arc<[u8]>,
+    data: FontData,
     num_glyphs: u16,
     charstring_type: i32,
     charstrings: Index,
@@ -526,7 +527,7 @@ impl std::fmt::Debug for CffFont {
 impl CffFont {
     /// Parses bare CFF data (PDF `FontFile3` /Type1C or /CIDFontType0C, or
     /// the bytes of an OpenType `CFF ` table).
-    pub fn parse(data: Arc<[u8]>) -> Result<CffFont, FontError> {
+    pub fn parse(data: FontData) -> Result<CffFont, FontError> {
         let d: &[u8] = &data;
         if d.len() < 4 {
             return Err(font_err("CFF data too short"));

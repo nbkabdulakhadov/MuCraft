@@ -195,7 +195,7 @@ mod tests {
     fn outlines_become_a_font_that_can_be_subset_again() {
         let m = [0.001, 0.0, 0.0, 0.001, 0.0, 0.0];
         let d = cff_from_outlines("Test", m, [0.0; 4], &shapes());
-        let f = CffFont::parse(Arc::from(d)).unwrap();
+        let f = CffFont::parse(d.into()).unwrap();
         assert!(f.is_cid());
         let check = |f: &CffFont, g: u16| {
             assert_eq!(f.advance_width(g), Some(612.25));
@@ -205,7 +205,7 @@ mod tests {
         };
         check(&f, 1);
         let d = f.subset("Again", &[Some(0), None, Some(1), Some(1)], [0.0; 4]).unwrap();
-        let f = CffFont::parse(Arc::from(d)).unwrap();
+        let f = CffFont::parse(d.into()).unwrap();
         assert_eq!(f.num_glyphs(), 4);
         check(&f, 2);
         check(&f, 3);
@@ -221,7 +221,7 @@ mod tests {
             let gids: Vec<Option<u32>> = std::iter::once(Some(0)).chain(chars.chars().map(|c| f.lookup_unicode(c as u32))).collect();
             let new = match subset(&f, "AAAAAA+Test", &gids) {
                 FontFile::TrueType(d) => FontProgram::from_file_bytes(d).unwrap(),
-                FontFile::Cff(d) => FontProgram::Cff(CffFont::parse(Arc::from(d)).unwrap()),
+                FontFile::Cff(d) => FontProgram::Cff(CffFont::parse(d.into()).unwrap()),
             };
             for (i, g) in gids.iter().enumerate() {
                 let Some(g) = g else { continue };

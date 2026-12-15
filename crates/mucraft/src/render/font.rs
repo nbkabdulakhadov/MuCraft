@@ -5,6 +5,7 @@
 use super::fontsub;
 use crate::font::cff::CffFont;
 use crate::font::cmap::{load_system_cmap, CMap};
+use crate::font::data::FontData;
 use crate::font::encodings;
 use crate::font::glyphlist;
 use crate::font::outline::OutlineSink;
@@ -44,16 +45,20 @@ impl std::fmt::Debug for FontProgram {
 }
 
 impl FontProgram {
-    fn from_sfnt(data: Arc<[u8]>) -> Option<FontProgram> {
+    fn from_sfnt(data: FontData) -> Option<FontProgram> {
         Self::from_sfnt_index(data, 0)
     }
 
     /// One face of an sfnt file (a TrueType/OpenType collection has several).
-    pub fn from_sfnt_index(data: Arc<[u8]>, index: u32) -> Option<FontProgram> {
-        let s = SfntFont::parse(data, index).ok()?;
+    pub fn from_sfnt_index(data: FontData, index: u32) -> Option<FontProgram> {
+        Self::of_sfnt(SfntFont::parse(data, index).ok()?)
+    }
+
+    /// The program of an sfnt font, with its outlines of either kind.
+    pub fn of_sfnt(s: SfntFont) -> Option<FontProgram> {
         if !s.has_glyf() {
-            if let Some(cff) = s.cff_table() {
-                let c = CffFont::parse(Arc::from(cff)).ok()?;
+            if let Some(cff) = s.cff_data() {
+                let c = CffFont::parse(cff).ok()?;
                 return Some(FontProgram::OpenTypeCff(s, c));
             }
         }
@@ -74,16 +79,17 @@ impl FontProgram {
     }
 
     /// Detects the format of a font file.
-    pub fn from_file_bytes(data: Vec<u8>) -> Option<FontProgram> {
+    pub fn from_file_bytes(data: impl Into<FontData>) -> Option<FontProgram> {
+        let data = data.into();
         if data.len() < 4 {
             return None;
         }
         let magic = &data[..4];
         if magic == b"\0\x01\0\0" || magic == b"true" || magic == b"OTTO" || magic == b"ttcf" || magic == b"typ1" {
-            return FontProgram::from_sfnt(Arc::from(data));
+            return FontProgram::from_sfnt(data);
         }
         if data[0] == 1 && data[1] == 0 && data[2] >= 4 {
-            return CffFont::parse(Arc::from(data)).ok().map(FontProgram::Cff);
+            return CffFont::parse(data).ok().map(FontProgram::Cff);
         }
         FontProgram::from_type1(&data)
     }
@@ -263,10 +269,11 @@ fn load_embedded(doc: &Document, fd: Option<&Dict>) -> Option<FontProgram> {
         if data.len() < 4 {
             continue;
         }
+        let data = FontData::from(data);
         let sub = doc.dict_get(&s.dict, b"Subtype");
         let p = match (key, sub.as_name()) {
             (b"FontFile3", Some(b"Type1C")) | (b"FontFile3", Some(b"CIDFontType0C")) => {
-                CffFont::parse(Arc::from(data.clone())).ok().map(FontProgram::Cff).or_else(|| FontProgram::from_file_bytes(data))
+                CffFont::parse(data.clone()).ok().map(FontProgram::Cff).or_else(|| FontProgram::from_file_bytes(data))
             }
             _ => FontProgram::from_file_bytes(data),
         };

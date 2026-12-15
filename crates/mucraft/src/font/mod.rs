@@ -3,6 +3,7 @@
 pub mod afm;
 pub mod cff;
 pub mod cmap;
+pub mod data;
 pub mod encodings;
 pub mod glyphlist;
 pub mod outline;
