@@ -54,7 +54,7 @@ The library has **no dependencies** beyond `std`.
 - `AnyDocument` opens files by content and renders them through the same device model as PDF; the CLI's `info`, `draw`, `text` and `bench` accept them directly.
 - Word documents (`.docx`), laid out on their own pages: page sizes, margins, columns and sections (with breaks and balancing); headers and footers for first, even and other pages, with page numbers; styles, themes, toggling and automatic colours; lists in all numbering formats; tabs with leaders, justification, line spacing, borders and shading; widow control and paragraphs kept together; tables with conditional styles, merged cells, vertical text, rows that go over pages and repeated headings; footnotes and endnotes; pictures and shapes in the line or floating, with text around them, drop capitals and frames; DrawingML shapes (all presets, custom geometry, gradients, groups, text boxes), VML, and equations (Office Math). Metafiles (WMF, EMF), as equation editors leave them, are drawn as vectors. Right-to-left text is ordered and Arabic letters are joined. Fonts are found by name, else replaced by ones with the same metrics (Carlito, Caladea, Liberation); `MUCRAFT_FONTS` names more font directories.
 - Presentations (`.pptx`): slides with their layouts, masters and themes; placeholders that inherit place, text styles and bullets; shapes, groups, connectors with arrow heads, gradients, pictures with crops; tables with their styles; columns and vertical text; SmartArt from its drawing.
-- Spreadsheets (`.xlsx`), divided into pages as they are printed: paper, margins, scaling and fitting to pages, print areas, repeated titles, page breaks, headers and footers, grid lines; column widths in characters, automatic row heights; all number formats and dates; fonts, fills, borders, merged and turned cells, wrapping, text that runs over empty cells; conditional formats (colour scales, bars, icons, rules with formulas) and table styles; pictures, shapes and charts. Formulas saved without their results are worked out (about 130 functions). Pages are made when they are drawn, so long sheets open quickly.
+- Spreadsheets (`.xlsx`), divided into pages as they are printed: paper, margins, scaling and fitting to pages, print areas, repeated titles, page breaks, headers and footers, grid lines; column widths in characters, automatic row heights; all number formats and dates; fonts, fills, borders, merged and turned cells, wrapping, text that runs over empty cells; conditional formats (colour scales, bars, icons, rules with formulas) and table styles; pictures, shapes and charts. Formulas saved without their results are worked out (about 170 functions). Pages are made when they are drawn, so long sheets open quickly.
 - Charts in documents of all three kinds: columns and bars (also stacked and to 100 %), lines, areas, pies, rings, scatter, bubble and radar charts, combinations and second axes, with titles, legends, data labels, logarithmic scales and number formats.
 - SVG: shapes, path data with arcs, transforms, presentation attributes and simple CSS (`<style>`, `style=`), linear/radial gradients (units, transforms, href'd stops), patterns (units, content units, viewBox, `patternTransform`, href inheritance; for fill and stroke), markers (start/mid/end, `orient` auto and auto-start-reverse, `markerUnits`, viewBox, refX/refY), masks (luminance or alpha, units, content units), filter effects rendered offscreen (feGaussianBlur, feOffset, feFlood, feColorMatrix, feComposite, feMerge, feBlend, feDropShadow, feMorphology, feComponentTransfer, feTile, feImage, feConvolveMatrix, feTurbulence, feDiffuseLighting and feSpecularLighting with distant/point/spot lights; named results, subregions, linearRGB, `href` inheritance, BackgroundImage via `enable-background`), `use`/`defs`/`symbol`, clip paths, group opacity, dashed strokes, text with system fonts (text chunks anchored as a whole, per-character x/y/dx/dy, collapsed whitespace across tspans), and data-URI images. Checked against Chrome: mean pixel differences of 0.2–2.4 on the test drawings.
 - EPUB 2/3: container and OPF spine, XHTML chapters and a reflow engine. CSS: linked (with `@import`), embedded and inline style sheets; selectors with the descendant, child, adjacent and sibling combinators, classes, ids, attribute selectors (`=`, `~=`, `|=`, `^=`, `$=`, `*=`), structural pseudo-classes (`:first-child`, `:nth-child(an+b)`, `:last-of-type`, `:not()`, `:lang()`, …), specificity and `!important`, `@media` (screen); `::before`/`::after` generated content (strings, `attr()`, quotes). CSS box model: margins (with collapsing and `auto` centring), padding, borders (solid/dashed, per side), backgrounds, `width`/`min-width`/`max-width`/`height`, page breaks before/after. `display` block, inline, list-item, inline-block, flex, grid and none. Floats for any box (shrink-to-fit or sized, stacking below earlier floats) with text wrapping and `clear`; inline blocks on the baseline. Flexible boxes: row/column (and reversed), wrapping, `flex-grow`/`-shrink`/`-basis`, `order`, `justify-content`, `align-items`/`align-self` with stretching, gaps. Grids: `grid-template-columns` with lengths, percentages, `fr`, `auto`, `minmax()`, `fit-content()` and `repeat()` (also auto-fill), auto-placement with column and row spans, `grid-column`/`grid-row`/`grid-area` lines, gaps, item alignment. Tables: rows in thead/tbody/tfoot, captions, `colspan`/`rowspan`, automatic column widths from minimum and preferred cell widths (CSS 2.1 §17.5.2), `width`, `border`/`cellpadding`/`cellspacing` attributes, `border-collapse`, cell backgrounds and vertical alignment, rows kept whole across pages. Also font weight/style/size/family, colour, underline, text-align incl. justify, text-indent, line-height, visibility; headings, inline bold/italic/monospace/sub/sup/links, ordered and unordered lists with hanging markers and `list-style-type` (decimal, alphabetic, roman, none, …), blockquotes, preformatted text, rules, sized images, `data:` images; word wrapping with glyph-accurate widths, font fallback for missing glyphs, pagination on A5 pages, each chapter on a new page, text extraction (table and flex rows as tab-separated lines).
@@ -97,7 +97,7 @@ cargo build --release
 mucraft info  file.pdf                      # version, metadata, encryption, page sizes
 mucraft draw  -r 150 -o page%d.png file.pdf 1-3,N
 mucraft draw  -F txt file.pdf               # text to stdout
-mucraft draw  -T 8 -r 300 -o p%d.png big.pdf   # render pages on 8 threads
+mucraft draw  -T 8 -r 300 -o p%d.png big.pdf   # on 8 threads (default: all cores)
 mucraft text  -p secret encrypted.pdf
 mucraft bench -r 150 -n 3 file.pdf          # rendering benchmark
 mucraft clean -z in.pdf out.pdf 1-10        # rewrite (compressed), first 10 pages
@@ -146,7 +146,7 @@ crates/mucraft/src/
   render/   colour spaces, functions, shadings, images, PDF fonts, interpreter, draw device
   text/     text extraction device and layout
 crates/mucraft-cli/   the `mucraft` tool
-tools/    mkpdf.py (feature test PDFs), compare.py (pixel comparison against a reference renderer)
+tools/    mkpdf.py (feature test PDFs), compare.py (pixel comparison against a reference renderer), bench.py (speed against mutool)
 ```
 
 ## Quality and speed
@@ -157,25 +157,72 @@ These numbers come from tools/compare.py, which compares MuCraft against `mutool
 - Lossless JPEG 2000 decodes bit-exactly against OpenJPEG.
 - JPEG output is within ±3 of libjpeg.
 
-Timings are for 150 dpi, all pages, with MuPDF 1.27 dev `mutool draw -o /dev/null -F ppm` (one thread) as the reference. "Cold" is MuCraft's first pass over the document, with empty caches. "8 threads" uses `-T 8`.
+### Speed against MuPDF
 
-| document | pages | MuPDF | MuCraft, cold | MuCraft, 8 threads |
+`tools/bench.py` times both command-line tools in the same way: the whole process, from start to exit, with every page written to a real file (in memory, so the disk is not measured). Each number is the best of 7 or 9 runs, in milliseconds, on an Intel Core Ultra 7 265KF (20 cores). Lower is better.
+
+- **MuPDF**: `mutool draw` 1.29.0, which uses one thread unless told otherwise.
+- **MuCraft, 1 thread**: `mucraft draw -T 1`, the like-for-like comparison.
+- **MuCraft**: `mucraft draw` as it comes, on all cores.
+
+MuPDF's own threads (`-P`, `-T 8` or `20` with bands of 64 or 128 rows) were tried on eleven of these cases. They helped with scans (G4: 371 → 119 ms at best), with data.pdf (27 → 18 ms) and a little with PNG output (8–12 % on two of three files), and made the other documents slower, so the tables show its default.
+
+PDF pages at 150 dpi:
+
+| document | pages | PPM: MuPDF | MuCraft, 1 thread | MuCraft | PNG: MuPDF | MuCraft, 1 thread | MuCraft |
+|---|---|---|---|---|---|---|---|
+| RELEASE-NOTES | 206 | 510 | 481 | 91 | 4698 | 1231 | 113 |
+| improvingDisassembly | 111 | 124 | 87 | 17 | 593 | 182 | 21 |
+| manual | 93 | 191 | 181 | 45 | 1988 | 472 | 51 |
+| rfbproto-3.8 | 43 | 114 | 103 | 26 | 885 | 207 | 30 |
+| introduction | 21 | 69 | 56 | 15 | 275 | 105 | 25 |
+| shared-mime-info-spec | 19 | 62 | 57 | 16 | 442 | 132 | 19 |
+| data | 4 | 28 | 20 | 10 | 93 | 30 | 10 |
+| test_document | 2 | 19 | 6.1 | 4.8 | 46 | 8.1 | 4.5 |
+| default-testpage | 1 | 41 | 23 | 23 | 59 | 27 | 24 |
+| form_english | 1 | 45 | 16 | 16 | 61 | 20 | 17 |
+| form_russian | 1 | 24 | 12 | 11 | 42 | 15 | 12 |
+| qoi-specification | 1 | 14 | 7.5 | 7.5 | 41 | 16 | 8.4 |
+
+Text of the same documents (`-F txt`): 1.4–2.8 times as fast as MuPDF (RELEASE-NOTES 78 ms against 110, manual 15 against 29), except data.pdf, where the two are about equal (4.8 against 5.0 ms).
+
+Scanned A4 pages in PDF, generated for the test, at 150 dpi to PPM:
+
+| pages hold | pages | MuPDF | MuCraft, 1 thread | MuCraft |
 |---|---|---|---|---|
-| shared-mime-info-spec | 19 | 33 ms | 34 ms | 11 ms |
-| rfbproto-3.8 | 43 | 50 ms | 48 ms | 19 ms |
-| manual (foo2zjs) | 93 | 68 ms | 67 ms | 21 ms |
-| improvingDisassembly (Ghidra) | 111 | 89 ms | 68 ms | 23 ms |
-| RELEASE-NOTES (DocBook) | 206 | 246 ms | 225 ms | 55 ms |
+| CCITT G4, 600 dpi | 8 | 364 | 129 | 29 |
+| CCITT G4 stencil mask, 600 dpi | 8 | 397 | 138 | 32 |
+| JPEG grey, 300 dpi | 8 | 310 | 172 | 38 |
+| JPEG colour, 300 dpi | 8 | 575 | 263 | 62 |
+| Flate colour, 300 dpi | 3 | 305 | 172 | 70 |
+| colour with a soft mask, 300 dpi | 4 | 527 | 253 | 81 |
+| JPEG 2000, 300 dpi | 4 | 1124 | **1263** | 400 |
 
-Image decoding is measured with `examples/codecbench.rs` (best of 25 runs, 3000×2000 images, Intel Core Ultra 7 265KF). The reference is Pillow 12.1, which uses libjpeg-turbo 2.1.5 and OpenJPEG 2.5.4, each on one thread. MuCraft spreads a decode over up to 16 threads; the last column pins it to one core.
+Image files of 3000×2000 pixels to PPM:
 
-| image | libjpeg-turbo / OpenJPEG | MuCraft | MuCraft, one core |
+| image | MuPDF | MuCraft, 1 thread | MuCraft |
 |---|---|---|---|
-| JPEG 4:2:0 | 9.5 ms | 5.9 ms | 9.9 ms |
-| JPEG 4:4:4 | 12.9 ms | 8.4 ms | 19.2 ms |
-| JPEG greyscale | 4.0 ms | 3.7 ms | 4.8 ms |
-| JPEG 2000, 9/7 (0.9 MB) | 196 ms | 47 ms | 254 ms |
-| JPEG 2000, 5/3 lossless (4.7 MB) | 529 ms | 79 ms | 707 ms |
+| JPEG 4:2:0 | 74 | 39 | 28 |
+| JPEG 4:4:4 | 88 | 48 | 39 |
+| JPEG progressive | 101 | 66 | 59 |
+| JPEG greyscale | 47 | 26 | 22 |
+| PNG | 168 | 71 | 71 |
+| TIFF, LZW | 144 | 68 | 23 |
+| TIFF, Deflate | 115 | 52 | 20 |
+| JPEG 2000, 9/7 | 185 | **208** | 49 |
+| JPEG 2000, 5/3 lossless | 995 | **1270** | 146 |
+
+Office documents cannot be compared page by page: `mutool` pours their text onto A5 pages, while MuCraft lays them out on the document's own pages, as Word, PowerPoint and Excel print them, and so fills more and larger pages. The table gives the size of the PPM output beside the times (150 dpi):
+
+| document | MuPDF: pages, MB | MuCraft: pages, MB | PPM: MuPDF | MuCraft, 1 thread | MuCraft | text: MuPDF | MuCraft, 1 thread | MuCraft |
+|---|---|---|---|---|---|---|---|---|
+| long Word document | 365, 1188 | 643, 4199 | 658 | **1908** | 397 | 314 | 160 | 126 |
+| Word contract | 16, 52 | 11, 69 | 35 | **40** | 13 | 10.2 | 6.7 | 5.1 |
+| presentation | 2, 6.5 | 7, 47 | 6.6 | **18** | **9.5** | 2.7 | 2.3 | 2.7 |
+| budget workbook | 3, 9.8 | 4, 26 | 14 | **15** | 8.4 | 9.2 | 3.2 | 3.4 |
+| workbook fitted to pages | 3, 9.8 | 6, 39 | 21 | **23** | 9.7 | 15.0 | 3.2 | 3.2 |
+
+Bold marks the cases where MuCraft is slower: JPEG 2000 on one thread, and Office pages on one thread (small presentations on all cores too).
 
 A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run thousands of iterations with no panics.
 
