@@ -59,6 +59,11 @@ struct Group<'a> {
     overlap: f32,
     hole: f32,
     turn: f32,
+    /// Slices that follow each other against the clock.
+    counter: bool,
+    /// Prices: lines from the lowest to the highest, and whether there are
+    /// bars from the first to the last.
+    stock: Option<bool>,
     vary: bool,
     series: Vec<Series<'a>>,
     axes: Vec<&'a str>,
@@ -72,6 +77,9 @@ struct Setter<'a> {
     title: f32,
     color: [u8; 3],
     family: &'a str,
+    /// Names of groups of names, level by level: the first of each and what
+    /// it is called.
+    outer: Vec<Vec<(usize, String)>>,
 }
 
 impl<'a> Setter<'a> {
@@ -143,6 +151,13 @@ fn points(e: Option<El>) -> (Vec<Option<String>>, String) {
     (v, l.child("formatCode").map(|f| f.text()).unwrap_or_default())
 }
 
+/// The names above the innermost ones of a reference with several levels.
+fn outer(e: Option<El>) -> Vec<Vec<(usize, String)>> {
+    let Some(c) = e.and_then(|e| e.at(&["multiLvlStrRef", "multiLvlStrCache"])) else { return Vec::new() };
+    let level = |l: El| l.elements().filter(|p| p.name() == "pt").filter_map(|p| Some((p.num::<usize>("idx")?, p.child("v")?.text()))).collect();
+    c.elements().filter(|l| l.name() == "lvl").skip(1).take(8).map(level).collect()
+}
+
 fn numbers(e: Option<El>) -> (Vec<Option<f64>>, String) {
     let (v, f) = points(e);
     (v.into_iter().map(|s| s.and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite())).collect(), f)
@@ -160,6 +175,17 @@ fn nice_step(range: f64, n: f64) -> f64 {
     p * if k <= 1.0 + 1e-9 { 1.0 } else if k <= 2.0 + 1e-9 { 2.0 } else if k <= 5.0 + 1e-9 { 5.0 } else { 10.0 }
 }
 
+/// When a scale starts at zero.
+#[derive(Clone, Copy, PartialEq)]
+enum Zero {
+    Always,
+    /// When the values are far apart for their size.
+    Far,
+    Never,
+    /// Always, and it ends where the values do: parts of a whole.
+    Share,
+}
+
 /// A scale of values along a side of the plot.
 struct Scale {
     min: f64,
@@ -170,7 +196,10 @@ struct Scale {
 }
 
 impl Scale {
-    fn new(ax: Option<El>, lo: f64, hi: f64, from_zero: bool, room: f32, text: f32) -> Scale {
+    /// For values from `lo` to `hi`, in no more than `lines` steps. `zero`
+    /// tells whether the scale starts there always, when the values are far
+    /// apart, or never.
+    fn new(ax: Option<El>, lo: f64, hi: f64, zero: Zero, lines: f32) -> Scale {
         let sc = ax.and_then(|a| a.child("scaling"));
         let given = |n: &str| sc.and_then(|s| s.child(n)).and_then(|m| m.num::<f64>("val"));
         let flip = sc.and_then(|s| s.val("orientation")) == Some("maxMin");
@@ -184,21 +213,25 @@ impl Scale {
         if lo == hi {
             if hi > 0.0 { lo = 0.0 } else if hi < 0.0 { hi = 0.0 } else { hi = 1.0 }
         }
-        if from_zero || lo > 0.0 && (hi - lo) > hi / 6.0 {
+        let always = matches!(zero, Zero::Always | Zero::Share);
+        if always || zero == Zero::Far && lo > 0.0 && (hi - lo) > hi / 6.0 {
             lo = lo.min(0.0);
         }
-        if from_zero || hi < 0.0 && (hi - lo) > -lo / 6.0 {
+        if always || zero == Zero::Far && hi < 0.0 && (hi - lo) > -lo / 6.0 {
             hi = hi.max(0.0);
         }
-        let lines = (room / (text * 2.0).max(1.0)).clamp(2.0, 10.0) as f64;
+        let lines = lines.clamp(1.0, 10.0).floor() as f64;
         let (a, b) = (given("min").unwrap_or(lo), given("max").unwrap_or(hi));
         let step = ax.and_then(|a| a.child("majorUnit")).and_then(|m| m.num::<f64>("val")).filter(|s| *s > 0.0).unwrap_or_else(|| nice_step((b - a).abs().max(1e-12), lines));
         // Some room above the highest value.
         let max = given("max").unwrap_or_else(|| {
             let t = (b / step - 1e-9).ceil() * step;
-            if b > 0.0 && (t - b) < (b - a) * 0.05 - 1e-12 && hi != 0.0 && (t - b).abs() > 1e-9 * step { t + step } else if b <= 0.0 { t.min(0.0) } else { t }
+            if b > 0.0 && (t - b) < (b - a) * 0.05 - 1e-12 && zero != Zero::Share { t + step } else if b <= 0.0 { t.min(0.0) } else { t }
         });
-        let min = given("min").unwrap_or_else(|| (a / step + 1e-9).floor() * step);
+        let min = given("min").unwrap_or_else(|| {
+            let t = (a / step + 1e-9).floor() * step;
+            if a != 0.0 && (a - t) < (b - a) * 0.05 - 1e-12 && zero != Zero::Share { t - step } else { t }
+        });
         Scale { min, max: if max > min { max } else { min + step }, step, log: None, flip }
     }
 
@@ -298,6 +331,20 @@ fn mark(out: &mut Vec<Draw>, kind: &str, x: f32, y: f32, size: f32, fill: &Optio
     out.push(path(p, fill.clone(), pen.clone()));
 }
 
+/// The place that a `layout` gives, in a chart of the given size: its corner,
+/// and its width and height when it has them.
+fn placed(e: Option<El>, (w, h): (f32, f32)) -> Option<(f32, f32, Option<f32>, Option<f32>)> {
+    let m = e?.at(&["layout", "manualLayout"])?;
+    let v = |n: &str| m.child(n).and_then(|v| v.num::<f32>("val")).filter(|v| v.is_finite());
+    // Other modes are distances from where it would be.
+    if m.val("xMode") != Some("edge") || m.val("yMode") != Some("edge") {
+        return None;
+    }
+    let side = |n: &str, at: f32| v(n).map(|s| if m.val(&format!("{n}Mode")) == Some("edge") { s - at } else { s }).filter(|s| *s > 0.0);
+    let (x, y) = (v("x")?, v("y")?);
+    Some((x * w, y * h, side("w", x).map(|s| s * w), side("h", y).map(|s| s * h)))
+}
+
 /// Draws a chart in a box of the given size.
 pub fn draw(d: &Dom, (w, h): (f32, f32), colors: &Colors, fonts: &Fonts, rels: &Rels) -> Vec<Draw> {
     let root = d.root();
@@ -306,7 +353,8 @@ pub fn draw(d: &Dom, (w, h): (f32, f32), colors: &Colors, fonts: &Fonts, rels: &
     let c = Context { fonts, colors: *colors, rels, slide: 0 };
     let tx = root.child("txPr");
     let def = tx.and_then(|t| t.at(&["p", "pPr", "defRPr"]));
-    let set = Setter {
+    let mut set = Setter {
+        outer: Vec::new(),
         c,
         size: def.and_then(|r| r.num::<f32>("sz")).map_or(10.0, |s| s / 100.0),
         title: def.and_then(|r| r.num::<f32>("sz")).map_or(18.0, |s| s / 100.0 * 1.2),
@@ -360,6 +408,7 @@ pub fn draw(d: &Dom, (w, h): (f32, f32), colors: &Colors, fonts: &Fonts, rels: &
             let (values, format) = numbers(s.child("val").or_else(|| s.child("yVal")));
             let (cats, cat_format) = points(s.child("cat"));
             if cats.len() > names.len() {
+                set.outer = outer(s.child("cat"));
                 let date = numfmt::is_date(&cat_format);
                 names = cats
                     .into_iter()
@@ -420,6 +469,8 @@ pub fn draw(d: &Dom, (w, h): (f32, f32), colors: &Colors, fonts: &Fonts, rels: &
             overlap: num("overlap", if stack == Stack::No { 0.0 } else { 100.0 }) / 100.0,
             hole: num("holeSize", 50.0) / 100.0,
             turn: num("firstSliceAng", 0.0),
+            counter: flag(g.child("counter")),
+            stock: (g.name() == "stockChart").then(|| g.child("upDownBars").is_some()),
             vary: g.child("varyColors").map_or(matches!(kind, Kind::Pie | Kind::Ring), |v| flag(Some(v))),
             series,
             axes: g.elements().filter(|a| a.name() == "axId").filter_map(|a| a.attr("val")).collect(),
@@ -445,11 +496,14 @@ pub fn draw(d: &Dom, (w, h): (f32, f32), colors: &Colors, fonts: &Fonts, rels: &
             let f = BodyFormat::new(&[]);
             let b = body::set(&c, r, &[], d, area.width(), &f);
             th = b.h;
-            out.extend(b.draws(area.x0, area.y0 + pad));
+            // Its lines are centred in all the width.
+            let (x, y) = placed(title, (w, h)).map_or((area.x0, area.y0 + pad), |p| (p.0 - (area.width() - b.w), p.1));
+            out.extend(b.draws(x, y));
         } else if title.is_some() || single().is_some() && groups.len() == 1 && title.is_none() && chart.child("autoTitleDeleted").is_some() {
             let t = title.and_then(|t| t.child("tx")).and_then(|t| points(Some(t)).0.into_iter().flatten().next()).or_else(single);
             if let Some(t) = t {
-                th = set.put(&mut out, &t, &st, w / 2.0, area.y0 + pad, 0.5, 0.0).1;
+                let (x, y, k) = placed(title, (w, h)).map_or((w / 2.0, area.y0 + pad, 0.5), |p| (p.0, p.1, 0.0));
+                th = set.put(&mut out, &t, &st, x, y, k, 0.0).1;
             }
         }
         if th > 0.0 && !over {
@@ -457,7 +511,19 @@ pub fn draw(d: &Dom, (w, h): (f32, f32), colors: &Colors, fonts: &Fonts, rels: &
         }
     }
 
-    // Legend.
+    // Other texts at places of their own.
+    for n in chart.elements().filter(|n| n.name() == "note") {
+        let (Some(p), Some(r)) = (placed(Some(n), (w, h)), n.child("rich")) else { continue };
+        let mut d = Defaults::new(colors);
+        (d.size, d.align, d.color) = (set.size, Align::Center, (set.color, 1.0));
+        let b = body::set(&c, r, &[], d, w, &BodyFormat::new(&[]));
+        // Its lines are centred in all the width.
+        let x = p.0 - (w - b.w);
+        out.extend(b.draws(x, p.1));
+    }
+
+    // Legend, which goes over the plot.
+    let mut over_all: Vec<Draw> = Vec::new();
     if let Some(l) = chart.child("legend") {
         let st = set.style(l.child("txPr"), 1.0, false);
         let gone: Vec<usize> = l.elements().filter(|e| e.name() == "legendEntry" && flag(e.child("delete"))).filter_map(|e| e.child("idx")?.num("val")).collect();
@@ -472,9 +538,14 @@ pub fn draw(d: &Dom, (w, h): (f32, f32), colors: &Colors, fonts: &Fonts, rels: &
                 }
                 continue;
             }
+            let from = entries.len();
             for s in &g.series {
                 let line = matches!(g.kind, Kind::Line | Kind::Scatter | Kind::Radar);
                 entries.push((s.name.clone(), if line { None } else { s.fill.clone() }, s.pen.clone(), s.marker.filter(|_| line).map(|m| (m.0, m.1, s.marker_fill.clone()))));
+            }
+            // One below the other as the parts of the bars are.
+            if g.stack != Stack::No && g.kind == Kind::Bar && !g.flat && !matches!(l.val("legendPos"), Some("t" | "b")) {
+                entries[from..].reverse();
             }
         }
         let entries: Vec<_> = entries.into_iter().enumerate().filter(|(i, _)| !gone.contains(i)).map(|e| e.1).collect();
@@ -500,6 +571,8 @@ pub fn draw(d: &Dom, (w, h): (f32, f32), colors: &Colors, fonts: &Fonts, rels: &
             set.put(out, name, &st, x + key + em * 0.4, y, 0.0, 0.0);
         };
         let pos = l.val("legendPos").unwrap_or("r");
+        let own = placed(Some(l), (w, h));
+        let frame = l.child("spPr").map(|sp| (drawing::fill_in(sp, colors, rels).flatten(), sp.child("ln").and_then(|l| drawing::line(l, colors, None)).flatten())).filter(|f| f.0.is_some() || f.1.is_some());
         if !entries.is_empty() {
             if matches!(pos, "t" | "b") {
                 // In rows, each centred.
@@ -517,10 +590,21 @@ pub fn draw(d: &Dom, (w, h): (f32, f32), colors: &Colors, fonts: &Fonts, rels: &
                 }
                 let total = rows.len() as f32 * row * 1.1;
                 let mut y = if pos == "t" { area.y0 } else { area.y1 - total };
+                let widest = rows.iter().map(|r| r.1 - gap).fold(0.0, f32::max);
+                if let Some(p) = own {
+                    y = p.1;
+                }
                 for (ids, width) in rows {
-                    let mut x = (area.x0 + area.x1 - (width - gap)) / 2.0;
+                    let mut x = match own {
+                        Some(p) => p.0 + (widest - (width - gap)) / 2.0,
+                        None => (area.x0 + area.x1 - (width - gap)) / 2.0,
+                    };
+                    if let (Some(p), true) = (&frame, over_all.is_empty()) {
+                        let x0 = own.map_or((area.x0 + area.x1 - widest) / 2.0, |p| p.0);
+                        over_all.push(path(rect(x0 - em * 0.4, y - em * 0.3, x0 + widest + em * 0.4, y + total + em * 0.2), p.0.clone(), p.1.clone()));
+                    }
                     for i in ids {
-                        one(&mut out, i, x, y);
+                        one(&mut over_all, i, x, y);
                         x += key + em * 0.4 + sizes[i].0 + gap;
                     }
                     y += row * 1.1;
@@ -534,8 +618,12 @@ pub fn draw(d: &Dom, (w, h): (f32, f32), colors: &Colors, fonts: &Fonts, rels: &
                 let total = step * entries.len() as f32;
                 let x = if pos == "l" { area.x0 } else { area.x1 - width };
                 let top = if pos == "tr" { area.y0 } else { (area.y0 + area.y1 - total) / 2.0 };
+                let (x, top) = own.map_or((x, top), |p| (p.0, p.1));
+                if let Some(p) = &frame {
+                    over_all.push(path(rect(x - em * 0.4, top - em * 0.3, x + width + em * 0.4, top + total + em * 0.2), p.0.clone(), p.1.clone()));
+                }
                 for i in 0..entries.len() {
-                    one(&mut out, i, x, top + i as f32 * step);
+                    one(&mut over_all, i, x, top + i as f32 * step);
                 }
                 if !over {
                     if pos == "l" { area.x0 += width + pad } else { area.x1 -= width + pad }
@@ -544,19 +632,29 @@ pub fn draw(d: &Dom, (w, h): (f32, f32), colors: &Colors, fonts: &Fonts, rels: &
         }
     }
 
+    // A plot with a place of its own.
+    let fixed = placed(Some(plot), (w, h)).and_then(|p| Some(Rect::new(p.0, p.1, p.0 + p.2?, p.1 + p.3?)));
+    let inner = plot.at(&["layout", "manualLayout"]).and_then(|m| m.val("layoutTarget")) == Some("inner");
+    if let Some(f) = fixed {
+        area = f;
+    }
+
     if round {
         for g in &groups {
             pie(&set, g, &names, area, look, colors, &mut out);
         }
+        out.append(&mut over_all);
         return out;
     }
     if groups.iter().any(|g| g.kind == Kind::Radar) {
         for g in &groups {
             radar(&set, g, &names, area, plot, &mut out);
         }
+        out.append(&mut over_all);
         return out;
     }
-    plane(&set, &groups, &names, area, plot, look, colors, &mut out);
+    plane(&set, &groups, &names, (area, (w, h)), fixed.filter(|_| inner), plot, look, colors, &mut out);
+    out.append(&mut over_all);
     out
 }
 
@@ -644,8 +742,8 @@ fn pie(set: &Setter, g: &Group, names: &[String], area: Rect, look: usize, color
         let mut texts = Vec::new();
         for (i, v) in s.values.iter().enumerate() {
             let share = v.unwrap_or(0.0).abs() / total;
-            let sweep = share as f32 * std::f32::consts::TAU;
-            if sweep <= 0.0 {
+            let sweep = share as f32 * std::f32::consts::TAU * if g.counter { -1.0 } else { 1.0 };
+            if sweep == 0.0 {
                 continue;
             }
             let mut p = Path::new();
@@ -704,7 +802,7 @@ fn radar(set: &Setter, g: &Group, names: &[String], area: Rect, plot: El, out: &
     let r = (area.width().min(area.height()) / 2.0 - st.size * 1.8).max(5.0);
     let (cx, cy) = ((area.x0 + area.x1) / 2.0, (area.y0 + area.y1) / 2.0);
     let (lo, hi) = range(g.series.iter().flat_map(|s| s.values.iter().flatten()));
-    let scale = Scale::new(plot.child("valAx"), lo, hi, true, r, st.size);
+    let scale = Scale::new(plot.child("valAx"), lo, hi, Zero::Always, r / (st.size * 1.15));
     let at = |i: usize, t: f32| {
         let a = (i as f32 / n as f32 * 360.0 - 90.0).to_radians();
         (cx + a.cos() * r * t, cy + a.sin() * r * t)
@@ -734,7 +832,7 @@ fn radar(set: &Setter, g: &Group, names: &[String], area: Rect, plot: El, out: &
 
 /// Charts between two axes.
 #[allow(clippy::too_many_arguments)]
-fn plane(set: &Setter, groups: &[Group], names: &[String], area: Rect, plot: El, look: usize, colors: &Colors, out: &mut Vec<Draw>) {
+fn plane(set: &Setter, groups: &[Group], names: &[String], (area, whole): (Rect, (f32, f32)), fixed: Option<Rect>, plot: El, look: usize, colors: &Colors, out: &mut Vec<Draw>) {
     let axes: Vec<El> = plot.elements().filter(|a| matches!(a.name(), "catAx" | "valAx" | "dateAx" | "serAx")).collect();
     let find = |id: &str| axes.iter().find(|a| a.val("axId") == Some(id)).copied();
     let Some(first) = groups.first() else { return };
@@ -772,24 +870,6 @@ fn plane(set: &Setter, groups: &[Group], names: &[String], area: Rect, plot: El,
             Stack::No => range(g.series.iter().flat_map(|s| s.values.iter().flatten())),
         }
     };
-    // Groups on a second axis of values have a scale of their own.
-    let second = groups.iter().position(|g| pick(g).1.map(|a| a.key()) != main.1.map(|a| a.key()));
-    let scale_of = |which: &dyn Fn(usize) -> bool, ax: Option<El>, room: f32| {
-        let gs: Vec<&Group> = groups.iter().enumerate().filter(|(i, _)| which(*i)).map(|g| g.1).collect();
-        let (lo, hi) = gs.iter().map(|g| extent(g)).fold((f64::MAX, f64::MIN), |a, b| (a.0.min(b.0), a.1.max(b.1)));
-        let zero = gs.iter().any(|g| matches!(g.kind, Kind::Bar | Kind::Area));
-        Scale::new(ax, lo, hi, zero, room, val_st.size)
-    };
-    let on_second = |i: usize| second.is_some_and(|s| i >= s && pick(&groups[i]).1.map(|a| a.key()) != main.1.map(|a| a.key()));
-    let room = if flat { area.width() } else { area.height() };
-    let vs = scale_of(&|i| !on_second(i), main.1, room);
-    let ax2 = second.and_then(|s| pick(&groups[s]).1);
-    let vs2 = second.map(|_| scale_of(&on_second, ax2, room));
-    let xs = xy.then(|| {
-        let all: Vec<f64> = groups.iter().flat_map(|g| &g.series).flat_map(|s| if s.xs.iter().any(|x| x.is_some()) { s.xs.iter().flatten().copied().collect::<Vec<_>>() } else { (1..=s.values.len()).map(|i| i as f64).collect() }).collect();
-        let (lo, hi) = range(all.iter());
-        Scale::new(main.0, lo, hi, false, area.width() / 2.0, cat_st.size)
-    });
     let format_of = |a: Option<El>, g: &Group| -> String {
         let f = a.and_then(|a| a.child("numFmt"));
         let linked = f.is_none_or(|f| f.flag("sourceLinked") == Some(true));
@@ -802,6 +882,43 @@ fn plane(set: &Setter, groups: &[Group], names: &[String], area: Rect, plot: El,
             own
         }
     };
+    // Groups on a second axis of values have a scale of their own.
+    let second = groups.iter().position(|g| pick(g).1.map(|a| a.key()) != main.1.map(|a| a.key()));
+    let scale_of = |which: &dyn Fn(usize) -> bool, ax: Option<El>, room: f32, limit: Option<f32>| {
+        let gs: Vec<&Group> = groups.iter().enumerate().filter(|(i, _)| which(*i)).map(|g| g.1).collect();
+        let (lo, hi) = gs.iter().map(|g| extent(g)).fold((f64::MAX, f64::MIN), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+        let zero = if gs.iter().all(|g| g.stack == Stack::Share) {
+            Zero::Share
+        } else if gs.iter().any(|g| matches!(g.kind, Kind::Bar | Kind::Area)) {
+            Zero::Always
+        } else {
+            Zero::Far
+        };
+        // As many as there is room for their labels.
+        let one = if flat {
+            let f = format_of(ax, gs.first().copied().unwrap_or(first));
+            set.measure(&numfmt::format(&f, hi.max(1.0).min(1e15).round(), false).text, &val_st).0.max(val_st.size)
+        } else {
+            val_st.size * 1.15
+        };
+        Scale::new(ax, lo, hi, zero, limit.unwrap_or(room / one))
+    };
+    let on_second = |i: usize| second.is_some_and(|s| i >= s && pick(&groups[i]).1.map(|a| a.key()) != main.1.map(|a| a.key()));
+    let room = match fixed {
+        Some(f) => if flat { f.width() } else { f.height() },
+        None => 0.85 * if flat { area.width() } else { area.height() },
+    };
+    let vs = scale_of(&|i| !on_second(i), main.1, room, None);
+    let ax2 = second.and_then(|s| pick(&groups[s]).1);
+    // With about as many steps as the first one has.
+    let vs2 = second.map(|_| scale_of(&on_second, ax2, room, Some(vs.ticks().len() as f32 - 1.0)));
+    let xs = xy.then(|| {
+        let all: Vec<f64> = groups.iter().flat_map(|g| &g.series).flat_map(|s| if s.xs.iter().any(|x| x.is_some()) { s.xs.iter().flatten().copied().collect::<Vec<_>>() } else { (1..=s.values.len()).map(|i| i as f64).collect() }).collect();
+        let (lo, hi) = range(all.iter());
+        let f = main.0.and_then(|a| a.child("numFmt")).and_then(|f| f.attr_text("formatCode")).map(|f| f.into_owned()).unwrap_or_default();
+        let one = set.measure(&numfmt::format(&f, if hi.abs() >= 10.0 { hi.round() } else { 0.5 }, false).text, &cat_st).0.max(cat_st.size) * 1.1;
+        Scale::new(main.0, lo, hi, Zero::Never, fixed.map_or(area.width() * 0.85, |f| f.width()) / one)
+    });
     let vf = format_of(main.1, first);
     let value_labels: Vec<(f64, String)> = vs.ticks().into_iter().map(|v| (v, numfmt::format(&vf, v, false).text)).collect();
     let x_labels: Option<Vec<(f64, String)>> = xs.as_ref().map(|s| {
@@ -818,15 +935,21 @@ fn plane(set: &Setter, groups: &[Group], names: &[String], area: Rect, plot: El,
     let (below_st, beside_st) = if flat { (&val_st, &cat_st) } else { (&cat_st, &val_st) };
     if let Some(t) = title_of(below).filter(|_| shown(below)) {
         let st = set.style(below.and_then(|a| a.child("title")).and_then(|t| t.child("txPr").or_else(|| t.at(&["tx", "rich"]))), 1.0, true);
-        let h = set.put(out, &t, &st, (r.x0 + r.x1) / 2.0, r.y1, 0.5, 1.0).1;
-        r.y1 -= h * 1.2;
+        match placed(below.and_then(|a| a.child("title")), whole) {
+            Some(p) => drop(set.put(out, &t, &st, p.0, p.1, 0.0, 0.0)),
+            None => r.y1 -= set.put(out, &t, &st, (r.x0 + r.x1) / 2.0, r.y1, 0.5, 1.0).1 * 1.2,
+        }
     }
     if let Some(t) = title_of(beside).filter(|_| shown(beside)) {
         let st = set.style(beside.and_then(|a| a.child("title")).and_then(|t| t.child("txPr").or_else(|| t.at(&["tx", "rich"]))), 1.0, true);
         let mut d = Vec::new();
-        let h = set.put(&mut d, &t, &st, 0.0, 0.0, 0.5, 0.0).1;
-        out.push(Draw::group(Matrix::rotate(-90.0).concat(&Matrix::translate(r.x0, (r.y0 + r.y1) / 2.0)), d));
-        r.x0 += h * 1.2;
+        let (tw, h) = set.put(&mut d, &t, &st, 0.0, 0.0, 0.5, 0.0);
+        let own = placed(beside.and_then(|a| a.child("title")), whole);
+        let (x, y) = own.map_or((r.x0, (r.y0 + r.y1) / 2.0), |p| (p.0, p.1 + tw / 2.0));
+        out.push(Draw::group(Matrix::rotate(-90.0).concat(&Matrix::translate(x, y)), d));
+        if own.is_none() {
+            r.x0 += h * 1.2;
+        }
     }
     let gap = val_st.size * 0.4;
     let mut longest_name = 0f32;
@@ -844,13 +967,14 @@ fn plane(set: &Setter, groups: &[Group], names: &[String], area: Rect, plot: El,
     let mut lean = false;
     if shown(below) && !hidden(below) {
         if !flat && !xy {
-            let each = r.width() / n as f32;
+            let each = fixed.map_or(r.width(), |f| f.width()) / n as f32;
             longest_name = names.iter().map(|t| set.measure(t, below_st).0).fold(0.0, f32::max);
             let word = names.iter().flat_map(|t| t.split_whitespace()).map(|t| set.measure(t, below_st).0).fold(0.0, f32::max);
             lean = word > each * 1.02 && n > 1;
             let turn = main.0.and_then(|a| a.child("txPr")).and_then(|t| t.child("bodyPr")).and_then(|b| b.num::<f32>("rot")).unwrap_or(0.0);
             lean |= turn < -60_000.0 * 30.0 && turn > -60_000.0 * 360.0;
             let rows = if lean { 1.0 } else { (longest_name / each.max(1.0)).ceil().clamp(1.0, 3.0) };
+            r.y1 -= set.outer.len() as f32 * line;
             r.y1 -= if lean { (longest_name * 0.71 + line * 0.8).min(area.height() * 0.4) } else { line * rows + gap * 0.5 };
         } else {
             r.y1 -= line + gap * 0.5;
@@ -861,6 +985,9 @@ fn plane(set: &Setter, groups: &[Group], names: &[String], area: Rect, plot: El,
         r.y1 -= 2.0;
     }
     r.y0 += val_st.size * 0.5;
+    if let Some(f) = fixed {
+        r = f;
+    }
     if r.width() < 4.0 || r.height() < 4.0 {
         return;
     }
@@ -1037,17 +1164,48 @@ fn plane(set: &Setter, groups: &[Group], names: &[String], area: Rect, plot: El,
                             mark(out, k, p.0, p.1, size, &s.marker_fill, &None);
                         }
                         if let Some(t) = label(g, s, i, name(i), 0.0) {
-                            texts.push((t, st(), p.0 + 5.0, p.1, 0.0, 0.5));
+                            texts.push(match pos {
+                                Some("t") => (t, st(), p.0, p.1 - 4.0, 0.5, 1.0),
+                                Some("b") => (t, st(), p.0, p.1 + 4.0, 0.5, 0.0),
+                                Some("l") => (t, st(), p.0 - 5.0, p.1, 1.0, 0.5),
+                                Some("ctr") => (t, st(), p.0, p.1, 0.5, 0.5),
+                                _ => (t, st(), p.0 + 5.0, p.1, 0.0, 0.5),
+                            });
                         }
                     }
                 }
                 _ => {}
             }
         }
+        if let Some(bars) = g.stock {
+            let black = Pen::new([0; 3], 0.75);
+            let width = slot * 0.25;
+            for i in 0..n {
+                let all: Vec<f64> = g.series.iter().filter_map(|s| s.values.get(i).copied().flatten()).collect();
+                let (Some(a), Some(b)) = (all.first(), all.last()) else { continue };
+                let (lo, hi) = range(all.iter());
+                let x = place(i as f32);
+                let (a, b) = (value(s2, *a), value(s2, *b));
+                out.push(path(polyline(&[(x, value(s2, lo)), (x, value(s2, hi))], false, false), None, Some(black.clone())));
+                if bars {
+                    // White when the last price is the higher one.
+                    let c = if b <= a { [255; 3] } else { [0; 3] };
+                    out.push(path(rect(x - width, a, x + width, b), Some(Fill::Solid(c, 1.0)), Some(black.clone())));
+                } else {
+                    if all.len() > 3 {
+                        out.push(path(polyline(&[(x - width, a), (x, a)], false, false), None, Some(black.clone())));
+                    }
+                    out.push(path(polyline(&[(x, b), (x + width, b)], false, false), None, Some(black.clone())));
+                }
+            }
+        }
     }
 
     // Axes over the series, with their marks and labels.
     let tick = 3.0;
+    // Charts that give the place of the plot have no room to make.
+    let marks_out = |a: Option<El>| if matches!(a.and_then(|a| a.val("majorTickMark")), Some("none")) { 0.0 } else { tick };
+    let gap_of = |a: Option<El>| if fixed.is_some() { 3.0 + marks_out(a) } else { gap };
     let cat_line = if xy { value(&vs, vs.min.max(0.0f64.min(vs.max)).max(vs.min)) } else { zero };
     if shown(main.0) {
         if let Some(p) = axis_pen(main.0) {
@@ -1066,7 +1224,7 @@ fn plane(set: &Setter, groups: &[Group], names: &[String], area: Rect, plot: El,
             if let Some(l) = &x_labels {
                 let s = xs.as_ref().unwrap();
                 for (v, t) in l {
-                    set.put(out, t, &cat_st, r.x0 + r.width() * s.at(*v), r.y1 + gap * 0.5, 0.5, 0.0);
+                    set.put(out, t, &cat_st, r.x0 + r.width() * s.at(*v), r.y1 + gap_of(main.0) * if fixed.is_some() { 1.0 } else { 0.5 }, 0.5, 0.0);
                 }
             } else {
                 // Not more names than there is room for.
@@ -1088,7 +1246,7 @@ fn plane(set: &Setter, groups: &[Group], names: &[String], area: Rect, plot: El,
                     } else {
                         let y = if low || cat_line > r.y1 - 1.0 { r.y1 } else { cat_line };
                         let (l, _, _) = set.line(t, &cat_st, Some(slot * skip as f32));
-                        let mut dy = y + gap * 0.5 + 1.0;
+                        let mut dy = y + if fixed.is_some() { gap_of(main.0) } else { gap * 0.5 + 1.0 };
                         for l in l.into_iter().take(3) {
                             let k = l.height;
                             draw_line(out, l, p - slot * skip as f32 / 2.0, dy);
@@ -1097,6 +1255,24 @@ fn plane(set: &Setter, groups: &[Group], names: &[String], area: Rect, plot: El,
                     }
                 }
             }
+        }
+    }
+    if shown(main.0) && !hidden(main.0) && !flat && !xy && !set.outer.is_empty() {
+        // Names of groups below those of their members, between lines.
+        let pen = axis_pen(main.0);
+        let mut y = r.y1 + gap_of(main.0) + if lean { (longest_name * 0.71).min(area.height() * 0.4) } else { line };
+        for level in &set.outer {
+            for (k, (from, t)) in level.iter().enumerate() {
+                let to = level.get(k + 1).map_or(n, |l| l.0).min(n);
+                let (a, b) = (r.x0 + slot * *from as f32, r.x0 + slot * to as f32);
+                set.put(out, t, &cat_st, (a + b) / 2.0, y, 0.5, 0.0);
+                for x in [a, b] {
+                    if let Some(p) = &pen {
+                        out.push(path(polyline(&[(x, r.y1), (x, y + line)], false, false), None, Some(p.clone())));
+                    }
+                }
+            }
+            y += line;
         }
     }
     if shown(main.1) {
@@ -1114,9 +1290,9 @@ fn plane(set: &Setter, groups: &[Group], names: &[String], area: Rect, plot: El,
             }
             if !hidden(main.1) {
                 if flat {
-                    set.put(out, t, &val_st, k, r.y1 + gap * 0.5, 0.5, 0.0);
+                    set.put(out, t, &val_st, k, r.y1 + gap_of(main.1) * if fixed.is_some() { 1.0 } else { 0.5 }, 0.5, 0.0);
                 } else {
-                    set.put(out, t, &val_st, r.x0 - gap, k, 1.0, 0.5);
+                    set.put(out, t, &val_st, r.x0 - gap_of(main.1), k, 1.0, 0.5);
                 }
             }
         }

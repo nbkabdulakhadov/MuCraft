@@ -16,10 +16,9 @@ const C2: u16 = 22719;
 fn decrypt(data: &[u8], r: u16, skip: usize) -> Vec<u8> {
     let mut r = r;
     let mut out = vec![0; data.len()];
-    let mut done = 0;
+    let done = if cfg!(target_arch = "x86_64") { data.len() & !7 } else { 0 };
     #[cfg(target_arch = "x86_64")]
     {
-        done = data.len() & !7;
         r = decrypt8(&data[..done], r, &mut out[..done]);
     }
     for (o, &c) in out[done..].iter_mut().zip(&data[done..]) {

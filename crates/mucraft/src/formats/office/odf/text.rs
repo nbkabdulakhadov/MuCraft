@@ -737,7 +737,7 @@ impl<'a> Writer<'_, 'a> {
 }
 
 /// Puts a paragraph where its list has it, unless it says better.
-fn indent(p: &mut Para, chain: &[El], l: &Label) {
+pub fn indent(p: &mut Para, chain: &[El], l: &Label) {
     if l.adds {
         p.left += l.left;
         p.first += l.first;
@@ -930,6 +930,15 @@ impl<'a> Target<'a> for Writer<'_, 'a> {
         self.lists = lists;
         self.base = base;
         format!("<txbx><txbxContent>{t}</txbxContent></txbx>{}", shapes::body_props(e, style))
+    }
+
+    fn label(&mut self, text: &str, size: f32, align: &str, left: f32) -> String {
+        let c = Chars { font: "Liberation Sans".into(), size, ..Chars::default() };
+        self.w.open();
+        self.w.text(&c, text);
+        self.w.para(&Para { align: if align == "ctr" { "center" } else { "left" }, ..Para::default() }, &c);
+        let t = self.w.close();
+        format!("<txbx><txbxContent>{t}</txbxContent></txbx><bodyPr wrap=\"none\" lIns=\"{}\" rIns=\"25400\" tIns=\"0\" bIns=\"0\" anchor=\"ctr\"/>", super::super::word::emu(left))
     }
 
     fn link(&mut self, to: &str) -> Option<String> {

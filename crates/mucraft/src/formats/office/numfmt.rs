@@ -266,6 +266,30 @@ pub fn general(v: f64) -> String {
     if s == "-0" { "0".into() } else { s }
 }
 
+/// A number in the General format in no more than `room` characters: with
+/// fewer decimal places, or with an exponent when it is very small or large.
+pub fn general_in(v: f64, room: usize) -> Option<String> {
+    let trim = |t: String| if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.').to_string() } else { t };
+    if v == 0.0 || v.abs() >= 1e-4 && v.abs() < 1e15 {
+        for places in (0..10).rev() {
+            let t = trim(format!("{v:.places$}"));
+            if t.len() <= room {
+                return Some(t);
+            }
+        }
+    }
+    for places in (0..=9).rev() {
+        let t = format!("{v:.places$E}");
+        let (m, e) = t.split_once('E')?;
+        let e: i32 = e.parse().ok()?;
+        let t = format!("{}E{}{:02}", trim(m.to_string()), if e < 0 { '-' } else { '+' }, e.abs());
+        if t.len() <= room {
+            return Some(t);
+        }
+    }
+    None
+}
+
 /// Shows a number by a format code. `base1904`: how dates count.
 pub fn format(code: &str, v: f64, base1904: bool) -> Shown {
     if code.is_empty() || code.eq_ignore_ascii_case("general") {

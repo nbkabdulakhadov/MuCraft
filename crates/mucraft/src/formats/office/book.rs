@@ -10,6 +10,8 @@ use std::fmt::Write;
 pub enum Value {
     Blank,
     Num(f64),
+    /// A number, date or the like with the text that it showed.
+    Shown(f64, String),
     Text(String),
     /// Pieces of text with fonts of their own (where they have one).
     Rich(Vec<(Option<Font>, String)>),
@@ -64,6 +66,22 @@ pub struct Look {
     pub indent: u8,
     /// 0 to 90 counterclockwise, 91 to 180 clockwise, 255 stacked.
     pub turn: u8,
+    /// For formats that say more than Excel does.
+    pub exact: Option<Exact>,
+}
+
+/// Measures in points.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Exact {
+    /// Between the edges and the text: top, right, bottom, left.
+    pub pad: [f32; 4],
+    /// More room before the text.
+    pub margin: f32,
+    /// Widths of the borders.
+    pub widths: [f32; 4],
+    /// Lines from the top left and from the bottom left corner: their kind,
+    /// colour and width.
+    pub diagonal: [Option<(&'static str, [u8; 3], f32)>; 2],
 }
 
 #[derive(Clone, Debug, Default)]
@@ -77,7 +95,7 @@ pub struct Row {
 pub struct Column {
     pub first: u32,
     pub last: u32,
-    /// In characters of the usual font.
+    /// In characters of the usual font, or in points below zero.
     pub width: Option<f32>,
     pub hidden: bool,
     pub style: u32,
@@ -97,6 +115,10 @@ pub struct Page {
     /// In Excel's codes, such as `&C&P`.
     pub header: String,
     pub footer: String,
+    /// Header and footer of the first page and of even pages, when they have
+    /// their own.
+    pub first: Option<(String, String)>,
+    pub even: Option<(String, String)>,
     pub grid: bool,
     pub headings: bool,
     pub center: (bool, bool),
@@ -115,6 +137,8 @@ impl Default for Page {
             margin: [54.0, 50.4, 54.0, 50.4, 21.6, 21.6],
             header: String::new(),
             footer: String::new(),
+            first: None,
+            even: None,
             grid: false,
             headings: false,
             center: (false, false),
@@ -130,7 +154,7 @@ pub struct Sheet {
     pub hidden: bool,
     pub rows: BTreeMap<u32, Row>,
     pub columns: Vec<Column>,
-    /// Width of other columns in characters, height of other rows.
+    /// Width of other columns (as in [`Column`]), height of other rows.
     pub usual: (Option<f32>, Option<f32>),
     /// First row and column, last row and column.
     pub merges: Vec<[u32; 4]>,
@@ -148,6 +172,8 @@ pub struct Sheet {
     /// A chart that fills the sheet.
     pub chart_only: bool,
     pub zeros: bool,
+    /// Conditional formats, as SpreadsheetML has them.
+    pub conditional: String,
 }
 
 impl Sheet {
@@ -165,6 +191,8 @@ pub struct Book {
     pub sheets: Vec<Sheet>,
     looks: Vec<Look>,
     known: HashMap<String, u32>,
+    /// Formats that conditions give (`dxf`).
+    changes: Vec<String>,
     rels: String,
     ids: u32,
     pub base1904: bool,
@@ -182,6 +210,7 @@ impl Book {
             sheets: Vec::new(),
             looks: Vec::new(),
             known: HashMap::new(),
+            changes: Vec::new(),
             rels: String::new(),
             ids: 0,
             base1904: false,
@@ -200,6 +229,32 @@ impl Book {
             self.looks.push(l.clone());
             self.looks.len() as u32 - 1
         })
+    }
+
+    /// The number of what a condition changes in the look of a cell (the
+    /// borders count when there are any).
+    pub fn change(&mut self, l: &Look) -> usize {
+        let mut s = String::from("<dxf><font>");
+        let f = &l.font;
+        let _ = write!(s, "<b val=\"{}\"/><i val=\"{}\"/><strike val=\"{}\"/><u val=\"{}\"/>", f.bold as u8, f.italic as u8, f.strike as u8, if f.double_underline { "double" } else if f.underline { "single" } else { "none" });
+        if let Some(c) = f.color {
+            let _ = write!(s, "<color rgb=\"FF{}\"/>", hex(c));
+        }
+        s.push_str("</font>");
+        if let Some(c) = l.fill {
+            let _ = write!(s, "<fill><patternFill patternType=\"solid\"><bgColor rgb=\"FF{}\"/></patternFill></fill>", hex(c));
+        }
+        if l.borders.iter().any(|b| b.is_some()) {
+            borders(&mut s, l);
+        }
+        s.push_str("</dxf>");
+        match self.changes.iter().position(|c| *c == s) {
+            Some(i) => i,
+            None => {
+                self.changes.push(s);
+                self.changes.len() - 1
+            }
+        }
     }
 
     /// Adds an image for use in drawings; returns its relationship.
@@ -225,7 +280,7 @@ impl Book {
             self.sheets.push(Sheet::new("Sheet1"));
         }
         let mut p = self.package;
-        p.put("xl/styles.xml", styles(&self.looks).into_bytes());
+        p.put("xl/styles.xml", styles(&self.looks, &self.changes).into_bytes());
         let (mut list, mut rels, mut names) = (String::new(), String::from("<Relationships><Relationship Id=\"st\" Type=\"/styles\" Target=\"/xl/styles.xml\"/>"), String::new());
         for (n, v) in &self.names {
             names.push_str("<definedName name=\"");
@@ -309,8 +364,32 @@ fn font(s: &mut String, f: &Font, name: &str) {
     }
 }
 
-fn styles(looks: &[Look]) -> String {
-    let (mut fonts, mut fills, mut borders, mut formats, mut xfs) = (String::new(), String::new(), String::new(), String::new(), String::new());
+fn borders(s: &mut String, l: &Look) {
+    let exact = l.exact.as_ref();
+    s.push_str("<border");
+    for (n, on) in ["diagonalDown", "diagonalUp"].into_iter().zip(exact.map_or([false; 2], |e| e.diagonal.map(|d| d.is_some()))) {
+        if on {
+            let _ = write!(s, " {n}=\"1\"");
+        }
+    }
+    s.push('>');
+    for (i, (n, b)) in ["top", "right", "bottom", "left"].into_iter().zip(&l.borders).enumerate() {
+        if let Some((k, c)) = b {
+            let _ = write!(s, "<{n} style=\"{k}\"");
+            if let Some(e) = exact {
+                let _ = write!(s, " points=\"{}\"", e.widths[i]);
+            }
+            let _ = write!(s, "><color rgb=\"FF{}\"/></{n}>", hex(*c));
+        }
+    }
+    if let Some((k, c, w)) = exact.and_then(|e| e.diagonal.iter().flatten().next()) {
+        let _ = write!(s, "<diagonal style=\"{k}\" points=\"{w}\"><color rgb=\"FF{}\"/></diagonal>", hex(*c));
+    }
+    s.push_str("</border>");
+}
+
+fn styles(looks: &[Look], changes: &[String]) -> String {
+    let (mut fonts, mut fills, mut lines, mut formats, mut xfs) = (String::new(), String::new(), String::new(), String::new(), String::new());
     for (i, l) in looks.iter().enumerate() {
         fonts.push_str("<font>");
         font(&mut fonts, &l.font, "name");
@@ -319,13 +398,7 @@ fn styles(looks: &[Look]) -> String {
             Some(c) => drop(write!(fills, "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF{}\"/></patternFill></fill>", hex(c))),
             None => fills.push_str("<fill><patternFill patternType=\"none\"/></fill>"),
         }
-        borders.push_str("<border>");
-        for (n, b) in ["top", "right", "bottom", "left"].into_iter().zip(&l.borders) {
-            if let Some((k, c)) = b {
-                let _ = write!(borders, "<{n} style=\"{k}\"><color rgb=\"FF{}\"/></{n}>", hex(*c));
-            }
-        }
-        borders.push_str("</border>");
+        borders(&mut lines, l);
         let format = if l.format.is_empty() || l.format.eq_ignore_ascii_case("general") {
             0
         } else {
@@ -342,8 +415,13 @@ fn styles(looks: &[Look]) -> String {
             let _ = write!(xfs, " vertical=\"{}\"", l.down);
         }
         let _ = write!(xfs, " wrapText=\"{}\" shrinkToFit=\"{}\" indent=\"{}\" textRotation=\"{}\"/></xf>", l.wrap as u8, l.shrink as u8, l.indent, l.turn);
+        if let Some(e) = &l.exact {
+            let at = xfs.len() - "</xf>".len();
+            xfs.truncate(at);
+            let _ = write!(xfs, "<exact top=\"{}\" right=\"{}\" bottom=\"{}\" left=\"{}\" margin=\"{}\"/></xf>", e.pad[0], e.pad[1], e.pad[2], e.pad[3], e.margin);
+        }
     }
-    format!("<styleSheet><numFmts>{formats}</numFmts><fonts>{fonts}</fonts><fills>{fills}</fills><borders>{borders}</borders><cellXfs>{xfs}</cellXfs></styleSheet>")
+    format!("<styleSheet><numFmts>{formats}</numFmts><fonts>{fonts}</fonts><fills>{fills}</fills><borders>{lines}</borders><cellXfs>{xfs}</cellXfs><dxfs>{}</dxfs></styleSheet>", changes.concat())
 }
 
 fn sheet(s: &Sheet, rels: &mut String) -> String {
@@ -389,6 +467,11 @@ fn sheet(s: &Sheet, rels: &mut String) -> String {
             match v {
                 Value::Blank => x.push_str("/>"),
                 Value::Num(n) => drop(write!(x, "><v>{n}</v></c>")),
+                Value::Shown(n, t) => {
+                    let _ = write!(x, "><v>{n}</v><shown>");
+                    escape(&mut x, t);
+                    x.push_str("</shown></c>");
+                }
                 Value::Bool(b) => drop(write!(x, " t=\"b\"><v>{}</v></c>", *b as u8)),
                 Value::Error(e) => drop(write!(x, " t=\"e\"><v>{e}</v></c>")),
                 Value::Text(t) => {
@@ -428,6 +511,7 @@ fn sheet(s: &Sheet, rels: &mut String) -> String {
         }
         x.push_str("</mergeCells>");
     }
+    x.push_str(&s.conditional);
     if !s.links.is_empty() {
         x.push_str("<hyperlinks>");
         for (i, (a, to)) in s.links.iter().enumerate() {
@@ -473,12 +557,18 @@ fn sheet(s: &Sheet, rels: &mut String) -> String {
         x.push_str(" pageOrder=\"overThenDown\"");
     }
     x.push_str("/>");
-    if !g.header.is_empty() || !g.footer.is_empty() {
-        x.push_str("<headerFooter><oddHeader>");
-        escape(&mut x, &g.header);
-        x.push_str("</oddHeader><oddFooter>");
-        escape(&mut x, &g.footer);
-        x.push_str("</oddFooter></headerFooter>");
+    let odd = (g.header.clone(), g.footer.clone());
+    if !g.header.is_empty() || !g.footer.is_empty() || g.first.is_some() || g.even.is_some() {
+        let _ = write!(x, "<headerFooter differentFirst=\"{}\" differentOddEven=\"{}\">", g.first.is_some() as u8, g.even.is_some() as u8);
+        for (n, t) in [("odd", Some(&odd)), ("first", g.first.as_ref()), ("even", g.even.as_ref())] {
+            let Some((h, f)) = t else { continue };
+            for (k, t) in [("Header", h), ("Footer", f)] {
+                let _ = write!(x, "<{n}{k}>");
+                escape(&mut x, t);
+                let _ = write!(x, "</{n}{k}>");
+            }
+        }
+        x.push_str("</headerFooter>");
     }
     for (n, list) in [("rowBreaks", &s.row_breaks), ("colBreaks", &s.col_breaks)] {
         if !list.is_empty() {

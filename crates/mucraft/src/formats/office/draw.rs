@@ -339,9 +339,20 @@ impl Resources {
                 if b.is_empty() {
                     return;
                 }
-                let (shade, alpha) = g.shading(&b);
+                let first = g.stops.first().map_or(1.0, |s| s.2);
                 dev.clip_path(path, even_odd, m);
-                dev.fill_shade(&shade, m, alpha, BlendMode::Normal);
+                if g.stops.iter().all(|s| (s.2 - first).abs() < 0.004) {
+                    dev.fill_shade(&g.shading(&b), m, first, BlendMode::Normal);
+                } else {
+                    // The opacity changes too: a mask with it in gray.
+                    let gray = |s: &(f32, [u8; 3], f32)| (s.0, [(s.2.clamp(0.0, 1.0) * 255.0 + 0.5) as u8; 3], 1.0);
+                    let seen = Gradient { stops: g.stops.iter().map(gray).collect(), kind: g.kind };
+                    dev.begin_softmask(m.transform_rect(&b), true, [0.0; 3]);
+                    dev.fill_shade(&seen.shading(&b), m, 1.0, BlendMode::Normal);
+                    dev.end_softmask(None);
+                    dev.fill_shade(&g.shading(&b), m, 1.0, BlendMode::Normal);
+                    dev.pop_clip();
+                }
                 dev.pop_clip();
             }
             Fill::Picture { part, crop, alpha, tile } => {
@@ -376,8 +387,8 @@ impl Resources {
 }
 
 impl Gradient {
-    /// As a shading over `b`, and its (mean) opacity.
-    fn shading(&self, b: &Rect) -> (Shading, f32) {
+    /// As a shading over `b`.
+    fn shading(&self, b: &Rect) -> Shading {
         let lut: Vec<[u8; 3]> = (0..256)
             .map(|i| {
                 let t = i as f32 / 255.0;
@@ -392,7 +403,6 @@ impl Gradient {
                 }
             })
             .collect();
-        let alpha = self.stops.iter().map(|s| s.2).sum::<f32>() / self.stops.len().max(1) as f32;
         let (cx, cy) = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
         let kind = match self.kind {
             GradientKind::Linear(a) => {
@@ -407,7 +417,7 @@ impl Gradient {
                 ShadeKind::Radial { coords: [x, y, 0.0, x, y, r.max(0.01)], extend: (true, true) }
             }
         };
-        (Shading::from_lut(kind, lut), alpha)
+        Shading::from_lut(kind, lut)
     }
 }
 

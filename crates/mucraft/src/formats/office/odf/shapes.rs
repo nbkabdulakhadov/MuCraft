@@ -1,7 +1,7 @@
 //! Frames, pictures and drawn shapes, as DrawingML.
 
 use super::super::dom::El;
-use super::super::word::{emu, hex};
+use super::super::word::{emu, escape, hex};
 use super::inline::is_shape;
 use super::{attr_in, color, get2, inner, len, percent, prop, Chain, Odf, Scope};
 use crate::geom::Matrix;
@@ -23,6 +23,14 @@ pub trait Target<'a> {
     /// A table in a frame of this size.
     fn table(&mut self, _e: El<'a>, _place: [f32; 4]) -> String {
         String::new()
+    }
+    /// The text of a shape that is not from the document: a label in a size,
+    /// aligned as DrawingML says, with the room before it.
+    fn label(&mut self, text: &str, size: f32, align: &str, left: f32) -> String {
+        let mut s = format!("<txBody><bodyPr wrap=\"none\" lIns=\"{}\" rIns=\"25400\" tIns=\"0\" bIns=\"0\" anchor=\"ctr\"/><p><pPr algn=\"{align}\"/><r><rPr sz=\"{}\"><solidFill><srgbClr val=\"000000\"/></solidFill><latin typeface=\"Liberation Sans\"/></rPr><t>", emu(left), (size * 100.0) as i64);
+        escape(&mut s, text);
+        s.push_str("</t></r></p></txBody>");
+        s
     }
     /// The relationship of a link.
     fn link(&mut self, _to: &str) -> Option<String> {
@@ -210,7 +218,25 @@ pub fn draw_at<'a>(o: &Odf<'a>, scope: Scope, e: El<'a>, p: Place, t: &mut dyn T
             }
         }
         "frame" => frame(o, scope, e, p, t, depth, out),
-        "control" | "scene" => {}
+        "control" => {
+            if let Some(c) = o.control(e) {
+                control(c, p, t, depth, out);
+            }
+        }
+        "scene" => {}
+        // Old documents have them without a frame.
+        "image" | "object" | "object-ole" => {
+            let style = Style::of(o, scope, e);
+            let chart = if e.name() == "object" { chart_of(o, e, p) } else { None };
+            if let Some(x) = chart {
+                let id = t.chart(x);
+                out.push_str("<graphicFrame>");
+                p.write(out, false);
+                let _ = write!(out, "<graphic><graphicData><chart r:id=\"{id}\"/></graphicData></graphic></graphicFrame>");
+            } else if let Some(x) = picture(o, e, &style, p, t) {
+                out.push_str(&x);
+            }
+        }
         _ => {
             let style = Style::of(o, scope, e);
             let tag = if t.word() { "wsp" } else { "sp" };
@@ -233,6 +259,98 @@ pub fn draw_at<'a>(o: &Odf<'a>, scope: Scope, e: El<'a>, p: Place, t: &mut dyn T
             let _ = write!(out, "</{tag}>");
         }
     }
+}
+
+/// A control of a form as it is printed: what it is, with its text or state.
+fn control<'a>(c: El<'a>, p: Place, t: &mut dyn Target<'a>, depth: u8, out: &mut String) {
+    let text = |n: &str| c.attr_text(n).map(|t| t.into_owned()).filter(|t| !t.is_empty());
+    let value = || text("current-value").or_else(|| text("value"));
+    let word = t.word();
+    let mut parts = String::new();
+    // A box or a circle at a place, filled and outlined, with text in it.
+    let mut add = |q: Place, kind: &str, fill: Option<[u8; 3]>, line: Option<[u8; 3]>, text: String| {
+        let tag = if word { "wsp" } else { "sp" };
+        let _ = write!(parts, "<{tag}><spPr>");
+        q.write(&mut parts, false);
+        let _ = write!(parts, "<prstGeom prst=\"{kind}\"/>");
+        match fill {
+            Some(f) => drop(write!(parts, "<solidFill><srgbClr val=\"{}\"/></solidFill>", hex(f))),
+            None => parts.push_str("<noFill/>"),
+        }
+        match line {
+            Some(l) => drop(write!(parts, "<ln w=\"6350\"><solidFill><srgbClr val=\"{}\"/></solidFill></ln>", hex(l))),
+            None => parts.push_str("<ln><noFill/></ln>"),
+        }
+        let _ = write!(parts, "</spPr>{text}</{tag}>");
+    };
+    let (gray, dark, white) = ([0xD9; 3], [0x80; 3], [255; 3]);
+    let size = 10.0;
+    // What does not fit is not seen.
+    let cut = |s: Option<String>, room: f32| s.unwrap_or_default().chars().take((room / (size * 0.48)).max(0.0) as usize).collect::<String>();
+    let mark = (p.h * 0.8).clamp(3.0, 9.0);
+    let beside = Place { x: p.x, y: p.y + (p.h - mark) / 2.0, w: mark, h: mark, ..Place::default() };
+    let on = matches!(text("current-state").or_else(|| text("state")).as_deref(), Some("checked")) || matches!(text("current-selected").or_else(|| text("selected")).as_deref(), Some("true"));
+    match c.name() {
+        "button" => {
+            let l = t.label(&cut(text("label"), p.w), size, "ctr", 2.0);
+            add(p, "rect", Some(gray), Some(dark), l);
+        }
+        "checkbox" | "radio" => {
+            let l = t.label(&cut(text("label"), p.w - mark - 3.0), size, "l", mark + 3.0);
+            add(p, "rect", None, None, l);
+            let kind = if c.name() == "radio" { "ellipse" } else { "rect" };
+            add(beside, kind, Some(white), Some(dark), String::new());
+            if on {
+                let k = mark * 0.25;
+                add(Place { x: beside.x + k, y: beside.y + k, w: mark - 2.0 * k, h: mark - 2.0 * k, ..beside }, kind, Some([0; 3]), None, String::new());
+            }
+        }
+        "fixed-text" => {
+            let l = t.label(&text("label").unwrap_or_default(), size, "l", 0.0);
+            add(p, "rect", None, None, l);
+        }
+        "frame" | "group-box" => {
+            let l = t.label(&text("label").unwrap_or_default(), size, "l", 2.0);
+            add(Place { y: p.y + 5.0, h: (p.h - 5.0).max(1.0), ..p }, "rect", None, Some(dark), String::new());
+            add(Place { x: p.x + 6.0, h: 11.0, w: p.w * 0.6, ..p }, "rect", None, None, l);
+        }
+        "hidden" | "grid" | "image" | "image-frame" | "properties" => {}
+        "listbox" => {
+            let items: Vec<El> = c.elements().filter(|i| matches!(i.name(), "option" | "item")).collect();
+            let chosen = |i: &El| i.attr("current-selected").or(i.attr("selected")) == Some("true");
+            let first = items.iter().find(|i| chosen(i)).and_then(|i| i.attr_text("label")).map(|l| l.into_owned());
+            let drops = c.attr("dropdown") == Some("true");
+            let l = t.label(&cut(first, p.w - p.h), size, "l", 2.0);
+            add(p, "rect", Some(white), Some(dark), if drops { l } else { String::new() });
+            if !drops {
+                for (k, i) in items.iter().enumerate().take((p.h / 12.0) as usize) {
+                    let l = t.label(&i.attr_text("label").unwrap_or_default(), size, "l", 2.0);
+                    add(Place { y: p.y + 12.0 * k as f32, h: 12.0, ..p }, "rect", chosen(i).then_some([0xB0, 0xC8, 0xE8]), None, l);
+                }
+            } else {
+                let w = p.h.min(p.w * 0.5);
+                add(Place { x: p.x + p.w - w, w, ..p }, "rect", Some(gray), Some(dark), String::new());
+                add(Place { x: p.x + p.w - w * 0.7, y: p.y + p.h * 0.38, w: w * 0.4, h: p.h * 0.24, flip: (false, true), ..p }, "triangle", Some([0; 3]), None, String::new());
+            }
+        }
+        _ => {
+            // Fields of all kinds, and boxes with a list to choose from.
+            let l = t.label(&cut(value(), p.w), size, "l", 2.0);
+            add(p, "rect", Some(white), Some(dark), l);
+            if c.name() == "combobox" {
+                let w = p.h.min(p.w * 0.5);
+                add(Place { x: p.x + p.w - w, w, ..p }, "rect", Some(gray), Some(dark), String::new());
+                add(Place { x: p.x + p.w - w * 0.7, y: p.y + p.h * 0.38, w: w * 0.4, h: p.h * 0.24, flip: (false, true), ..p }, "triangle", Some([0; 3]), None, String::new());
+            }
+        }
+    }
+    if parts.is_empty() {
+        return;
+    }
+    let tag = if word && depth == 0 { "wgp" } else { "grpSp" };
+    let _ = write!(out, "<{tag}><grpSpPr>");
+    p.write(out, true);
+    let _ = write!(out, "</grpSpPr>{parts}</{tag}>");
 }
 
 /// What a frame shows: the first of its contents that is understood.
@@ -266,7 +384,7 @@ fn frame<'a>(o: &Odf<'a>, scope: Scope, e: El<'a>, p: Place, t: &mut dyn Target<
                     return;
                 }
             }
-            "object" if !has_picture(o, e) => {
+            "object" => {
                 if let Some(x) = chart_of(o, c, p) {
                     let id = t.chart(x);
                     let _ = write!(out, "<graphicFrame>");
@@ -287,14 +405,9 @@ fn frame<'a>(o: &Odf<'a>, scope: Scope, e: El<'a>, p: Place, t: &mut dyn Target<
     }
 }
 
-/// Whether a frame has a picture that can be shown.
-fn has_picture(o: &Odf, e: El) -> bool {
-    e.elements().filter(|c| c.name() == "image").any(|c| c.child("binary-data").is_some() || c.attr("href").is_some_and(|h| o.files.get(h).is_some()))
-}
-
 /// The chart in an object.
 fn chart_of(o: &Odf, e: El, p: Place) -> Option<String> {
-    if let Some(d) = e.elements().next() {
+    if let Some(d) = e.child("document") {
         return super::chart::read(o, d, None, (p.w, p.h));
     }
     let href = e.attr("href")?.trim_end_matches('/');
@@ -630,6 +743,8 @@ fn share(v: &str) -> Option<f32> {
 pub fn fill<'a>(o: &Odf<'a>, chain: &[El<'a>], group: &str, plain: bool, t: &mut dyn Target<'a>, s: &mut String) {
     let get = |n: &str| prop(chain, group, n);
     let alpha = get("opacity").and_then(share).or_else(|| get("transparency").and_then(share).map(|v| 1.0 - v)).filter(|a| *a < 1.0);
+    // Some get clearer from one side to the other.
+    let veil = get("opacity-name").and_then(|n| o.named("opacity", n)).or_else(|| get("transparency-name").and_then(|n| o.named("transparency", n)));
     let one = |s: &mut String, c: [u8; 3]| {
         let _ = write!(s, "<srgbClr val=\"{}\">", hex(c));
         if let Some(a) = alpha {
@@ -651,7 +766,7 @@ pub fn fill<'a>(o: &Odf<'a>, chain: &[El<'a>], group: &str, plain: bool, t: &mut
             }
         }
         "gradient" => match get("fill-gradient-name").and_then(|g| o.named("gradient", g)) {
-            Some(g) => gradient(g, alpha, s),
+            Some(g) => gradient(g, alpha, None, s),
             None => s.push_str("<noFill/>"),
         },
         "bitmap" => {
@@ -682,22 +797,35 @@ pub fn fill<'a>(o: &Odf<'a>, chain: &[El<'a>], group: &str, plain: bool, t: &mut
             s.push_str("</bgClr></pattFill>");
         }
         _ => {
+            let c = base.unwrap_or(if o.old { [0x99, 0xCC, 0xFF] } else { [0x72, 0x9F, 0xCF] });
+            if let Some(v) = veil {
+                return gradient(v, None, Some(c), s);
+            }
             s.push_str("<solidFill>");
-            one(s, base.unwrap_or([0x72, 0x9F, 0xCF]));
+            one(s, c);
             s.push_str("</solidFill>");
         }
     }
 }
 
-fn gradient(g: El, alpha: Option<f32>, s: &mut String) {
+/// A gradient of colours, or of how much of the colour `over` is seen.
+fn gradient(g: El, alpha: Option<f32>, over: Option<[u8; 3]>, s: &mut String) {
+    // As levels of gray while they are put in order.
+    let seen = |v: &str| share(v).map(|v| [((if g.name() == "transparency" { 1.0 - v } else { v }) * 255.0) as u8; 3]);
     let tone = |n: &str, k: &str| {
         let c = g.attr(n).and_then(color).unwrap_or([0; 3]);
         let k = g.attr(k).and_then(share).unwrap_or(1.0);
         c.map(|v| (v as f32 * k) as u8)
     };
     // Colours in the order from the start to the end.
-    let mut stops: Vec<(f32, [u8; 3])> = g.elements().filter(|e| e.name() == "gradient-stop").filter_map(|e| Some((e.num::<f32>("offset")?.clamp(0.0, 1.0), color(e.attr("color-value").or(e.attr("stop-color"))?)?))).collect();
-    if stops.len() < 2 {
+    let mut stops: Vec<(f32, [u8; 3])> = g.elements().filter(|e| e.name() == "gradient-stop").filter_map(|e| Some((e.num::<f32>("offset")?.clamp(0.0, 1.0), match over {
+        Some(_) => seen(e.attr("stop-opacity")?)?,
+        None => color(e.attr("color-value").or(e.attr("stop-color"))?)?,
+    }))).collect();
+    if stops.len() < 2 && over.is_some() {
+        let at = |n: &str| g.attr(n).and_then(seen).unwrap_or([255; 3]);
+        stops = vec![(0.0, at("start")), (1.0, at("end"))];
+    } else if stops.len() < 2 {
         stops = vec![(0.0, tone("start-color", "start-intensity")), (1.0, tone("end-color", "end-intensity"))];
     }
     let border = g.attr("border").and_then(share).unwrap_or(0.0).min(0.99);
@@ -719,8 +847,8 @@ fn gradient(g: El, alpha: Option<f32>, s: &mut String) {
     list.dedup();
     s.push_str("<gradFill><gsLst>");
     for (at, c) in list {
-        let _ = write!(s, "<gs pos=\"{}\"><srgbClr val=\"{}\">", (at.clamp(0.0, 1.0) * 100_000.0) as i64, hex(c));
-        if let Some(a) = alpha {
+        let _ = write!(s, "<gs pos=\"{}\"><srgbClr val=\"{}\">", (at.clamp(0.0, 1.0) * 100_000.0) as i64, hex(over.unwrap_or(c)));
+        if let Some(a) = over.map(|_| c[0] as f32 / 255.0).or(alpha) {
             let _ = write!(s, "<alpha val=\"{}\"/>", (a * 100_000.0) as i64);
         }
         s.push_str("</srgbClr></gs>");

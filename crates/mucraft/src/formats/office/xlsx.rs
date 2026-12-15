@@ -79,9 +79,16 @@ struct Style {
     wrap: bool,
     shrink: bool,
     indent: f32,
+    /// More room before the text, in points.
+    margin: f32,
+    /// Between the edges and the text: top, right, bottom, left.
+    pad: [f32; 4],
     turn: i32,
     format: Arc<str>,
 }
+
+/// The usual room around text.
+const PAD: [f32; 4] = [0.5, INSET, 0.5, INSET];
 
 #[derive(Default, Clone)]
 struct CellData {
@@ -90,6 +97,8 @@ struct CellData {
     value: Value,
     /// Text in several fonts.
     rich: Option<Arc<Vec<(Arc<CharStyle>, String)>>>,
+    /// What a number showed when the document was saved.
+    shown: Option<Arc<str>>,
 }
 
 struct Row {
@@ -320,7 +329,7 @@ fn char_style(fonts: &Fonts, f: &Font) -> Arc<CharStyle> {
 
 fn read_border(e: Option<El>, p: &Palette) -> Option<Border> {
     let e = e?;
-    let (width, kind) = match e.attr("style")? {
+    let (usual, kind) = match e.attr("style")? {
         "hair" => (0.25, BorderKind::Dotted),
         "thin" => (0.6, BorderKind::Single),
         "dotted" => (0.6, BorderKind::Dotted),
@@ -331,6 +340,8 @@ fn read_border(e: Option<El>, p: &Palette) -> Option<Border> {
         "double" => (0.6, BorderKind::Double),
         _ => return None,
     };
+    // In points, where another format has widths of its own.
+    let width = e.num("points").unwrap_or(usual);
     Some(Border { width, kind, color: p.color(e.child("color")).unwrap_or([0; 3]), space: 0.0 })
 }
 
@@ -526,7 +537,11 @@ pub fn open(package: Package, main: &str, kind: &'static str) -> Result<Box<dyn 
             let id = x.num::<u32>("numFmtId").unwrap_or(0);
             let a = x.child("alignment");
             let get = |n: &str| a.and_then(|a| a.attr(n));
+            let exact = x.child("exact");
+            let points = |n: &str, d: f32| exact.and_then(|e| e.num(n)).unwrap_or(d);
             Style {
+                margin: points("margin", 0.0),
+                pad: [points("top", PAD[0]), points("right", PAD[1]), points("bottom", PAD[2]), points("left", PAD[3])],
                 face: char_style(&fonts, &font),
                 font,
                 fill: x.num::<usize>("fillId").and_then(|i| fills.get(i)).copied().flatten(),
@@ -555,7 +570,7 @@ pub fn open(package: Package, main: &str, kind: &'static str) -> Result<Box<dyn 
         })
         .collect();
     if styles.is_empty() {
-        styles.push(Style { face: usual.clone(), font: default_font.clone(), fill: None, borders: [None; 6], across: Across::General, down: Down::Bottom, wrap: false, shrink: false, indent: 0.0, turn: 0, format: "General".into() });
+        styles.push(Style { face: usual.clone(), font: default_font.clone(), fill: None, borders: [None; 6], across: Across::General, down: Down::Bottom, wrap: false, shrink: false, indent: 0.0, margin: 0.0, pad: PAD, turn: 0, format: "General".into() });
     }
     let dxfs: Vec<Change> = list("dxfs").map(|d| read_change(d, &palette, &default_font)).collect();
     let digit_px = (usual.face.glyph('0').map_or(0.5, |g| g.1) * default_font.size * 96.0 / 72.0).round().max(1.0);
@@ -723,7 +738,8 @@ fn read_cells(ws: El, strings: &[(Arc<str>, Rich)], p: &Palette, fonts: &Fonts, 
                 out.extent = (out.extent.0.max(index), out.extent.1.max(col));
                 known.push((col, value.clone(), open));
             }
-            cells.push(CellData { col, style, value, rich });
+            let shown = c.child("shown").map(|s| s.text().into());
+            cells.push(CellData { col, style, value, rich, shown });
         }
         cells.sort_by_key(|c| c.col);
         known.sort_by_key(|c| c.0);
@@ -751,6 +767,10 @@ struct SheetContext<'a> {
 impl SheetContext<'_> {
     /// Width of a column given in characters.
     fn width(&self, chars: f32) -> f32 {
+        // Or, below zero, in points.
+        if chars < 0.0 {
+            return -chars;
+        }
         let d = self.digit_px;
         ((256.0 * chars + (128.0 / d).trunc()) / 256.0 * d).trunc() * PX
     }
@@ -853,6 +873,10 @@ impl SheetContext<'_> {
                     let last = |e: &Edges, v: f32| (0..1u32 << 15).find(|i| e.at(i + 1) >= v - 0.1).unwrap_or(0);
                     add(0, 0, last(&ys, b.y1), last(&xs, b.x1));
                 }
+                // So do columns that the text of the last one goes on into.
+                if let Some(u) = &mut used {
+                    u[3] = u[3].max(self.reach(&rows, &xs, &merged, u[3]));
+                }
                 // Merged cells count with all they cover.
                 if let Some(u) = used {
                     let m = merges.iter().filter(|m| m[0] <= u[2] && m[1] <= u[3]).fold(u, |u, m| [u[0], u[1], u[2].max(m[2]), u[3].max(m[3])]);
@@ -952,6 +976,28 @@ impl SheetContext<'_> {
         Some((s, pages))
     }
 
+    /// The last column that text reaches into when it does not fit its cell.
+    fn reach(&self, rows: &[Row], xs: &Edges, merges: &Merges, last: u32) -> u32 {
+        let end = xs.at(last + 1);
+        let mut far = end;
+        for r in rows {
+            let Some(c) = r.cells.iter().rev().find(|c| c.value != Value::Empty) else { continue };
+            let (Value::Text(t), Some(s)) = (&c.value, self.styles.get(c.style as usize)) else { continue };
+            let from = xs.at(c.col);
+            // A rough measure spares most the exact one.
+            if s.wrap || s.turn != 0 || s.shrink || !matches!(s.across, Across::General | Across::Left) || from + t.chars().count() as f32 * s.font.size * 1.1 <= far || t.contains('\n') || merges.at(r.index, c.col).is_some() {
+                continue;
+            }
+            let w = Shaped::new(self.fonts, &pieces(c, s, t, None), &s.face, false).widths().1;
+            far = far.max(from + w + s.pad[1] + s.pad[3]);
+        }
+        let mut c = last;
+        while xs.at(c + 1) < far - 0.5 && c < last + 100 {
+            c += 1;
+        }
+        c
+    }
+
     /// Height a row needs for text of a style.
     fn text_height(&self, st: &CharStyle) -> f32 {
         let h = (st.face.ascent + st.face.descent + st.face.gap) * st.size;
@@ -969,7 +1015,7 @@ impl SheetContext<'_> {
             let mut need = if one > usual + 0.5 { one } else { 0.0 };
             if let (Value::Text(t), false) = (&c.value, merged) {
                 if s.wrap || t.contains('\n') {
-                    let w = (xs.size(c.col) - 2.0 * INSET - s.indent * self.digit_px * PX).max(4.0);
+                    let w = (xs.size(c.col) - s.pad[1] - s.pad[3] - s.margin - s.indent * self.digit_px * PX).max(4.0);
                     let sh = Shaped::new(self.fonts, &pieces(c, s, t, None), &s.face, false);
                     let ls = LineStyle { nowrap: !s.wrap, ..LineStyle::default() };
                     let n = sh.lines(&ls, &mut |_, _| (0.0, w, 0.0)).iter().map(|l| l.height).sum::<f32>();
@@ -1729,7 +1775,10 @@ impl Workbook {
             Value::Num(0.0) if !zeros => Default::default(),
             Value::Num(v) => {
                 let f = numfmt::format(&st.format, *v, self.base1904);
-                (f.text, f.color, Some(*v), f.fill)
+                match &c.shown {
+                    Some(t) => (t.to_string(), f.color, Some(*v), None),
+                    None => (f.text, f.color, Some(*v), f.fill),
+                }
             }
             Value::Text(t) => (if &*st.format == "General" || &*st.format == "@" { t.to_string() } else { numfmt::format_text(&st.format, t) }, None, None, None),
             v => (formula::text(v), None, None, None),
@@ -1786,12 +1835,13 @@ impl Workbook {
             Across::General => Across::Left,
             a => a,
         };
-        let indent = st.indent * self.digit * 1.3;
+        let indent = st.indent * self.digit * 1.3 + st.margin;
+        let [above, after, below, before] = st.pad;
         if st.turn != 0 {
             return self.turned(c, st, &text, face.as_ref(), &end, b, across, out);
         }
         let wraps = st.wrap && num.is_none();
-        let room = (b.width() - 2.0 * INSET - indent).max(1.0);
+        let room = (b.width() - before - after - indent).max(1.0);
         let mut text = text;
         let mut shaped = Shaped::new(fonts, &pieces(c, st, &text, face.as_ref()), &end, false);
         let mut width = shaped.widths().1;
@@ -1805,23 +1855,18 @@ impl Workbook {
             width = shaped.widths().1;
         } else if st.shrink && width > room {
             k = room / width;
-        } else if let (Some(v), true) = (num, width > room + INSET) {
+        } else if let (Some(v), true) = (num, width > room + after) {
             // Numbers are not cut: fewer digits, or signs that they do not fit.
             let digit = end.face.glyph('0').map_or(0.5, |g| g.1) * end.size;
             let mut fits = false;
             if &*st.format == "General" {
-                for places in (0..10).rev() {
-                    let t = format!("{v:.places$}");
-                    let t = if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.').to_string() } else { t };
-                    if t.chars().count() as f32 * digit <= room + INSET {
-                        (text, fits) = (t, true);
-                        break;
-                    }
+                if let Some(t) = numfmt::general_in(v, ((room + after) / digit) as usize) {
+                    (text, fits) = (t, true);
                 }
             }
             if !fits {
                 let one = end.face.glyph('#').map_or(0.55, |g| g.1) * end.size;
-                text = "#".repeat(((room + INSET) / one).floor().max(1.0) as usize);
+                text = "#".repeat(((room + after) / one).floor().max(1.0) as usize);
             }
             shaped = Shaped::new(fonts, &[Piece::Text(end.clone(), text.clone())], &end, false);
             width = shaped.widths().1;
@@ -1832,7 +1877,7 @@ impl Workbook {
             Across::Justify => Align::Justify,
             _ => Align::Left,
         };
-        let (mut x0, mut x1) = (b.x0 + INSET, b.x1 - INSET);
+        let (mut x0, mut x1) = (b.x0 + before, b.x1 - after);
         match across {
             Across::Right => x1 -= indent,
             Across::Center | Across::Over => {}
@@ -1866,9 +1911,9 @@ impl Workbook {
         let lines: Vec<Line> = shaped.lines(&ls, &mut |_, _| (0.0, x1 - x0, 0.0));
         let height: f32 = lines.iter().map(|l| l.height).sum::<f32>() * k;
         let mut y = match st.down {
-            Down::Top | Down::Justify => b.y0 + 0.5,
+            Down::Top | Down::Justify => b.y0 + above,
             Down::Center => (b.y0 + b.y1 - height) / 2.0,
-            Down::Bottom => b.y1 - height - 0.5,
+            Down::Bottom => b.y1 - height - below,
         };
         if height > b.height() && st.down != Down::Bottom {
             y = y.max(b.y0);
@@ -1926,7 +1971,8 @@ impl Workbook {
         let a = if st.turn > 90 { (st.turn - 90) as f32 } else { -(st.turn as f32) };
         let sh = Shaped::new(fonts, &pieces(c, st, text, face), end, false);
         let wraps = st.wrap && a.abs() == 90.0;
-        let len = if wraps { (b.height() - 2.0 * INSET).max(1.0) } else { sh.widths().1 };
+        let [above, after, below, before] = st.pad;
+        let len = if wraps { (b.height() - above.max(INSET) - below.max(INSET)).max(1.0) } else { sh.widths().1 };
         let lines = sh.lines(&LineStyle { align: if wraps { Align::Center } else { Align::Left }, nowrap: !wraps, ..LineStyle::default() }, &mut |_, _| (0.0, len, 0.0));
         let h: f32 = lines.iter().map(|l| l.height).sum();
         let mut y = 0.0;
@@ -1940,13 +1986,13 @@ impl Workbook {
         let r = m.transform_rect(&Rect::new(0.0, 0.0, len, h));
         let x = match across {
             Across::Center | Across::Over => (b.x0 + b.x1) / 2.0,
-            Across::Right => b.x1 - INSET - r.x1,
-            _ => b.x0 + INSET - r.x0,
+            Across::Right => b.x1 - after - r.x1,
+            _ => b.x0 + before - r.x0,
         };
         let y = match st.down {
-            Down::Top | Down::Justify => b.y0 + INSET - r.y0,
+            Down::Top | Down::Justify => b.y0 + above.max(INSET) - r.y0,
             Down::Center => (b.y0 + b.y1) / 2.0,
-            Down::Bottom => b.y1 - INSET - r.y1,
+            Down::Bottom => b.y1 - below.max(INSET) - r.y1,
         };
         out.push(Draw::group(m.concat(&Matrix::translate(x, y)), items));
     }

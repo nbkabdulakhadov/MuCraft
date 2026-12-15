@@ -144,6 +144,7 @@ pub fn read(p: Package, main: &str) -> Result<Package> {
             shrink: a & 0x100 != 0,
             indent: b.get(11).copied().unwrap_or(0),
             turn: b.get(10).copied().unwrap_or(0),
+            exact: None,
         };
         let n = book.look(&l);
         r.looks.push(n);

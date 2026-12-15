@@ -2,16 +2,19 @@
 //! they come from: texts, spreadsheets, presentations, drawings and
 //! formulas, as packages or as single XML files.
 
+mod body;
 mod chart;
+mod formats;
 mod inline;
 mod math;
 mod pages;
 mod shapes;
+mod sheets;
 mod text;
 
 use super::dom::{Dom, El};
 use super::word::{Chars, Line, LineHeight, Para, TabStop};
-use super::{docx, slides};
+use super::{docx, slides, xlsx};
 use crate::error::{Error, Result};
 use crate::formats::zip::Zip;
 use crate::formats::PagedDocument;
@@ -38,7 +41,7 @@ pub struct Files {
 impl Files {
     /// What a reference leads to.
     pub fn get(&self, href: &str) -> Option<Vec<u8>> {
-        let name = href.trim_start_matches("./").trim_start_matches('#');
+        let name = href.trim_start_matches('#').trim_start_matches("./");
         if name.is_empty() || name.contains(':') {
             return None;
         }
@@ -67,8 +70,11 @@ pub fn open_flat(d: &[u8]) -> Result<Box<dyn PagedDocument>> {
 }
 
 fn read(content: &Dom, styles: &Dom, meta: &Dom, files: &Files, kind: &str) -> Result<Box<dyn PagedDocument>> {
-    let o = Odf::new(content, styles, files);
-    let old = kind.contains("sun.xml");
+    let mut o = Odf::new(content.root(), Some(styles.root()), files);
+    // Old documents tell their class, and some have no type beside it.
+    let class = content.root().attr("class").unwrap_or("");
+    let old = kind.contains("sun.xml") || !class.is_empty();
+    o.old = old;
     let get = |n: &str| meta.root().find(n).map(|e| e.text()).unwrap_or_default();
     let info = (get("title"), get("initial-creator"));
     // The kinds of old documents are known by their names only.
@@ -79,9 +85,9 @@ fn read(content: &Dom, styles: &Dom, meta: &Dom, files: &Files, kind: &str) -> R
     let part = body.elements().find(|e| matches!(e.name(), "text" | "spreadsheet" | "presentation" | "drawing" | "chart"));
     let what = match part.map(|p| p.name()) {
         Some(n) => n,
-        None if kind.contains("calc") => "spreadsheet",
-        None if kind.contains("impress") => "presentation",
-        None if kind.contains("draw") => "drawing",
+        None if kind.contains("calc") || class == "spreadsheet" => "spreadsheet",
+        None if kind.contains("impress") || class == "presentation" => "presentation",
+        None if kind.contains("draw") || class == "drawing" => "drawing",
         None => "text",
     };
     let body = part.unwrap_or(body);
@@ -96,7 +102,7 @@ fn read(content: &Dom, styles: &Dom, meta: &Dom, files: &Files, kind: &str) -> R
         _ => "ODT",
     };
     match what {
-        "spreadsheet" => Err(Error::Unsupported("spreadsheets in this format".into())),
+        "spreadsheet" => xlsx::open(sheets::read(&o, body, info), "xl/workbook.xml", names),
         "presentation" | "drawing" | "chart" => Ok(Box::new(slides::open(pages::read(&o, body, info)?, "ppt/presentation.xml", names)?)),
         _ => Ok(Box::new(docx::open_made(text::read(&o, body, info), names)?)),
     }
@@ -129,16 +135,21 @@ pub struct Odf<'a> {
     chars: RefCell<HashMap<(Scope, &'a str), Rc<Chars>>>,
     /// Distance of the usual tab stops.
     pub tab: f32,
+    /// A document of OpenOffice.org 1.
+    pub old: bool,
+    /// The controls of forms by their names.
+    controls: HashMap<&'a str, El<'a>>,
 }
 
 /// The elements of a style and of those it comes from, its own first.
 pub type Chain<'a> = Rc<Vec<El<'a>>>;
 
 impl<'a> Odf<'a> {
-    fn new(content: &'a Dom, styles: &'a Dom, files: &'a Files) -> Odf<'a> {
+    /// From the root of the contents and, when they are apart, of the styles.
+    pub fn new(content: El<'a>, styles: Option<El<'a>>, files: &'a Files) -> Odf<'a> {
         let mut o = Odf {
             files,
-            body: content.root().child("body"),
+            body: content.child("body"),
             styles: HashMap::new(),
             auto: Default::default(),
             defaults: HashMap::new(),
@@ -152,9 +163,14 @@ impl<'a> Odf<'a> {
             chains: RefCell::default(),
             chars: RefCell::default(),
             tab: 35.45,
+            old: false,
+            controls: HashMap::new(),
         };
-        let same = std::ptr::eq(content, styles);
-        for (root, scope) in [(styles.root(), 1), (content.root(), 0)] {
+        if let Some(b) = o.body {
+            o.find_controls(b, 0);
+        }
+        let same = styles == Some(content);
+        for (root, scope) in styles.map(|s| (s, 1)).into_iter().chain([(content, 0)]) {
             for part in root.elements() {
                 match part.name() {
                     "font-face-decls" | "font-decls" => o.add_fonts(part),
@@ -173,6 +189,28 @@ impl<'a> Odf<'a> {
         }
         o.tab = o.defaults.get("paragraph").and_then(|s| attr_in(*s, "paragraph-properties", "tab-stop-distance")).and_then(len).filter(|t| *t > 1.0).unwrap_or(35.45);
         o
+    }
+
+    /// Forms stand before the text, the sheets or the shapes of a page.
+    fn find_controls(&mut self, e: El<'a>, depth: u8) {
+        for c in e.elements() {
+            match c.name() {
+                "forms" | "form" if depth < 20 => self.find_controls(c, depth + 1),
+                "text" | "spreadsheet" | "presentation" | "drawing" | "page" | "table" if depth < 4 => self.find_controls(c, depth + 1),
+                _ if matches!(e.name(), "form" | "forms") => {
+                    // Old files have what a control is within it.
+                    let what = if c.name() == "control" { c.elements().next().unwrap_or(c) } else { c };
+                    if let Some(id) = c.attr("id") {
+                        self.controls.insert(id, what);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn control(&self, e: El) -> Option<El<'a>> {
+        self.controls.get(e.attr("control").or(e.attr("id"))?).copied()
     }
 
     fn add_fonts(&mut self, e: El<'a>) {
@@ -210,7 +248,7 @@ impl<'a> Odf<'a> {
                 "list-style" => drop(self.lists[scope].insert(name, s)),
                 "outline-style" => self.outline = Some(s),
                 "page-layout" | "page-master" => drop(self.layouts.insert(name, s)),
-                "gradient" | "fill-image" | "stroke-dash" | "marker" | "hatch" | "opacity" => drop(self.named.insert((s.name(), name), s)),
+                "gradient" | "fill-image" | "stroke-dash" | "marker" | "hatch" | "opacity" | "transparency" => drop(self.named.insert((s.name(), name), s)),
                 n if n.ends_with("-style") => drop(self.data.insert(name, s)),
                 _ => {}
             }
@@ -614,5 +652,24 @@ mod tests {
         assert!((w - 283.5).abs() < 0.2 && (h - 566.9).abs() < 0.2, "{w} {h}");
         let words: Vec<String> = doc.page_text(0).split_whitespace().map(|s| s.to_string()).collect();
         assert_eq!(words.join(" "), "Top 1 Title 1.one 1.adeep 2.two A B");
+    }
+
+    /// Sheets show what cells showed, formulas without values are worked out,
+    /// and charts take their numbers from the cells.
+    #[test]
+    fn sheets_in_one_file() {
+        let d = r##"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" office:mimetype="application/vnd.oasis.opendocument.spreadsheet">
+<office:automatic-styles><number:date-style style:name="N1"><number:day number:style="long"/><number:text>.</number:text></number:date-style>
+<style:style style:name="c1" style:family="table-cell" style:data-style-name="N1"/></office:automatic-styles>
+<office:body><office:spreadsheet><table:table table:name="Data"><table:table-row><table:table-cell table:style-name="c1" office:value-type="date" office:date-value="2018-01-07"><text:p>7 Jan</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="2"/><table:table-cell table:formula="of:=[.B1]*21"/></table:table-row>
+<table:table-row><table:table-cell office:value-type="string"><text:p>second</text:p><draw:frame svg:width="10cm" svg:height="8cm" svg:x="0cm" svg:y="1cm"><draw:object><office:document><office:body><office:chart><chart:chart chart:class="chart:bar" svg:width="10cm" svg:height="8cm"><chart:title svg:x="4cm" svg:y="0cm"><text:p>Bars</text:p></chart:title><chart:plot-area svg:x="1cm" svg:y="1cm" svg:width="8cm" svg:height="6cm"><chart:axis chart:dimension="x"/><chart:axis chart:dimension="y"/><chart:series chart:values-cell-range-address="Data.B1:Data.B1"/></chart:plot-area></chart:chart></office:chart></office:body></office:document></draw:object></draw:frame></table:table-cell></table:table-row></table:table>
+<table:table table:name="Not" table:print="false"><table:table-row><table:table-cell office:value-type="string"><text:p>hidden</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document>"##;
+        let doc = open_flat(d.as_bytes()).unwrap();
+        assert_eq!((doc.format(), doc.page_count()), ("ODS", 1));
+        let t = doc.page_text(0);
+        for w in ["7 Jan", "42", "second", "Bars", "2.2"] {
+            assert!(t.contains(w), "{w} in {t}");
+        }
+        assert!(!t.contains("hidden"));
     }
 }
