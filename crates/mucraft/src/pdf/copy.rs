@@ -36,6 +36,14 @@ impl Output {
         self.len == 0
     }
 
+    pub(super) fn text(&mut self, t: Vec<u8>) {
+        self.push(Part::Text(t));
+    }
+
+    pub(super) fn lend(&mut self, b: Bytes) {
+        self.push(Part::Lent(b));
+    }
+
     fn push(&mut self, p: Part) {
         self.len += match &p {
             Part::Text(t) => t.len(),
@@ -72,7 +80,7 @@ pub(super) struct Item<'a> {
 pub(super) type Numbers<'a> = &'a (dyn Fn(ObjRef) -> u32 + Sync);
 
 /// Writes an object with its references renumbered.
-fn put(out: &mut Vec<u8>, o: &Object, to: Numbers, depth: u32) {
+pub(super) fn put(out: &mut Vec<u8>, o: &Object, to: Numbers, depth: u32) {
     match o {
         Object::Ref(r) => match to(*r) {
             0 => out.extend_from_slice(b"null"),
@@ -97,7 +105,7 @@ fn put(out: &mut Vec<u8>, o: &Object, to: Numbers, depth: u32) {
     }
 }
 
-fn put_dict(out: &mut Vec<u8>, d: &Dict, to: Numbers, depth: u32) {
+pub(super) fn put_dict(out: &mut Vec<u8>, d: &Dict, to: Numbers, depth: u32) {
     out.extend_from_slice(b"<<");
     for (k, v) in d.iter() {
         // Keys without a value are left out.
@@ -226,6 +234,22 @@ pub fn whole(doc: &Document, opts: WriteOptions) -> Output {
 /// The same with objects changed. New ones have numbers from the document's
 /// count of objects on, and streams of them are as they are to be written.
 pub fn edited(doc: &Document, changes: &Changes, opts: WriteOptions) -> Output {
+    let (found, to, root, info) = reachable(doc, changes);
+    let items: Vec<Item> = found.iter().map(|obj| Item { obj, doc: Some(doc) }).collect();
+    let renumbered = |o: &Object| match o {
+        Object::Ref(r) if to(*r) > 0 => Object::Ref(ObjRef::new(to(*r), 0)),
+        _ => Object::Null,
+    };
+    let info = Some(renumbered(&info)).filter(|i| !i.is_null());
+    file(&items, &*to, &renumbered(&root), info.as_ref(), opts)
+}
+
+/// Objects in their new order, which number from 1 each reference has then,
+/// and the catalog and the information as the trailer has them.
+type Reachable = (Vec<Object>, Box<dyn Fn(ObjRef) -> u32 + Sync>, Object, Object);
+
+/// All objects that the catalog leads to.
+pub(super) fn reachable(doc: &Document, changes: &Changes) -> Reachable {
     doc.load_all_object_streams();
     let get = |r: ObjRef| changes.get(&r.num).cloned().unwrap_or_else(|| doc.get(r));
     let mut seen = vec![0u32; changes.keys().map(|k| *k as usize + 1).max().unwrap_or(0).max(doc.object_count())];
@@ -269,12 +293,6 @@ pub fn edited(doc: &Document, changes: &Changes, opts: WriteOptions) -> Output {
             number[i + 1] = n;
         }
     }
-    let to = |r: ObjRef| seen.get(r.num as usize).map_or(0, |s| number[*s as usize]);
-    let items: Vec<Item> = found.iter().filter(|o| !o.is_null()).map(|obj| Item { obj, doc: Some(doc) }).collect();
-    let renumbered = |o: &Object| match o {
-        Object::Ref(r) if to(*r) > 0 => Object::Ref(ObjRef::new(to(*r), 0)),
-        _ => Object::Null,
-    };
-    let info = Some(renumbered(&info)).filter(|i| !i.is_null());
-    file(&items, &to, &renumbered(&root), info.as_ref(), opts)
+    found.retain(|o| !o.is_null());
+    (found, Box::new(move |r: ObjRef| seen.get(r.num as usize).map_or(0, |s| number[*s as usize])), root, info)
 }

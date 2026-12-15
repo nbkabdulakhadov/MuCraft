@@ -9,7 +9,8 @@ mucraft convert -o out.pdf letter.docx       # any document as PDF (default: let
 mucraft text  -p secret encrypted.pdf
 mucraft bench -r 150 -n 3 file.pdf          # rendering benchmark
 mucraft clean -z in.pdf out.pdf 1-10        # rewrite (compressed), first 10 pages
-mucraft clean -L -z in.pdf web.pdf          # linearized (fast web view); -O: object streams
+mucraft clean -s in.pdf small.pdf           # the smallest file, nothing lost; -O: much quicker, not quite as small
+mucraft clean -L -z in.pdf web.pdf          # linearized (fast web view)
 mucraft merge -o all.pdf a.pdf b.pdf 2-5 c.pdf N
 mucraft overlay -o out.pdf in.pdf stamp.pdf # a watermark or letterhead over all pages (-u: under them)
 mucraft extract -o dir in.pdf 1-5           # images and fonts, as they are in the file

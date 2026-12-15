@@ -279,8 +279,14 @@ fn write_real(out: &mut Vec<u8>, r: f64) {
         out.extend_from_slice(s.trim_end_matches('0').trim_end_matches('.').as_bytes());
         return;
     }
-    // In millionths, without the zeros at the end.
-    let v = (r.abs() * 1e6).round() as i64;
+    // Six decimals, for small numbers seven digits that count; without the
+    // zeros at the end.
+    let (mut n, mut one) = (6, 1_000_000i64);
+    while n < 14 && r.abs() * (one as f64) < 1_000_000.0 {
+        n += 1;
+        one *= 10;
+    }
+    let v = (r.abs() * one as f64).round() as i64;
     if v == 0 {
         out.push(b'0');
         return;
@@ -288,8 +294,8 @@ fn write_real(out: &mut Vec<u8>, r: f64) {
     if r < 0.0 {
         out.push(b'-');
     }
-    write_int(out, v / 1_000_000);
-    let (mut f, mut n) = (v % 1_000_000, 6);
+    write_int(out, v / one);
+    let mut f = v % one;
     if f > 0 {
         while f % 10 == 0 {
             f /= 10;
@@ -512,6 +518,19 @@ pub fn merge_parts(inputs: &[(Document, Vec<usize>)], opts: WriteOptions) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers() {
+        let w = |r: f64| {
+            let mut v = Vec::new();
+            write_obj(&mut v, &Object::Real(r));
+            String::from_utf8(v).unwrap()
+        };
+        let want = [(0.5, "0.5"), (-1.25, "-1.25"), (0.00048828125, "0.0004882813"), (1.3333334, "1.333333"), (3.0, "3"), (-0.0000001, "-0.0000001"), (0.05f32 as f64, "0.05"), (1e-30, "0"), (123456.789, "123456.789")];
+        for (r, s) in want {
+            assert_eq!(w(r), s);
+        }
+    }
 
     #[test]
     fn serialise_objects() {

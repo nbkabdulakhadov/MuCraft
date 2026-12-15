@@ -117,6 +117,8 @@ fn main() {
             if let Ok(doc) = mucraft::Document::from_bytes(d.clone()) {
                 let n = doc.page_count().min(3);
                 if it % 4 == 0 {
+                    let e = if it % 8 == 0 { mucraft::pdf::shrink::Effort::Best } else { mucraft::pdf::shrink::Effort::Quick };
+                    let _ = mucraft::pdf::shrink::pages(&doc, None, e).map(|o| mucraft::Document::from_bytes(o.into_vec()).map(|d| d.page_count()));
                     let o = mucraft::pdf::writer::WriteOptions::default();
                     let v = mucraft::pdf::writer::clean(&doc, None, o).unwrap_or_default();
                     let _ = mucraft::pdf::overlay::overlay(&doc, &doc, None, false, o).map(|o| o.into_vec());

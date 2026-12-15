@@ -14,6 +14,7 @@ pub mod overlay;
 pub mod page;
 pub mod parser;
 pub mod redact;
+pub mod shrink;
 pub mod sign;
 pub mod signature;
 pub mod stream;

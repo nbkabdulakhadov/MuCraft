@@ -8,6 +8,7 @@ pub mod checksum;
 pub mod deflate;
 pub mod inflate;
 pub mod lzw;
+pub mod optimal;
 pub mod predictor;
 pub mod runlength;
 

@@ -84,6 +84,14 @@ pub fn flate_rows(width: usize, height: usize, bpp: usize, pixels: &[u8], level:
     out
 }
 
+/// Rows with the filter that looks best for each.
+pub fn filter_all(pixels: &[u8], row_len: usize, bpp: usize) -> Vec<u8> {
+    let rows = pixels.len() / row_len.max(1);
+    let mut out = Vec::with_capacity((row_len + 1) * rows);
+    filter_rows(pixels, row_len, bpp, 0, rows, &mut out);
+    out
+}
+
 /// The parts of the zlib stream of an image, without the checksum, which
 /// is returned beside them; `wrap` is called at the start and end of each.
 fn compress(row_len: usize, rows: usize, bpp: usize, pixels: &[u8], level: u8, wrap: &(dyn Fn(&mut Vec<u8>, bool) + Sync)) -> (Vec<Vec<u8>>, u32) {

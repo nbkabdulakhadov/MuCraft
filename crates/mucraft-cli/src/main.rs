@@ -27,7 +27,7 @@ fn usage() -> ! {
         "MuCraft {} — fast MIT-licensed PDF/XPS/EPUB/SVG/CBZ toolkit\n\n\
 usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft draw  [-r DPI] [-o OUT] [-F png|ppm|pam|txt|pdf] [-A] [--[no-]overprint] [-T THREADS] [-p PASSWORD] FILE [PAGES]\n  \
 mucraft convert [-o OUT.pdf] [-T THREADS] [-p PASSWORD] FILE [PAGES]   (a document of any kind as a PDF file)\n  mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft extract [-o DIR] FILE [PAGES]   (images and fonts)\n  mucraft overlay -o OUT.pdf [-u] [-z] FILE STAMP.pdf [PAGES]   (STAMP over the pages; -u: under them)\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n  \
-mucraft clean [-d] [-z] [-O] [-L] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -d decompress, -z compress, -O object streams,\n                -L linearize; drops encryption)\n  \
+mucraft clean [-s] [-O] [-d] [-z] [-L] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -s the smallest file, -O small and quick, -d decompress, -z compress,\n                -L linearize; drops encryption)\n  \
 mucraft merge [-z] [-O] [-L] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft form  FILE                 (list form fields)\n  \
 mucraft fill  [-g [-z]] [-p PASSWORD] IN OUT NAME=VALUE ...  (incremental update; -g rewrites the file)\n  mucraft verify [-t CA.pem]... [-T] [-o] FILE   (signatures, time stamps, trust, revocation; -T: no system CAs, -o: online revocation)\n  \
 mucraft sign  -c CERT.p12|CERT.pem [-k KEY.pem] [-P PASS] [-f FIELD | -g PAGE:x0,y0,x1,y1]\n                [-r REASON] [-l LOCATION] [-C CONTACT] [-H sha256|sha384|sha512] [--pss]\n                [--tsa URL] [--certify 1|2|3] [--ltv] IN OUT\n  mucraft timestamp --tsa URL [--ltv] IN OUT   (document time stamp)\n  mucraft ltv   IN OUT               (add certificates and OCSP/CRL data for all signatures)\n  mucraft js    [-r [-o OUT [-g]]] FILE (list JavaScript; -r runs document scripts, -o saves their changes)\n  \
@@ -508,12 +508,17 @@ fn write_opts(argv: &[String]) -> mucraft::pdf::writer::WriteOptions {
 }
 
 fn cmd_clean(argv: &[String]) {
-    let a = parse_args(&argv.iter().filter(|x| !matches!(x.as_str(), "-d" | "-z" | "-O" | "-L")).cloned().collect::<Vec<_>>());
+    let a = parse_args(&argv.iter().filter(|x| !matches!(x.as_str(), "-d" | "-z" | "-O" | "-L" | "-s")).cloned().collect::<Vec<_>>());
     let Some(out) = a.pages.clone() else { usage() };
     let rest: Vec<&String> = argv.iter().filter(|x| !x.starts_with('-')).collect();
     let pages_spec = rest.get(2).map(|s| s.as_str());
     let doc = open(&a);
     let pages = pages_spec.map(|p| parse_pages(Some(p), doc.page_count()));
+    let has = |o: &str| argv.iter().any(|x| x == o);
+    if has("-s") || has("-O") && !has("-d") && !has("-L") {
+        let effort = if has("-s") { mucraft::pdf::shrink::Effort::Best } else { mucraft::pdf::shrink::Effort::Quick };
+        return write_parts(&out, mucraft::pdf::shrink::pages(&doc, pages.as_deref(), effort));
+    }
     write_parts(&out, mucraft::pdf::writer::clean_parts(&doc, pages.as_deref(), write_opts(argv)));
 }
 

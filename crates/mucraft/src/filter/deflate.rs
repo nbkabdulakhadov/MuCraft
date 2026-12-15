@@ -13,15 +13,15 @@ use super::checksum::adler32;
 use super::inflate::{DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA, PRECODE_ORDER};
 use std::sync::OnceLock;
 
-const MIN_MATCH: usize = 3;
-const MAX_MATCH: usize = 258;
-const WSIZE: usize = 32768;
-const WMASK: usize = WSIZE - 1;
+pub(super) const MIN_MATCH: usize = 3;
+pub(super) const MAX_MATCH: usize = 258;
+pub(super) const WSIZE: usize = 32768;
+pub(super) const WMASK: usize = WSIZE - 1;
 /// One less than the format allows, so that a hash chain entry in the window can never have been
 /// overwritten by a newer position sharing its `prev` slot (chains then strictly decrease).
-const MAX_DIST: usize = WSIZE - 1;
+pub(super) const MAX_DIST: usize = WSIZE - 1;
 /// Empty hash slot: far enough back that the window check always rejects it.
-const NIL: i32 = -(WSIZE as i32);
+pub(super) const NIL: i32 = -(WSIZE as i32);
 /// Positions are stored as i32; longer inputs are parsed in independent chunks.
 const CHUNK: usize = 1 << 30;
 /// Symbols buffered per block.
@@ -31,7 +31,7 @@ const TOO_FAR: usize = 4096;
 const MATCH_FLAG: u32 = 1 << 31;
 
 /// (length - 3) -> length symbol index (0..=28; litlen symbol = 257 + index).
-static LEN_SYM: [u8; 256] = build_len_sym();
+pub(super) static LEN_SYM: [u8; 256] = build_len_sym();
 
 const fn build_len_sym() -> [u8; 256] {
     let mut t = [0u8; 256];
@@ -51,7 +51,7 @@ const fn build_len_sym() -> [u8; 256] {
 
 /// (distance - 1) -> distance symbol (0..=29).
 #[inline(always)]
-fn dist_sym(d0: u32) -> usize {
+pub(super) fn dist_sym(d0: u32) -> usize {
     if d0 < 4 {
         d0 as usize
     } else {
@@ -74,7 +74,7 @@ fn read_u64(d: &[u8], p: usize) -> u64 {
 
 /// Number of equal bytes at `a` and `b` (a < b), at most `max`; requires `b + max <= d.len()`.
 #[inline(always)]
-fn common_len(d: &[u8], a: usize, b: usize, max: usize) -> usize {
+pub(super) fn common_len(d: &[u8], a: usize, b: usize, max: usize) -> usize {
     let mut l = 0;
     while l + 8 <= max {
         let x = read_u64(d, a + l) ^ read_u64(d, b + l);
@@ -93,16 +93,16 @@ fn common_len(d: &[u8], a: usize, b: usize, max: usize) -> usize {
 // Bit output
 // ------------------------------------------------------------------------------------------
 
-struct BitWriter {
-    out: Vec<u8>,
-    acc: u64,
-    n: u32,
+pub(super) struct BitWriter {
+    pub out: Vec<u8>,
+    pub acc: u64,
+    pub n: u32,
 }
 
 impl BitWriter {
     /// Appends the low `len` bits of `v` (requires `len <= 32`, `v < 1 << len`).
     #[inline(always)]
-    fn put(&mut self, v: u64, len: u32) {
+    pub fn put(&mut self, v: u64, len: u32) {
         self.acc |= v << self.n;
         self.n += len;
         if self.n >= 32 {
@@ -113,7 +113,7 @@ impl BitWriter {
     }
 
     /// Pads with zero bits to a byte boundary and flushes the accumulator.
-    fn align(&mut self) {
+    pub fn align(&mut self) {
         while self.n > 0 {
             self.out.push(self.acc as u8);
             self.acc >>= 8;
@@ -319,37 +319,113 @@ const PRE_EXTRA: [u32; 19] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
 // Block assembly
 // ------------------------------------------------------------------------------------------
 
-struct BlockWriter<'a> {
+pub(super) struct BlockWriter<'a> {
     input: &'a [u8],
-    w: BitWriter,
+    pub w: BitWriter,
     syms: Vec<u32>,
     lit_freq: [u32; 286],
     dist_freq: [u32; 30],
     /// Absolute input offset of the current block's first byte, and bytes covered so far.
     block_start: usize,
     covered: usize,
+    /// Symbols after which a block ends by itself.
+    limit: usize,
+}
+
+/// The codes of a block and its size in bits.
+pub(super) struct Plan {
+    lit_lens: [u8; 286],
+    dist_lens: [u8; 30],
+    hlit: usize,
+    hdist: usize,
+    hclen: usize,
+    rle: Vec<(u8, u8)>,
+    pre_lens: [u8; 19],
+    pub dyn_bits: u64,
+    pub fix_bits: u64,
+}
+
+impl Plan {
+    pub fn new(lit_freq: &[u32; 286], dist_freq: &[u32; 30]) -> Plan {
+        let mut lit_freq = *lit_freq;
+        lit_freq[256] = 1;
+
+        let mut lit_lens = [0u8; 286];
+        let mut dist_lens = [0u8; 30];
+        build_lengths(&lit_freq, 15, &mut lit_lens);
+        build_lengths(dist_freq, 15, &mut dist_lens);
+        let hlit = lit_lens.iter().rposition(|&l| l != 0).map_or(0, |p| p + 1).max(257);
+        let hdist = dist_lens.iter().rposition(|&l| l != 0).map_or(0, |p| p + 1).max(1);
+        let mut all = [0u8; 286 + 30];
+        all[..hlit].copy_from_slice(&lit_lens[..hlit]);
+        all[hlit..hlit + hdist].copy_from_slice(&dist_lens[..hdist]);
+        let mut rle = Vec::with_capacity(hlit + hdist);
+        rle_lengths(&all[..hlit + hdist], &mut rle);
+        let mut pre_freq = [0u32; 19];
+        for &(s, _) in &rle {
+            pre_freq[s as usize] += 1;
+        }
+        let mut pre_lens = [0u8; 19];
+        build_lengths(&pre_freq, 7, &mut pre_lens);
+        let mut hclen = 19;
+        while hclen > 4 && pre_lens[PRECODE_ORDER[hclen - 1]] == 0 {
+            hclen -= 1;
+        }
+
+        // Exact block sizes in bits.
+        let fx = fixed_codes();
+        let mut extra: u64 = 0;
+        let (mut dyn_bits, mut fix_bits): (u64, u64) = (0, 0);
+        for s in 0..286 {
+            let f = lit_freq[s] as u64;
+            if f != 0 {
+                dyn_bits += f * lit_lens[s] as u64;
+                fix_bits += f * fx.lit_lens[s] as u64;
+                if s >= 257 {
+                    extra += f * LEN_EXTRA[s - 257] as u64;
+                }
+            }
+        }
+        for s in 0..30 {
+            let f = dist_freq[s] as u64;
+            dyn_bits += f * dist_lens[s] as u64;
+            fix_bits += f * 5;
+            extra += f * DIST_EXTRA[s] as u64;
+        }
+        dyn_bits += 3 + 14 + 3 * hclen as u64 + extra;
+        for &(s, _) in &rle {
+            dyn_bits += pre_lens[s as usize] as u64 + PRE_EXTRA[s as usize] as u64;
+        }
+        fix_bits += 3 + extra;
+        Plan { lit_lens, dist_lens, hlit, hdist, hclen, rle, pre_lens, dyn_bits, fix_bits }
+    }
 }
 
 impl<'a> BlockWriter<'a> {
+    /// A writer for blocks whose ends are chosen by the caller.
+    pub fn for_blocks(input: &'a [u8], start: usize) -> BlockWriter<'a> {
+        BlockWriter { input, w: BitWriter { out: Vec::new(), acc: 0, n: 0 }, syms: Vec::new(), lit_freq: [0; 286], dist_freq: [0; 30], block_start: start, covered: 0, limit: usize::MAX }
+    }
+
     #[inline(always)]
-    fn literal(&mut self, b: u8) {
+    pub fn literal(&mut self, b: u8) {
         self.syms.push(b as u32);
         self.lit_freq[b as usize] += 1;
         self.covered += 1;
-        if self.syms.len() >= BLOCK_SYMS {
+        if self.syms.len() >= self.limit {
             self.flush(false);
         }
     }
 
     #[inline(always)]
-    fn matched(&mut self, len: usize, dist: usize) {
+    pub fn matched(&mut self, len: usize, dist: usize) {
         let l0 = (len - MIN_MATCH) as u32;
         let d0 = (dist - 1) as u32;
         self.syms.push(MATCH_FLAG | l0 << 16 | d0);
         self.lit_freq[257 + LEN_SYM[l0 as usize] as usize] += 1;
         self.dist_freq[dist_sym(d0)] += 1;
         self.covered += len;
-        if self.syms.len() >= BLOCK_SYMS {
+        if self.syms.len() >= self.limit {
             self.flush(false);
         }
     }
@@ -397,58 +473,9 @@ impl<'a> BlockWriter<'a> {
         self.w.out.extend_from_slice(c);
     }
 
-    fn flush(&mut self, last: bool) {
-        let mut lit_freq = self.lit_freq;
-        lit_freq[256] = 1;
-        let dist_freq = self.dist_freq;
-
-        let mut lit_lens = [0u8; 286];
-        let mut dist_lens = [0u8; 30];
-        build_lengths(&lit_freq, 15, &mut lit_lens);
-        build_lengths(&dist_freq, 15, &mut dist_lens);
-        let hlit = lit_lens.iter().rposition(|&l| l != 0).map_or(0, |p| p + 1).max(257);
-        let hdist = dist_lens.iter().rposition(|&l| l != 0).map_or(0, |p| p + 1).max(1);
-        let mut all = [0u8; 286 + 30];
-        all[..hlit].copy_from_slice(&lit_lens[..hlit]);
-        all[hlit..hlit + hdist].copy_from_slice(&dist_lens[..hdist]);
-        let mut rle = Vec::with_capacity(hlit + hdist);
-        rle_lengths(&all[..hlit + hdist], &mut rle);
-        let mut pre_freq = [0u32; 19];
-        for &(s, _) in &rle {
-            pre_freq[s as usize] += 1;
-        }
-        let mut pre_lens = [0u8; 19];
-        build_lengths(&pre_freq, 7, &mut pre_lens);
-        let mut hclen = 19;
-        while hclen > 4 && pre_lens[PRECODE_ORDER[hclen - 1]] == 0 {
-            hclen -= 1;
-        }
-
-        // Exact block sizes in bits.
+    pub fn flush(&mut self, last: bool) {
+        let Plan { lit_lens, dist_lens, hlit, hdist, hclen, rle, pre_lens, dyn_bits, fix_bits } = Plan::new(&self.lit_freq, &self.dist_freq);
         let fx = fixed_codes();
-        let mut extra: u64 = 0;
-        let (mut dyn_bits, mut fix_bits): (u64, u64) = (0, 0);
-        for s in 0..286 {
-            let f = lit_freq[s] as u64;
-            if f != 0 {
-                dyn_bits += f * lit_lens[s] as u64;
-                fix_bits += f * fx.lit_lens[s] as u64;
-                if s >= 257 {
-                    extra += f * LEN_EXTRA[s - 257] as u64;
-                }
-            }
-        }
-        for s in 0..30 {
-            let f = dist_freq[s] as u64;
-            dyn_bits += f * dist_lens[s] as u64;
-            fix_bits += f * 5;
-            extra += f * DIST_EXTRA[s] as u64;
-        }
-        dyn_bits += 3 + 14 + 3 * hclen as u64 + extra;
-        for &(s, _) in &rle {
-            dyn_bits += pre_lens[s as usize] as u64 + PRE_EXTRA[s as usize] as u64;
-        }
-        fix_bits += 3 + extra;
         let raw_len = self.covered;
         let stored_bits = (raw_len.div_ceil(65535).max(1) as u64) * 40 + 8 * raw_len as u64;
 
@@ -540,7 +567,7 @@ fn hash4(d: &[u8], p: usize, shift: u32) -> usize {
 }
 
 #[inline(always)]
-fn hash3(d: &[u8], p: usize, shift: u32) -> usize {
+pub(super) fn hash3(d: &[u8], p: usize, shift: u32) -> usize {
     let v = if p + 4 <= d.len() {
         read_u32(d, p) & 0x00FF_FFFF
     } else {
@@ -742,6 +769,7 @@ pub fn deflate_part(input: &[u8], level: u8, out: Vec<u8>, last: bool) -> Vec<u8
         dist_freq: [0; 30],
         block_start: 0,
         covered: 0,
+        limit: BLOCK_SYMS,
     };
     if level == 0 {
         bw.write_stored(input, last);
