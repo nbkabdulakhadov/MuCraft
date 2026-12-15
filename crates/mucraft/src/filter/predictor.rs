@@ -69,63 +69,117 @@ fn tiff(data: &[u8], colors: usize, bpc: usize, row_len: usize) -> Vec<u8> {
     out
 }
 
-fn png(data: &[u8], bpp: usize, row_len: usize) -> Vec<u8> {
+/// Undoes the PNG filters of rows of `row_len` bytes, each after its filter
+/// type; a missing end reads as zeros.
+pub(crate) fn png(data: &[u8], bpp: usize, row_len: usize) -> Vec<u8> {
     let stride = row_len + 1;
     let rows = data.len().div_ceil(stride);
     let mut out = vec![0u8; rows * row_len];
-    let mut prev = vec![0u8; row_len];
-    let mut written = 0;
-    for r in 0..rows {
-        let src = &data[r * stride..((r + 1) * stride).min(data.len())];
-        if src.is_empty() {
-            break;
-        }
-        let ftype = src[0];
-        let src = &src[1..];
-        let cur = &mut out[r * row_len..(r + 1) * row_len];
-        let n = src.len().min(row_len);
-        cur[..n].copy_from_slice(&src[..n]);
-        match ftype {
-            1 => {
-                for i in bpp..row_len {
-                    cur[i] = cur[i].wrapping_add(cur[i - bpp]);
-                }
-            }
-            2 => {
-                for i in 0..row_len {
-                    cur[i] = cur[i].wrapping_add(prev[i]);
-                }
-            }
-            3 => {
-                for i in 0..row_len {
-                    let left = if i >= bpp { cur[i - bpp] as u16 } else { 0 };
-                    cur[i] = cur[i].wrapping_add(((left + prev[i] as u16) / 2) as u8);
-                }
-            }
-            4 => {
-                for i in 0..row_len {
-                    let a = if i >= bpp { cur[i - bpp] as i16 } else { 0 };
-                    let b = prev[i] as i16;
-                    let c = if i >= bpp { prev[i - bpp] as i16 } else { 0 };
-                    let p = a + b - c;
-                    let (pa, pb, pc) = ((p - a).abs(), (p - b).abs(), (p - c).abs());
-                    let pred = if pa <= pb && pa <= pc {
-                        a
-                    } else if pb <= pc {
-                        b
-                    } else {
-                        c
-                    };
-                    cur[i] = cur[i].wrapping_add(pred as u8);
-                }
-            }
-            _ => {}
-        }
-        prev.copy_from_slice(cur);
-        written = (r + 1) * row_len;
+    let zero = vec![0u8; row_len];
+    for (r, src) in data.chunks(stride).enumerate() {
+        let (done, rest) = out.split_at_mut(r * row_len);
+        let prev = if r == 0 { &zero[..] } else { &done[(r - 1) * row_len..] };
+        let cur = &mut rest[..row_len];
+        cur[..src.len() - 1].copy_from_slice(&src[1..]);
+        unfilter_row(src[0], cur, prev, bpp);
     }
-    out.truncate(written);
     out
+}
+
+/// Undoes one row's PNG filter in place; `prev` is the row above.
+pub(crate) fn unfilter_row(filter: u8, cur: &mut [u8], prev: &[u8], bpp: usize) {
+    if filter == 2 {
+        for (x, &b) in cur.iter_mut().zip(prev) {
+            *x = x.wrapping_add(b);
+        }
+        return;
+    }
+    match bpp {
+        1 => unfilter_n::<1>(filter, cur, prev),
+        2 => unfilter_n::<2>(filter, cur, prev),
+        #[cfg(target_arch = "x86_64")]
+        3 if filter == 4 && cur.len() % 3 == 0 => paeth_sse2::<3>(cur, prev),
+        #[cfg(target_arch = "x86_64")]
+        4 if filter == 4 && cur.len() % 4 == 0 => paeth_sse2::<4>(cur, prev),
+        3 => unfilter_n::<3>(filter, cur, prev),
+        4 => unfilter_n::<4>(filter, cur, prev),
+        6 => unfilter_n::<6>(filter, cur, prev),
+        8 => unfilter_n::<8>(filter, cur, prev),
+        _ => {
+            for i in 0..cur.len() {
+                let (a, c) = if i >= bpp { (cur[i - bpp], prev[i - bpp]) } else { (0, 0) };
+                cur[i] = cur[i].wrapping_add(predict(filter, a, prev[i], c));
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn predict(filter: u8, a: u8, b: u8, c: u8) -> u8 {
+    match filter {
+        1 => a,
+        2 => b,
+        3 => ((a as u16 + b as u16) / 2) as u8,
+        4 => {
+            let (x, y, z) = (a as i16, b as i16, c as i16);
+            let (pa, pb, pc) = ((y - z).abs(), (x - z).abs(), (x + y - 2 * z).abs());
+            let bc = if pb <= pc { b } else { c };
+            if pa <= pb.min(pc) { a } else { bc }
+        }
+        _ => 0,
+    }
+}
+
+fn unfilter_n<const N: usize>(filter: u8, cur: &mut [u8], prev: &[u8]) {
+    #[inline(always)]
+    fn go<const N: usize>(filter: u8, cur: &mut [u8], prev: &[u8]) {
+        let (mut a, mut c) = ([0u8; N], [0u8; N]);
+        let mut rows = cur.chunks_exact_mut(N).zip(prev.chunks_exact(N));
+        for (x, b) in rows.by_ref() {
+            for k in 0..N {
+                a[k] = x[k].wrapping_add(predict(filter, a[k], b[k], c[k]));
+                x[k] = a[k];
+                c[k] = b[k];
+            }
+        }
+        let n = cur.len() / N * N;
+        for i in n..cur.len() {
+            cur[i] = cur[i].wrapping_add(predict(filter, a[i - n], prev[i], c[i - n]));
+        }
+    }
+    match filter {
+        1 => go::<N>(1, cur, prev),
+        3 => go::<N>(3, cur, prev),
+        4 => go::<N>(4, cur, prev),
+        _ => {}
+    }
+}
+
+/// Paeth for rows of whole pixels of 3 or 4 bytes, a pixel at a time.
+#[cfg(target_arch = "x86_64")]
+fn paeth_sse2<const N: usize>(cur: &mut [u8], prev: &[u8]) {
+    use std::arch::x86_64::*;
+    let load = |s: &[u8]| i32::from_le_bytes([s[0], s[1], s[2], if N == 4 { s[3] } else { 0 }]);
+    // SAFETY: SSE2 is part of x86-64; no memory is accessed here.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let (mut a, mut c) = (zero, zero);
+        let abs = |v: __m128i| _mm_max_epi16(v, _mm_sub_epi16(_mm_setzero_si128(), v));
+        let pick = |m: __m128i, x: __m128i, y: __m128i| _mm_or_si128(_mm_and_si128(m, x), _mm_andnot_si128(m, y));
+        for (x, b) in cur.chunks_exact_mut(N).zip(prev.chunks_exact(N)) {
+            let b = _mm_unpacklo_epi8(_mm_cvtsi32_si128(load(b)), zero);
+            let (da, db) = (_mm_sub_epi16(b, c), _mm_sub_epi16(a, c));
+            let (pa, pb, pc) = (abs(da), abs(db), abs(_mm_add_epi16(da, db)));
+            let least = _mm_min_epi16(pa, _mm_min_epi16(pb, pc));
+            let p = pick(_mm_cmpeq_epi16(least, pa), a, pick(_mm_cmpeq_epi16(least, pb), b, c));
+            let v = _mm_add_epi8(_mm_unpacklo_epi8(_mm_cvtsi32_si128(load(x)), zero), p);
+            let px = _mm_cvtsi128_si32(_mm_packus_epi16(v, v)).to_le_bytes();
+            for k in 0..N {
+                x[k] = px[k];
+            }
+            (a, c) = (v, b);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -138,6 +192,44 @@ mod tests {
         let data = [1, 1, 1, 1, 2, 0, 1, 2];
         let out = apply_predictor(&data, 12, 1, 8, 3).unwrap();
         assert_eq!(out, vec![1, 2, 3, 1, 3, 5]);
+    }
+
+    #[test]
+    fn png_all_filters_and_pixel_sizes() {
+        let mut x = 7u32;
+        for bpp in [1, 2, 3, 4, 5, 6, 8] {
+            for row_len in [bpp * 13, bpp * 4 + bpp / 2] {
+                let data: Vec<u8> = (0..(row_len + 1) * 11 - 3)
+                    .map(|i| {
+                        x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                        if i % (row_len + 1) == 0 { (i / (row_len + 1) % 6) as u8 } else { (x >> 16) as u8 }
+                    })
+                    .collect();
+                // Straight from the specification.
+                let mut want = vec![0u8; row_len * 11];
+                for r in 0..11 {
+                    for i in 0..row_len {
+                        let at = |r: usize, i: usize| want[r * row_len + i] as i32;
+                        let a = if i >= bpp { at(r, i - bpp) } else { 0 };
+                        let b = if r > 0 { at(r - 1, i) } else { 0 };
+                        let c = if r > 0 && i >= bpp { at(r - 1, i - bpp) } else { 0 };
+                        let p = a + b - c;
+                        let pred = match data[r * (row_len + 1)] {
+                            1 => a,
+                            2 => b,
+                            3 => (a + b) / 2,
+                            4 if (p - a).abs() <= (p - b).abs() && (p - a).abs() <= (p - c).abs() => a,
+                            4 if (p - b).abs() <= (p - c).abs() => b,
+                            4 => c,
+                            _ => 0,
+                        };
+                        let v = data.get(r * (row_len + 1) + 1 + i).copied().unwrap_or(0) as i32;
+                        want[r * row_len + i] = (v + pred) as u8;
+                    }
+                }
+                assert!(png(&data, bpp, row_len) == want, "bpp {bpp} row {row_len}");
+            }
+        }
     }
 
     #[test]

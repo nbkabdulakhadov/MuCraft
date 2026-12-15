@@ -4,6 +4,8 @@
 
 use super::ccitt;
 use super::jpeg;
+use super::{par_map, threads};
+use crate::filter::lzw::lzw_decode_sized;
 
 pub struct TiffImage {
     pub width: u32,
@@ -54,63 +56,15 @@ impl Rd<'_> {
     }
 }
 
-fn lzw_tiff(input: &[u8], expected: usize) -> Vec<u8> {
-    // TIFF LZW: MSB-first codes, early change, 9..12 bits.
-    let mut out = Vec::with_capacity(expected);
-    let mut dict: Vec<Vec<u8>> = (0..256).map(|i| vec![i as u8]).collect();
-    dict.push(vec![]);
-    dict.push(vec![]);
-    let mut width = 9;
-    let mut bitpos = 0usize;
-    let mut prev: Option<Vec<u8>> = None;
-    let read = |pos: &mut usize, w: usize| -> Option<usize> {
-        let mut v = 0usize;
-        for _ in 0..w {
-            let b = *input.get(*pos >> 3)?;
-            v = (v << 1) | ((b >> (7 - (*pos & 7))) & 1) as usize;
-            *pos += 1;
-        }
-        Some(v)
-    };
-    while let Some(code) = read(&mut bitpos, width) {
-        if code == 257 {
-            break;
-        }
-        if code == 256 {
-            dict.truncate(258);
-            width = 9;
-            prev = None;
-            continue;
-        }
-        let entry = if code < dict.len() {
-            dict[code].clone()
-        } else if let Some(p) = &prev {
-            let mut e = p.clone();
-            e.push(p[0]);
-            e
-        } else {
-            break;
-        };
-        out.extend_from_slice(&entry);
-        if let Some(p) = prev {
-            let mut n = p;
-            n.push(entry[0]);
-            if dict.len() < 4096 {
-                dict.push(n);
-            }
-        }
-        prev = Some(entry);
-        width = match dict.len() + 1 {
-            n if n >= 2048 => 12,
-            n if n >= 1024 => 11,
-            n if n >= 512 => 10,
-            _ => 9,
-        };
-        if out.len() > expected.max(1) * 2 + 1024 {
-            break;
+/// Undoes horizontal differencing.
+fn undo_difference<const N: usize>(row: &mut [u8]) {
+    let mut a = [0u8; N];
+    for p in row.chunks_exact_mut(N) {
+        for k in 0..N {
+            a[k] = a[k].wrapping_add(p[k]);
+            p[k] = a[k];
         }
     }
-    out
 }
 
 fn packbits(input: &[u8]) -> Vec<u8> {
@@ -161,7 +115,10 @@ pub fn decode(d: &[u8]) -> Option<TiffImage> {
     let comp = one(259, 1);
     let photo = one(262, 1);
     let spp = one(277, 1).clamp(1, 8);
-    let planar = one(284, 1);
+    let planes = if one(284, 1) == 2 && spp > 1 { spp as usize } else { 1 };
+    if planes > 1 && !matches!(bps, 8 | 16) {
+        return None;
+    }
     let predictor = one(317, 1);
     let extra = tags.get(&338).map(|v| v.len() as u32).unwrap_or(0);
     let fill_order = one(266, 1);
@@ -171,95 +128,136 @@ pub fn decode(d: &[u8]) -> Option<TiffImage> {
         (tags.get(&273).cloned().unwrap_or_default(), tags.get(&279).cloned().unwrap_or_default(), w, one(278, h).min(h))
     };
     let tiled = tags.contains_key(&324);
-    let bits_px = (bps * spp) as usize;
-    let row_bytes = |pw: u32| (pw as usize * bits_px).div_ceil(8);
-    let full_stride = row_bytes(w);
-    let mut raw = vec![0u8; full_stride * h as usize];
-    let tiles_across = if tiled { w.div_ceil(tw) } else { 1 };
     let jpeg_tables = tags.get(&347).map(|v| v.iter().map(|&b| b as u8).collect::<Vec<u8>>());
-    for (i, &off) in offsets.iter().enumerate() {
-        let len = counts.get(i).copied().unwrap_or(0) as usize;
-        let src = d.get(off as usize..(off as usize + len).min(d.len()))?;
-        let (px0, py0, pw, ph) = if tiled {
-            ((i as u32 % tiles_across) * tw, (i as u32 / tiles_across) * th, tw, th)
-        } else {
-            (0, i as u32 * th, w, th.min(h.saturating_sub(i as u32 * th)))
-        };
-        if py0 >= h || planar == 2 && !tiled && i as u32 * th >= h {
-            continue;
-        }
-        let expected = row_bytes(pw) * ph as usize;
-        let mut src_v = src.to_vec();
-        if fill_order == 2 {
-            for b in src_v.iter_mut() {
-                *b = b.reverse_bits();
-            }
-        }
-        let mut dec = match comp {
-            1 => src_v,
-            5 => lzw_tiff(&src_v, expected),
-            8 | 32946 => crate::filter::flate_decode(&src_v, expected).0,
-            32773 => packbits(&src_v),
-            2 | 3 | 4 => {
-                let k = match comp {
-                    4 => -1,
-                    3 => {
-                        if one(292, 0) & 1 != 0 {
-                            1
-                        } else {
-                            0
+    // The raster of the strips or tiles `offsets`, whose pixels have `spp`
+    // samples: all of them, or one when planes are stored separately.
+    let raster = |offsets: &[u32], counts: &[u32], spp: u32| -> Option<Vec<u8>> {
+        let bits_px = (bps * spp) as usize;
+        let row_bytes = |pw: u32| (pw as usize * bits_px).div_ceil(8);
+        let full_stride = row_bytes(w);
+        let tiles_across = if tiled { w.div_ceil(tw.max(1)) } else { 1 };
+        // Decodes strip or tile `i` of `pw` x `ph` pixels.
+        let piece = |i: usize, pw: u32, ph: u32| -> Option<Vec<u8>> {
+            let off = offsets[i] as usize;
+            let len = counts.get(i).copied().unwrap_or(0) as usize;
+            let src = d.get(off..(off + len).min(d.len()))?;
+            let expected = row_bytes(pw) * ph as usize;
+            let flipped: Vec<u8>;
+            let src = if fill_order == 2 {
+                flipped = src.iter().map(|b| b.reverse_bits()).collect();
+                &flipped[..]
+            } else {
+                src
+            };
+            let mut dec = match comp {
+                1 => src.to_vec(),
+                5 => lzw_decode_sized(src, true, expected).0,
+                8 | 32946 => crate::filter::flate_decode(src, expected).0,
+                32773 => packbits(src),
+                2 | 3 | 4 => {
+                    let k = match comp {
+                        4 => -1,
+                        3 if one(292, 0) & 1 != 0 => 1,
+                        _ => 0,
+                    };
+                    let p = ccitt::CcittParams {
+                        k,
+                        end_of_line: false,
+                        encoded_byte_align: comp == 2,
+                        columns: pw,
+                        rows: ph,
+                        end_of_block: false,
+                        black_is_1: true,
+                        damaged_rows_before_error: 0,
+                    };
+                    ccitt::decode(src, &p).0
+                }
+                7 => {
+                    let mut j = Vec::new();
+                    if let Some(t) = &jpeg_tables {
+                        j.extend_from_slice(&t[..t.len().saturating_sub(2)]);
+                        j.extend_from_slice(src.get(2..).unwrap_or(&[]));
+                    } else {
+                        j.extend_from_slice(src);
+                    }
+                    let ct = if photo == 2 { Some(false) } else { None };
+                    jpeg::decode(&j, &jpeg::DecodeOptions { color_transform: ct, scale_denom: 1 }).ok()?.data
+                }
+                _ => return None,
+            };
+            if predictor == 2 && bps == 8 {
+                for row in dec.chunks_mut(row_bytes(pw)) {
+                    match spp {
+                        1 => undo_difference::<1>(row),
+                        3 => undo_difference::<3>(row),
+                        4 => undo_difference::<4>(row),
+                        _ => {
+                            for x in spp as usize..row.len() {
+                                row[x] = row[x].wrapping_add(row[x - spp as usize]);
+                            }
                         }
                     }
-                    _ => 0,
-                };
-                let p = ccitt::CcittParams {
-                    k,
-                    end_of_line: false,
-                    encoded_byte_align: comp == 2,
-                    columns: pw,
-                    rows: ph,
-                    end_of_block: false,
-                    black_is_1: true,
-                    damaged_rows_before_error: 0,
-                };
-                ccitt::decode(&src_v, &p).0
-            }
-            7 => {
-                let mut j = Vec::new();
-                if let Some(t) = &jpeg_tables {
-                    j.extend_from_slice(&t[..t.len().saturating_sub(2)]);
-                    j.extend_from_slice(src_v.get(2..).unwrap_or(&[]));
-                } else {
-                    j = src_v;
                 }
-                let ct = if photo == 2 { Some(false) } else { None };
-                let img = jpeg::decode(&j, &jpeg::DecodeOptions { color_transform: ct, scale_denom: 1 }).ok()?;
-                img.data
             }
-            _ => return None,
+            dec.resize(expected, 0);
+            Some(dec)
         };
-        if predictor == 2 && bps == 8 {
-            let rb = row_bytes(pw);
-            let s = spp as usize;
-            for row in dec.chunks_mut(rb) {
-                for x in s..row.len() {
-                    row[x] = row[x].wrapping_add(row[x - s]);
+        let mut raw = vec![0u8; full_stride * h as usize];
+        if tiled {
+            if tw == 0 || th == 0 {
+                return None;
+            }
+            let used: Vec<usize> = (0..offsets.len()).filter(|&i| (i as u32 / tiles_across).checked_mul(th).is_some_and(|y| y < h)).collect();
+            let rb = row_bytes(tw);
+            // A band of tiles at a time keeps the memory in use small.
+            for band in used.chunks(tiles_across as usize * 8) {
+                for (&i, dec) in band.iter().zip(par_map(band, |&i| piece(i, tw, th))) {
+                    let dec = dec?;
+                    let x = ((i as u32 % tiles_across) * tw) as usize * bits_px / 8;
+                    let y0 = (i as u32 / tiles_across * th) as usize;
+                    let n = rb.min(full_stride.saturating_sub(x));
+                    for (y, row) in dec.chunks_exact(rb).enumerate().take(h as usize - y0) {
+                        let o = (y0 + y) * full_stride + x;
+                        raw[o..o + n].copy_from_slice(&row[..n]);
+                    }
                 }
             }
-        }
-        dec.resize(expected, 0);
-        // Copy into the full raster.
-        let rb = row_bytes(pw);
-        for y in 0..ph as usize {
-            let gy = py0 as usize + y;
-            if gy >= h as usize {
-                break;
+        } else {
+            let th = th.max(1) as usize;
+            let mut jobs: Vec<(usize, &mut [u8])> = raw.chunks_mut(full_stride * th).enumerate().take(offsets.len()).collect();
+            let per = jobs.len().div_ceil(threads() * 4).max(1);
+            let groups: Vec<std::sync::Mutex<&mut [(usize, &mut [u8])]>> = jobs.chunks_mut(per).map(std::sync::Mutex::new).collect();
+            let done = par_map(&groups, |g| {
+                g.lock().unwrap().iter_mut().try_for_each(|(i, out)| {
+                    let dec = piece(*i, w, (out.len() / full_stride) as u32)?;
+                    out.copy_from_slice(&dec);
+                    Some(())
+                })
+            });
+            if done.iter().any(|d| d.is_none()) {
+                return None;
             }
-            let dst_off = gy * full_stride + (px0 as usize * bits_px) / 8;
-            let n = rb.min(full_stride.saturating_sub((px0 as usize * bits_px) / 8));
-            raw[dst_off..dst_off + n].copy_from_slice(&dec[y * rb..y * rb + n]);
         }
+        Some(raw)
+    };
+    let per = offsets.len() / planes;
+    let part = |p: usize| raster(&offsets[p * per..(p + 1) * per], counts.get(p * per..).unwrap_or(&[]), spp / planes as u32);
+    let mut raw = part(0)?;
+    if planes > 1 {
+        // Interleave the samples.
+        let b = bps as usize / 8;
+        let mut all = vec![0u8; raw.len() * planes];
+        for p in 0..planes {
+            if p > 0 {
+                raw = part(p)?;
+            }
+            for (o, v) in all.chunks_exact_mut(b * planes).zip(raw.chunks_exact(b)) {
+                o[p * b..(p + 1) * b].copy_from_slice(v);
+            }
+        }
+        raw = all;
     }
+    let full_stride = raw.len() / h as usize;
     // Convert to 8-bit channels.
     // Colour samples per pixel in the file, and colour channels produced.
     let color_n = match photo {
@@ -272,6 +270,10 @@ pub fn decode(d: &[u8]) -> Option<TiffImage> {
     let out_ch = out_color + has_alpha as usize;
     let palette = tags.get(&320).cloned();
     let maxv = ((1u32 << bps.min(16)) - 1).max(1);
+    if bps == 8 && matches!(photo, 1 | 2) && spp as usize == out_ch {
+        // Stored just as it is returned.
+        return Some(TiffImage { width: w, height: h, channels: out_ch as u8, data: raw });
+    }
     let mut out = vec![0u8; w as usize * h as usize * out_ch];
     for y in 0..h as usize {
         let row = &raw[y * full_stride..(y + 1) * full_stride];

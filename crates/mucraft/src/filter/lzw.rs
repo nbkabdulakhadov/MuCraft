@@ -16,68 +16,99 @@ const MAX_CODES: u32 = 4096;
 /// When the table fills up (4096 entries) without a Clear, decoding continues with 12-bit codes
 /// and no further entries are added.
 pub fn lzw_decode(input: &[u8], early_change: bool) -> (Vec<u8>, Option<FilterError>) {
+    lzw_decode_sized(input, early_change, 0)
+}
+
+/// Room kept free after the output, so that short strings can be copied in
+/// one go.
+const SLACK: usize = 16;
+
+/// [`lzw_decode`] when the decoded size is known (0: it is not); decoding
+/// stops once that much has been made.
+pub fn lzw_decode_sized(input: &[u8], early_change: bool, size: usize) -> (Vec<u8>, Option<FilterError>) {
     let early = early_change as u32;
-    let mut out: Vec<u8> = Vec::with_capacity(input.len().saturating_mul(3).min(1 << 26));
+    let limit = if size > 0 { size } else { usize::MAX };
+    let guess = if size > 0 { size.min(input.len().saturating_mul(1 << 11)) } else { input.len().saturating_mul(3).min(1 << 26) };
+    let mut out = vec![0u8; guess + MAX_CODES as usize + SLACK];
+    let mut op = 0usize;
     // table[c] = (start, len) into `out` for codes >= FIRST.
     let mut table = vec![(0usize, 0usize); MAX_CODES as usize];
     let mut next = FIRST;
     let mut width = 9u32;
-    // Previous string as an output range, if any since the last Clear.
-    let mut prev: Option<(usize, usize)> = None;
+    // Previous string as an output range; empty right after a Clear.
+    let (mut ps, mut pl) = (0usize, 0usize);
 
     let mut bitbuf: u64 = 0;
     let mut bitcnt: u32 = 0;
     let mut pos = 0usize;
     let mut error = None;
-    loop {
-        while bitcnt <= 56 && pos < input.len() {
-            bitbuf = (bitbuf << 8) | input[pos] as u64;
-            pos += 1;
-            bitcnt += 8;
-        }
+    while op < limit {
         if bitcnt < width {
-            break; // end of data (trailing bits are padding)
+            if let Some(b) = input.get(pos..pos + 4) {
+                bitbuf = (bitbuf << 32) | u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64;
+                pos += 4;
+                bitcnt += 32;
+            } else {
+                while bitcnt <= 56 && pos < input.len() {
+                    bitbuf = (bitbuf << 8) | input[pos] as u64;
+                    pos += 1;
+                    bitcnt += 8;
+                }
+                if bitcnt < width {
+                    break; // end of data (trailing bits are padding)
+                }
+            }
         }
         let code = ((bitbuf >> (bitcnt - width)) & ((1u64 << width) - 1)) as u32;
         bitcnt -= width;
-        if code == CLEAR {
+        // A string is at most as long as the table has codes.
+        if op + MAX_CODES as usize + SLACK > out.len() {
+            let n = out.len() + out.len() / 2 + MAX_CODES as usize + SLACK;
+            out.resize(n, 0);
+        }
+        let start = op;
+        let len = if code < 256 {
+            out[op] = code as u8;
+            1
+        } else if code == CLEAR {
             next = FIRST;
             width = 9;
-            prev = None;
+            pl = 0;
             continue;
-        }
-        if code == EOD {
+        } else if code == EOD {
             break;
-        }
-        let start = out.len();
-        let len = if code < 256 {
-            out.push(code as u8);
-            1
         } else if code < next {
             let (s, l) = table[code as usize];
-            out.extend_from_within(s..s + l);
+            if l <= SLACK && s + SLACK <= op {
+                let v: [u8; SLACK] = out[s..s + SLACK].try_into().unwrap();
+                out[op..op + SLACK].copy_from_slice(&v);
+            } else {
+                out.copy_within(s..s + l, op);
+            }
             l
-        } else if let (true, Some((ps, pl))) = (code == next, prev) {
+        } else if code == next && pl > 0 {
             // KwKwK: the code being defined right now = previous string + its first byte.
-            out.extend_from_within(ps..ps + pl);
-            out.push(out[ps]);
+            out.copy_within(ps..ps + pl, op);
+            out[op + pl] = out[ps];
             pl + 1
         } else {
             error = Some(FilterError(format!("lzw: invalid code {code}")));
             break;
         };
-        if let Some((ps, pl)) = prev {
-            if next < MAX_CODES {
-                // Previous string plus the first byte of this one, which directly follows it.
-                table[next as usize] = (ps, pl + 1);
-                next += 1;
+        op += len;
+        if pl > 0 && next < MAX_CODES {
+            // Previous string plus the first byte of this one, which directly follows it.
+            table[next as usize] = (ps, pl + 1);
+            next += 1;
+            if next + early >= (1 << width) && width < 12 {
+                width += 1;
             }
         }
-        prev = Some((start, len));
-        // The encoder adds its entry one code before we do, hence the +1.
-        if next + 1 + early >= (1 << width) && width < 12 {
-            width += 1;
-        }
+        (ps, pl) = (start, len);
+    }
+    out.truncate(op.min(limit));
+    if out.capacity() - out.len() > out.len() / 4 + 65536 {
+        out.shrink_to_fit();
     }
     (out, error)
 }
@@ -86,7 +117,8 @@ pub fn lzw_decode(input: &[u8], early_change: bool) -> (Vec<u8>, Option<FilterEr
 mod tests {
     use super::*;
 
-    /// Straightforward reference encoder (used only for tests).
+    /// Straightforward reference encoder (used only for tests). It adds an
+    /// entry one code before the decoder can, hence `next - 1` for the width.
     fn lzw_encode(data: &[u8], early: bool, clear_when_full: bool) -> Vec<u8> {
         use std::collections::HashMap;
         let early = early as u32;
@@ -117,7 +149,7 @@ mod tests {
             if next < MAX_CODES {
                 dict.insert(wc, next);
                 next += 1;
-                if next + early >= (1 << width) && width < 12 {
+                if next - 1 + early >= (1 << width) && width < 12 {
                     width += 1;
                 }
             }
@@ -134,7 +166,7 @@ mod tests {
             emit(code, width, &mut out);
             if next < MAX_CODES {
                 next += 1;
-                if next + early >= (1 << width) && width < 12 {
+                if next - 1 + early >= (1 << width) && width < 12 {
                     width += 1;
                 }
             }
@@ -166,6 +198,10 @@ mod tests {
                 let (dec, e) = lzw_decode(&enc, early);
                 assert_eq!(e, None, "early {early} clear {clear}");
                 assert!(dec == data, "early {early} clear {clear}");
+                for size in [1, 777, data.len(), data.len() + 5] {
+                    let (dec, _) = lzw_decode_sized(&enc, early, size);
+                    assert!(dec == data[..size.min(data.len())]);
+                }
             }
         }
     }

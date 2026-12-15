@@ -3,6 +3,7 @@
 use crate::codec::par_map;
 use crate::filter::checksum::{adler32, adler32_combine, crc32, crc32_update};
 use crate::filter::deflate::{deflate_part, zlib_header};
+use crate::filter::predictor;
 
 fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -189,35 +190,16 @@ pub fn decode_png(d: &[u8]) -> Option<PngImage> {
         return None;
     }
     let bpp_bits = samples * depth as usize;
-    let raw = crate::filter::flate_decode(&idat, 0).0;
+    let hint = if interlace == 0 { ((w as usize * bpp_bits).div_ceil(8) + 1).saturating_mul(h as usize) } else { 0 };
+    let raw = crate::filter::flate_decode(&idat, hint).0;
     // Unfilter one (sub)image of size pw x ph starting at raw offset.
     let unfilter = |raw: &[u8], off: &mut usize, pw: usize, ph: usize| -> Vec<u8> {
         let stride = (pw * bpp_bits).div_ceil(8);
-        let bpp = bpp_bits.div_ceil(8).max(1);
-        let mut out = vec![0u8; stride * ph];
-        for y in 0..ph {
-            let ft = *raw.get(*off).unwrap_or(&0);
-            *off += 1;
-            for x in 0..stride {
-                let cur = *raw.get(*off + x).unwrap_or(&0);
-                let a = if x >= bpp { out[y * stride + x - bpp] } else { 0 };
-                let b = if y > 0 { out[(y - 1) * stride + x] } else { 0 };
-                let c = if x >= bpp && y > 0 { out[(y - 1) * stride + x - bpp] } else { 0 };
-                let v = match ft {
-                    1 => cur.wrapping_add(a),
-                    2 => cur.wrapping_add(b),
-                    3 => cur.wrapping_add(((a as u16 + b as u16) / 2) as u8),
-                    4 => {
-                        let pp = a as i16 + b as i16 - c as i16;
-                        let (pa, pb, pc) = ((pp - a as i16).abs(), (pp - b as i16).abs(), (pp - c as i16).abs());
-                        cur.wrapping_add(if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c })
-                    }
-                    _ => cur,
-                };
-                out[y * stride + x] = v;
-            }
-            *off += stride;
-        }
+        let src = raw.get(*off..).unwrap_or(&[]);
+        let len = (stride + 1) * ph;
+        *off += len;
+        let mut out = predictor::png(&src[..src.len().min(len)], bpp_bits.div_ceil(8).max(1), stride);
+        out.resize(stride * ph, 0);
         out
     };
     // Expand packed samples of a row to 8-bit values.
@@ -240,6 +222,11 @@ pub fn decode_png(d: &[u8]) -> Option<PngImage> {
         (2, false) | (3, false) => 3,
         _ => 4,
     };
+    if interlace == 0 && depth == 8 && ctype != 3 && trns.is_empty() {
+        // Stored just as it is returned.
+        let data = unfilter(&raw, &mut 0, w as usize, h as usize);
+        return Some(PngImage { width: w, height: h, channels: out_ch as u8, data });
+    }
     let mut img = vec![0u8; w as usize * h as usize * out_ch];
     let mut put = |x: usize, y: usize, row: &[u8], i: usize| {
         let o = (y * w as usize + x) * out_ch;
