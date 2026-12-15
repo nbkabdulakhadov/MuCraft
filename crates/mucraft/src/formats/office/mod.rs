@@ -1,0 +1,200 @@
+//! Office documents (ECMA-376): Word, laid out on pages as Word does.
+
+mod bidi;
+mod chart;
+mod docx;
+mod dom;
+mod draw;
+mod drawing;
+mod flow;
+mod fonts;
+mod math;
+mod metafile;
+mod package;
+mod preset;
+mod props;
+mod slides;
+mod table;
+mod text;
+
+use super::zip::Zip;
+use super::PagedDocument;
+use crate::error::{Error, Result};
+
+/// Whether a zip archive is an Office document.
+pub fn is_office(z: &Zip) -> bool {
+    z.find("[Content_Types].xml").is_some() && (z.find("word/document.xml").is_some() || z.find("xl/workbook.xml").is_some() || z.find("ppt/presentation.xml").is_some() || z.find("_rels/.rels").is_some())
+}
+
+pub fn open(z: Zip) -> Result<Box<dyn PagedDocument>> {
+    let p = package::Package::new(z);
+    let main = p.main_part().ok_or_else(|| Error::Unsupported("Office package without a document".into()))?;
+    let root = p.xml(&main).map(|d| d.root().name().to_string()).unwrap_or_default();
+    match root.as_str() {
+        "document" => Ok(Box::new(docx::open(p, &main)?)),
+        _ => Err(Error::Unsupported("this kind of Office document".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::draw::{Draw, OfficeDocument};
+    use super::*;
+    use crate::geom::Matrix;
+    use std::sync::Arc;
+
+    /// A zip archive of stored entries.
+    pub(super) fn zip(files: &[(&str, &str)]) -> Zip {
+        let (mut out, mut dir) = (Vec::new(), Vec::new());
+        for (name, data) in files {
+            let mut head = Vec::new();
+            for v in [20u16, 0, 0, 0, 0] {
+                head.extend(v.to_le_bytes());
+            }
+            let n = data.len() as u32;
+            head.extend([crate::filter::checksum::crc32(data.as_bytes()), n, n].iter().flat_map(|v| v.to_le_bytes()));
+            head.extend((name.len() as u16).to_le_bytes());
+            head.extend([0, 0]);
+            let at = out.len() as u32;
+            out.extend(b"PK\x03\x04");
+            out.extend(&head);
+            out.extend(name.bytes());
+            out.extend(data.bytes());
+            dir.extend(b"PK\x01\x02\x14\x00");
+            dir.extend(&head);
+            dir.extend([0u8; 10]);
+            dir.extend(at.to_le_bytes());
+            dir.extend(name.bytes());
+        }
+        let at = out.len() as u32;
+        out.extend(&dir);
+        out.extend(b"PK\x05\x06\0\0\0\0");
+        out.extend([files.len() as u16; 2].iter().flat_map(|v| v.to_le_bytes()));
+        out.extend((dir.len() as u32).to_le_bytes());
+        out.extend(at.to_le_bytes());
+        out.extend([0, 0]);
+        Zip::open(Arc::from(out)).unwrap()
+    }
+
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    fn docx(body: &str, more: &[(&str, &str)]) -> OfficeDocument {
+        let doc = format!("<w:document><w:body>{body}</w:body></w:document>");
+        let rels: String = more
+            .iter()
+            .enumerate()
+            .map(|(i, (n, _))| format!("<Relationship Id='r{i}' Type='{REL}/{}' Target='{n}'/>", n.split('.').next().unwrap().trim_end_matches(char::is_numeric)))
+            .collect();
+        let rels = format!("<Relationships>{rels}</Relationships>");
+        let names: Vec<String> = more.iter().map(|m| format!("word/{}", m.0)).collect();
+        let mut files = vec![("word/document.xml", doc.as_str()), ("word/_rels/document.xml.rels", rels.as_str())];
+        files.extend(names.iter().map(|n| n.as_str()).zip(more.iter().map(|m| m.1)));
+        docx::open(package::Package::new(zip(&files)), "word/document.xml").unwrap()
+    }
+
+    /// Position of the text that starts so, on a page.
+    fn find(d: &OfficeDocument, page: usize, text: &str) -> (f32, f32) {
+        fn go(items: &[Draw], m: &Matrix, text: &str) -> Option<(f32, f32)> {
+            items.iter().find_map(|d| match d {
+                Draw::Text { x, y, frag } if frag.text.starts_with(text) => Some(m.transform_xy(*x, *y)),
+                Draw::Group { m: g, items, .. } => go(items, &g.concat(m), text),
+                _ => None,
+            })
+        }
+        go(&d.pages[page].items, &Matrix::IDENTITY, text).unwrap_or_else(|| panic!("no {text:?} on page {page}:\n{}", d.page_text(page)))
+    }
+
+    const PAGE: &str = "<w:sectPr><w:pgSz w:w='6000' w:h='4000'/><w:pgMar w:top='600' w:right='600' w:bottom='600' w:left='1000' w:header='200' w:footer='200'/></w:sectPr>";
+
+    fn p(text: &str) -> String {
+        format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>")
+    }
+
+    #[test]
+    fn word_pages_margins_and_breaks() {
+        let d = docx(&format!("{}<w:p><w:r><w:t>two</w:t><w:br w:type='page'/><w:t>three</w:t></w:r></w:p>{PAGE}", p("one")), &[]);
+        assert_eq!((d.pages.len(), d.pages[0].size), (2, (300.0, 200.0)));
+        let (x, y) = find(&d, 0, "one");
+        assert!(x == 50.0 && y > 30.0 && y < 45.0, "{x} {y}");
+        assert!(find(&d, 0, "two").1 > y + 8.0);
+        assert!((find(&d, 1, "three").1 - y).abs() < 0.01);
+        // As many lines as fit, and no page for nothing.
+        let d = docx(&format!("{}{PAGE}", p("x").repeat(30)), &[]);
+        assert!(d.pages.len() >= 2 && d.pages.len() <= 4, "{}", d.pages.len());
+    }
+
+    #[test]
+    fn word_lists_headers_and_notes() {
+        let numbering = "<w:numbering><w:abstractNum w:abstractNumId='1'><w:lvl w:ilvl='0'><w:start w:val='3'/><w:numFmt w:val='decimal'/><w:lvlText w:val='%1.'/><w:pPr><w:ind w:left='400' w:hanging='400'/></w:pPr></w:lvl></w:abstractNum><w:num w:numId='1'><w:abstractNumId w:val='1'/></w:num></w:numbering>";
+        let header = "<w:hdr><w:p><w:r><w:fldChar w:fldCharType='begin'/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType='separate'/></w:r><w:r><w:t>9</w:t></w:r><w:r><w:fldChar w:fldCharType='end'/></w:r><w:r><w:t xml:space='preserve'> of </w:t></w:r><w:fldSimple w:instr='NUMPAGES'><w:r><w:t>9</w:t></w:r></w:fldSimple></w:p></w:hdr>";
+        let notes = "<w:footnotes><w:footnote w:id='7'><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t>the note</w:t></w:r></w:p></w:footnote></w:footnotes>";
+        let item = |t: &str| format!("<w:p><w:pPr><w:numPr><w:ilvl w:val='0'/><w:numId w:val='1'/></w:numPr></w:pPr><w:r><w:t>{t}</w:t></w:r></w:p>");
+        let sect = PAGE.replacen("<w:sectPr>", "<w:sectPr><w:headerReference w:type='default' r:id='r1'/>", 1);
+        let d = docx(
+            &format!("{}{}<w:p><w:r><w:t>text</w:t></w:r><w:r><w:footnoteReference w:id='7'/></w:r><w:r><w:br w:type='page'/></w:r></w:p>{}{sect}", item("aa"), item("bb"), p("last")),
+            &[("numbering.xml", numbering), ("header1.xml", header), ("footnotes.xml", notes)],
+        );
+        assert_eq!(d.pages.len(), 2);
+        let t = d.page_text(0);
+        assert!(t.starts_with("1 of 2\n"), "{t}");
+        assert!(t.contains("3.") && t.contains("4."), "{t}");
+        assert!(d.page_text(1).starts_with("2 of 2\n"));
+        assert_eq!(find(&d, 0, "aa").0, 70.0);
+        // The note stands at the bottom, its number is that of the reference.
+        let (_, y) = find(&d, 0, "1the note");
+        assert!(y > 155.0 && y < 170.0, "{y}");
+    }
+
+    #[test]
+    fn word_tables() {
+        let cell = |t: &str, pr: &str| format!("<w:tc><w:tcPr><w:tcW w:w='1000' w:type='dxa'/>{pr}</w:tcPr>{}</w:tc>", p(t));
+        let table = format!(
+            "<w:tbl><w:tblPr><w:tblBorders><w:top w:val='single' w:sz='8'/><w:insideH w:val='single' w:sz='8'/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w='1000'/><w:gridCol w:w='2000'/></w:tblGrid><w:tr>{}{}</w:tr><w:tr>{}{}</w:tr><w:tr><w:trPr><w:trHeight w:val='600'/></w:trPr>{}</w:tr></w:tbl>",
+            cell("a", "<w:vMerge w:val='restart'/>"),
+            cell("b", "<w:shd w:val='clear' w:fill='000000'/>"),
+            cell("", "<w:vMerge/>"),
+            cell("c", ""),
+            cell("wide", "<w:gridSpan w:val='2'/><w:vAlign w:val='bottom'/>")
+        );
+        let d = docx(&format!("{table}{}{PAGE}", p("after")), &[]);
+        let (a, b, c, w, e) = (find(&d, 0, "a"), find(&d, 0, "b"), find(&d, 0, "c"), find(&d, 0, "wide"), find(&d, 0, "after"));
+        assert!((b.0 - a.0 - 50.0).abs() < 0.01 && a.1 == b.1);
+        assert!(c.0 == b.0 && c.1 > b.1 + 9.0);
+        assert!(w.0 == a.0 && w.1 > c.1 + 20.0 && e.1 > w.1);
+        // Automatic colour on black is white.
+        fn color(items: &[Draw], t: &str) -> Option<[u8; 3]> {
+            items.iter().find_map(|d| match d {
+                Draw::Text { frag, .. } if frag.text == t => Some(frag.style.color),
+                Draw::Group { items, .. } => color(items, t),
+                _ => None,
+            })
+        }
+        assert_eq!((color(&d.pages[0].items, "b"), color(&d.pages[0].items, "c")), (Some([255; 3]), Some([0; 3])));
+        // Long tables go over pages, their first row again on each.
+        let rows: String = (0..40).map(|i| format!("<w:tr>{}{}</w:tr>", cell(&format!("r{i}"), ""), cell("x", ""))).collect();
+        let d = docx(&format!("<w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr>{}{}</w:tr>{rows}</w:tbl>{PAGE}", cell("Head", ""), cell("H2", "")), &[]);
+        assert!(d.pages.len() > 2);
+        assert!((0..d.pages.len()).all(|i| d.page_text(i).starts_with("Head")));
+    }
+
+    #[test]
+    fn word_floating_objects() {
+        let shape = "<w:r><w:drawing><wp:anchor behindDoc='0' distL='0' distR='0' distT='0' distB='0'><wp:positionH relativeFrom='page'><wp:posOffset>127000</wp:posOffset></wp:positionH><wp:positionV relativeFrom='page'><wp:align>bottom</wp:align></wp:positionV><wp:extent cx='1270000' cy='254000'/><wp:wrapNone/><a:graphic><a:graphicData><wps:wsp><wps:spPr><a:prstGeom prst='rect'/></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>inside</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr lIns='0' tIns='0'/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>";
+        let d = docx(&format!("<w:p>{shape}<w:r><w:t>text</w:t></w:r></w:p>{PAGE}"), &[]);
+        let (x, y) = find(&d, 0, "inside");
+        assert!(x == 10.0 && y > 185.0 && y < 195.0, "{x} {y}");
+        // Text goes around a square object at the left.
+        let square = shape.replace("wrapNone", "wrapSquare").replace("relativeFrom='page'><wp:posOffset>127000", "relativeFrom='column'><wp:posOffset>0").replace("relativeFrom='page'><wp:align>bottom</wp:align>", "relativeFrom='paragraph'><wp:posOffset>0</wp:posOffset>");
+        let d = docx(&format!("<w:p>{square}<w:r><w:t>text</w:t></w:r></w:p>{}{}{PAGE}", p("more"), p("under")), &[]);
+        assert_eq!((find(&d, 0, "text").0, find(&d, 0, "under").0), (150.0, 50.0));
+    }
+
+    #[test]
+    fn damaged_documents_do_not_panic() {
+        let body = format!("<w:p><w:pPr><w:ind w:left='-99999999'/><w:spacing w:line='1' w:lineRule='exact'/></w:pPr><w:r><w:rPr><w:sz w:val='0'/></w:rPr><w:t>a b c d</w:t><w:tab/><w:t>x</w:t></w:r></w:p><w:tbl><w:tr/><w:tr><w:tc><w:tcPr><w:gridSpan w:val='9'/><w:vMerge/></w:tcPr></w:tc></w:tr></w:tbl>{PAGE}");
+        for n in (0..body.len()).step_by(7).chain([body.len()]) {
+            let d = docx(&body[..n], &[]);
+            assert!(!d.pages.is_empty() && d.pages.len() < 50);
+        }
+    }
+}

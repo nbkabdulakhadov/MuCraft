@@ -1,0 +1,80 @@
+//! Office Open XML packages: parts of a zip archive and the relationships
+//! between them (ECMA-376 part 2).
+
+use super::dom::Dom;
+use crate::formats::zip::{resolve_path, Zip};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+pub struct Package {
+    zip: Zip,
+    /// Entry of every part by its lower-case name.
+    index: HashMap<String, usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Rel {
+    /// The last word of the relationship's type (`image`, `styles`, …).
+    pub kind: String,
+    /// Part name, or the address when `external`.
+    pub target: Arc<str>,
+    pub external: bool,
+}
+
+/// The relationships of one part by id.
+#[derive(Default, Clone, Debug)]
+pub struct Rels(HashMap<String, Rel>);
+
+impl Rels {
+    /// The part an id refers to.
+    pub fn part(&self, id: Option<&str>) -> Option<&Arc<str>> {
+        self.0.get(id?).filter(|r| !r.external).map(|r| &r.target)
+    }
+
+    /// The first part of a kind.
+    pub fn of_kind(&self, kind: &str) -> Option<&Arc<str>> {
+        self.0.values().find(|r| !r.external && r.kind == kind).map(|r| &r.target)
+    }
+
+}
+
+impl Package {
+    pub fn new(zip: Zip) -> Package {
+        let index = zip.entries.iter().enumerate().rev().map(|(i, e)| (e.name.trim_start_matches('/').to_lowercase(), i)).collect();
+        Package { zip, index }
+    }
+
+    pub fn part(&self, name: &str) -> Option<Vec<u8>> {
+        let i = *self.index.get(&name.trim_start_matches('/').to_lowercase())?;
+        self.zip.read(&self.zip.entries[i])
+    }
+
+    pub fn xml(&self, name: &str) -> Option<Dom> {
+        self.part(name).map(Dom::parse)
+    }
+
+    /// The relationships of a part (of the package itself for "").
+    pub fn rels(&self, part: &str) -> Rels {
+        let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
+        let name = if dir.is_empty() { format!("_rels/{file}.rels") } else { format!("{dir}/_rels/{file}.rels") };
+        let Some(d) = self.xml(&name) else { return Rels::default() };
+        let mut m = HashMap::new();
+        for r in d.root().elements().filter(|e| e.name() == "Relationship") {
+            let (Some(id), Some(target)) = (r.attr_text("Id"), r.attr_text("Target")) else { continue };
+            let external = r.attr("TargetMode") == Some("External");
+            let target = if external { target.into_owned() } else { resolve_path(part, &target) };
+            let kind = r.attr("Type").unwrap_or("").rsplit('/').next().unwrap_or("").to_string();
+            m.insert(id.into_owned(), Rel { kind, target: target.into(), external });
+        }
+        Rels(m)
+    }
+
+    /// The part with the document itself, and its root element's name.
+    pub fn main_part(&self) -> Option<Arc<str>> {
+        let r = self.rels("");
+        if let Some(p) = r.of_kind("officeDocument") {
+            return Some(p.clone());
+        }
+        ["word/document.xml", "xl/workbook.xml", "ppt/presentation.xml"].into_iter().find(|n| self.index.contains_key(*n)).map(Arc::from)
+    }
+}

@@ -287,6 +287,29 @@ fn reverse_mac_roman(name: &str) -> Option<u32> {
 }
 
 impl PdfFont {
+    /// A font program used by itself, its glyphs given by index, for
+    /// documents other than PDF.
+    pub fn from_program(program: Option<Arc<FontProgram>>) -> PdfFont {
+        PdfFont {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            name: program.as_ref().and_then(|p| p.family_name()).unwrap_or_default(),
+            kind: FontKind::TrueType,
+            matrix: program.as_ref().map_or(Matrix::scale(0.001, 0.001), |p| p.matrix()),
+            program,
+            embedded: false,
+            wmode: 0,
+            flags: 0,
+            code_to_gid: Vec::new(),
+            widths: Vec::new(),
+            names: Vec::new(),
+            cid: None,
+            to_unicode: None,
+            type3: None,
+            outlines: Mutex::default(),
+            hscale: Vec::new(),
+        }
+    }
+
     pub fn load(doc: &Document, font_obj: &Object) -> Option<Arc<PdfFont>> {
         let o = doc.resolve(font_obj);
         let d = o.as_dict()?;

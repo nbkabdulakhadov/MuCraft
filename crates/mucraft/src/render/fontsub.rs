@@ -70,7 +70,7 @@ fn candidates(k: SubstKey) -> Vec<&'static str> {
     }
 }
 
-fn find_file(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_file(name: &str) -> Option<PathBuf> {
     for d in DIRS {
         let p = Path::new(d).join(name);
         if p.is_file() {
@@ -245,7 +245,7 @@ impl Cjk {
 
 /// Lower-case file name -> path of every font file under the system font
 /// directories (scanned once).
-fn font_index() -> &'static HashMap<String, PathBuf> {
+pub(crate) fn font_index() -> &'static HashMap<String, PathBuf> {
     static I: OnceLock<HashMap<String, PathBuf>> = OnceLock::new();
     I.get_or_init(|| {
         let mut roots: Vec<PathBuf> = ["/usr/share/fonts", "/usr/local/share/fonts", "/Library/Fonts", "/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "C:\\Windows\\Fonts"].iter().map(PathBuf::from).collect();

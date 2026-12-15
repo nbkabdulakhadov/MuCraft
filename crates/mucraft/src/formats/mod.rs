@@ -7,6 +7,7 @@ pub mod css;
 pub mod epub;
 pub mod html;
 pub mod image_doc;
+pub mod office;
 pub mod svg;
 pub mod svg_filter;
 pub mod xml;
@@ -20,6 +21,7 @@ use crate::geom::{IRect, Matrix};
 use crate::pdf::document::Document;
 use crate::raster::path::Path;
 use crate::raster::pixmap::Pixmap;
+use crate::render::cache::DocCaches;
 use crate::render::device::{Device, PaintState};
 use crate::render::draw::DrawDevice;
 use crate::render::font::FontProgram;
@@ -37,6 +39,10 @@ pub trait PagedDocument: Send + Sync {
     fn run_page(&self, page: usize, dev: &mut dyn Device, ctm: &Matrix);
     fn page_text(&self, _page: usize) -> String {
         String::new()
+    }
+    /// Caches that rendering its pages may share.
+    fn caches(&self) -> Option<&DocCaches> {
+        None
     }
 }
 
@@ -74,6 +80,9 @@ impl AnyDocument {
             }
             if z.find("FixedDocumentSequence.fdseq").is_some() || z.entries.iter().any(|e| e.name.ends_with(".fdseq") || e.name.ends_with(".fpage")) {
                 return Ok(AnyDocument::Other(xps::XpsDocument::open(z)?));
+            }
+            if office::is_office(&z) {
+                return Ok(AnyDocument::Other(office::open(z)?));
             }
             // A zipped FictionBook (.fb2.zip).
             if let Some(e) = z.entries.iter().find(|e| e.name.to_ascii_lowercase().ends_with(".fb2")) {
@@ -138,7 +147,7 @@ impl AnyDocument {
                 let z = opts.zoom;
                 let ir = IRect::new(0, 0, (w * z).ceil().max(1.0) as i32, (h * z).ceil().max(1.0) as i32);
                 let pix = if opts.alpha { Pixmap::filled_in(buf, ir, 4, true, 0) } else { Pixmap::filled_in(buf, ir, 3, false, 255) };
-                let mut dev = DrawDevice::new(pix, None);
+                let mut dev = DrawDevice::new(pix, d.caches());
                 d.run_page(i, &mut dev, &Matrix::scale(z, z));
                 Ok(dev.finish())
             }

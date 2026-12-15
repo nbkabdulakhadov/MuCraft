@@ -123,7 +123,7 @@ fn parse_transform(s: &str) -> Matrix {
     m
 }
 
-fn named_color(n: &str) -> Option<[u8; 3]> {
+pub(crate) fn named_color(n: &str) -> Option<[u8; 3]> {
     Some(match n {
         "black" => [0, 0, 0],
         "white" => [255, 255, 255],

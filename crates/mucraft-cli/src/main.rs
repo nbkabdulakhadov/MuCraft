@@ -174,8 +174,10 @@ fn other_info(file: &str, d: &mucraft::AnyDocument) {
 fn other_draw(a: &Args, d: &mucraft::AnyDocument, fmt: &str) {
     let pages = parse_pages(a.pages.as_deref(), d.page_count());
     if fmt == "txt" || fmt == "text" {
-        for &p in &pages {
-            print!("{}\u{c}", d.text(p));
+        let out: String = pages.iter().map(|&p| d.text(p) + "\u{c}").collect();
+        match &a.out {
+            Some(o) => std::fs::write(o, out).unwrap_or_else(|e| eprintln!("error: {e}")),
+            None => print!("{out}"),
         }
         return;
     }
