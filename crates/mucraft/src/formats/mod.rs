@@ -146,6 +146,9 @@ impl AnyDocument {
         if text_head.contains("<svg") || ext == "svg" {
             return Ok(AnyDocument::Other(svg::SvgDocument::parse(&shared)?));
         }
+        if let Some(d) = office::open_old(&shared, ext) {
+            return d.map(AnyDocument::Other);
+        }
         if let Some(d) = office::open_drawing(&shared, ext) {
             return Ok(AnyDocument::Other(d));
         }

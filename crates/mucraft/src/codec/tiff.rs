@@ -163,6 +163,14 @@ pub fn decode_page(d: &[u8], ifd: usize) -> Option<TiffImage> {
     let comp = one(259, 1);
     let photo = one(262, 1);
     let spp = one(277, 1).clamp(1, 8);
+    let least = match photo {
+        2 | 6 => 3,
+        5 => 4,
+        _ => 1,
+    };
+    if !matches!(bps, 1 | 2 | 4 | 8 | 16) || spp < least {
+        return None;
+    }
     let planes = if one(284, 1) == 2 && spp > 1 { spp as usize } else { 1 };
     if planes > 1 && !matches!(bps, 8 | 16) {
         return None;
@@ -362,6 +370,7 @@ pub fn decode_page(d: &[u8], ifd: usize) -> Option<TiffImage> {
                     let rgb = crate::render::colorspace::cmyk8_to_rgb8(to8(sample(0)), to8(sample(1)), to8(sample(2)), to8(sample(3)));
                     out[o..o + 3].copy_from_slice(&rgb);
                 }
+                _ if out_color == 1 => out[o] = to8(sample(0)),
                 _ => {
                     for k in 0..3 {
                         out[o + k] = to8(sample(k));

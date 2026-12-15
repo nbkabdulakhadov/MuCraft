@@ -64,6 +64,13 @@ pub(super) struct Base<'a> {
     pub(super) back: Option<[u8; 3]>,
 }
 
+/// Opens a document that was made from another format.
+pub fn open_made(package: Package, kind: &'static str) -> Result<OfficeDocument> {
+    let mut d = open(package, "word/document.xml")?;
+    d.kind = kind;
+    Ok(d)
+}
+
 pub fn open(package: Package, main: &str) -> Result<OfficeDocument> {
     let dom = package.xml(main).ok_or_else(|| Error::Syntax("no document part".into()))?;
     let body = dom.root().child("body").ok_or_else(|| Error::Syntax("no document body".into()))?;
@@ -544,7 +551,7 @@ struct Runs {
 }
 
 /// The address in the code of a HYPERLINK field.
-fn link_in(code: &str) -> Option<Arc<str>> {
+pub(super) fn link_in(code: &str) -> Option<Arc<str>> {
     let rest = code.trim_start();
     let rest = rest.get(..9).filter(|w| w.eq_ignore_ascii_case("HYPERLINK")).map(|_| &rest[9..])?;
     let (mut url, mut place) = (String::new(), None);

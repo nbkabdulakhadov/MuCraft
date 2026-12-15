@@ -83,6 +83,13 @@ fn main() {
         for _ in 0..n {
             if d.len() < 20 { break; }
             let p = (rnd() as usize) % d.len();
+            // Binary formats are better off with odd numbers in place.
+            if d[..4].iter().any(|b| !(9..127).contains(b)) && rnd() % 8 != 0 {
+                let v = [0u32, 1, 0xFF, 0x7FFF, 0x8000, 0xFFFF, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, rnd() as u32][(rnd() % 10) as usize].to_le_bytes();
+                let n = [1, 2, 4][(rnd() % 3) as usize].min(d.len() - p);
+                d[p..p + n].copy_from_slice(&v[..n]);
+                continue;
+            }
             match rnd() % 4 {
                 0 => d[p] = rnd() as u8,
                 1 => { let e = (p + (rnd() % 64) as usize).min(d.len()); d.drain(p..e); }
@@ -99,6 +106,7 @@ fn main() {
                     for i in 0..doc.page_count().min(2) {
                         let _ = doc.render(i, &mucraft::RenderOptions { zoom: 0.3, ..Default::default() });
                         let _ = doc.text(i);
+                        let _ = mucraft::output::write_pdf(&doc, &[i], &mut std::io::sink());
                     }
                 }
                 if t.elapsed().as_secs() > 4 {

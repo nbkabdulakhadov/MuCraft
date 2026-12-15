@@ -3,11 +3,15 @@
 
 mod bidi;
 mod body;
+mod cfb;
 mod chart;
+mod doc;
+mod doc6;
 mod docx;
 mod dom;
 mod draw;
 mod drawing;
+mod escher;
 mod flow;
 mod fonts;
 mod formula;
@@ -17,10 +21,12 @@ mod numfmt;
 mod package;
 mod preset;
 mod props;
+mod rtf;
 mod slides;
 mod table;
 mod text;
 mod vector;
+mod word;
 mod xlsx;
 
 use super::zip::Zip;
@@ -40,6 +46,26 @@ pub fn is_office(z: &Zip) -> bool {
 /// Opens a drawing (a metafile or the like) by its contents.
 pub fn open_drawing(d: &[u8], ext: &str) -> Option<Box<dyn PagedDocument>> {
     Some(Box::new(vector::open(d, ext)?))
+}
+
+/// Opens an older document that is not a zip archive by its contents;
+/// `None` when it is of no known kind.
+pub fn open_old(d: &[u8], _ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
+    let word = |p, kind| Some(docx::open_made(p, kind).map(|d| Box::new(d) as Box<dyn PagedDocument>));
+    if rtf::is_rtf(d) {
+        return word(rtf::read(d), "RTF");
+    }
+    if cfb::is_cfb(d) {
+        let c = cfb::Cfb::open(d)?;
+        if c.has("WordDocument") {
+            return match doc::read(&c) {
+                Ok(p) => word(p, "DOC"),
+                Err(e) => Some(Err(e)),
+            };
+        }
+        return None;
+    }
+    None
 }
 
 pub fn open(z: Zip) -> Result<Box<dyn PagedDocument>> {
