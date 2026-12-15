@@ -9,12 +9,22 @@ use std::ops::Range;
 const EEXEC_R: u16 = 55665;
 const CHARSTRING_R: u16 = 4330;
 
+const C1: u16 = 52845;
+const C2: u16 = 22719;
+
+/// Deciphers `data` and leaves the first `skip` bytes out.
 fn decrypt(data: &[u8], r: u16, skip: usize) -> Vec<u8> {
     let mut r = r;
-    let mut out = Vec::with_capacity(data.len());
-    for &c in data {
-        out.push(c ^ (r >> 8) as u8);
-        r = (c as u16).wrapping_add(r).wrapping_mul(52845).wrapping_add(22719);
+    let mut out = vec![0; data.len()];
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    {
+        done = data.len() & !7;
+        r = decrypt8(&data[..done], r, &mut out[..done]);
+    }
+    for (o, &c) in out[done..].iter_mut().zip(&data[done..]) {
+        *o = c ^ (r >> 8) as u8;
+        r = (c as u16).wrapping_add(r).wrapping_mul(C1).wrapping_add(C2);
     }
     if skip <= out.len() {
         out.drain(..skip);
@@ -22,6 +32,58 @@ fn decrypt(data: &[u8], r: u16, skip: usize) -> Vec<u8> {
         out.clear();
     }
     out
+}
+
+/// Deciphers eight bytes at a time and returns the key after them.
+///
+/// The key is a linear recurrence, r′ = (c + r) · C1 + C2, so the eight keys
+/// that follow a key are sums of powers of C1 times it and the bytes between,
+/// which three steps of a running sum make.
+#[cfg(target_arch = "x86_64")]
+fn decrypt8(data: &[u8], r: u16, out: &mut [u8]) -> u16 {
+    use std::arch::x86_64::*;
+    const POWER: [u16; 9] = {
+        let mut p = [1u16; 9];
+        let mut i = 1;
+        while i < 9 {
+            p[i] = p[i - 1].wrapping_mul(C1);
+            i += 1;
+        }
+        p
+    };
+    // What C2 has added to after each step.
+    const ADDED: [u16; 8] = {
+        let mut a = [C2; 8];
+        let mut i = 1;
+        while i < 8 {
+            a[i] = a[i - 1].wrapping_mul(C1).wrapping_add(C2);
+            i += 1;
+        }
+        a
+    };
+    let mut r = r;
+    // SAFETY: SSE2 is part of x86-64; the chunks have eight bytes.
+    unsafe {
+        let p = |k: usize| _mm_set1_epi16(POWER[k] as i16);
+        let (p1, p2, p4) = (p(1), p(2), p(4));
+        let powers = _mm_loadu_si128(POWER[1..].as_ptr() as *const __m128i);
+        let added = _mm_loadu_si128(ADDED.as_ptr() as *const __m128i);
+        for (c, o) in data.chunks_exact(8).zip(out.chunks_exact_mut(8)) {
+            let c = _mm_loadl_epi64(c.as_ptr() as *const __m128i);
+            let w = _mm_unpacklo_epi8(c, _mm_setzero_si128());
+            let v = _mm_add_epi16(w, _mm_mullo_epi16(_mm_slli_si128::<2>(w), p1));
+            let v = _mm_add_epi16(v, _mm_mullo_epi16(_mm_slli_si128::<4>(v), p2));
+            let v = _mm_add_epi16(v, _mm_mullo_epi16(_mm_slli_si128::<8>(v), p4));
+            // The keys after each of the bytes.
+            let first = _mm_mullo_epi16(_mm_set1_epi16(r as i16), powers);
+            let keys = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(v, p1), added), first);
+            let used = _mm_insert_epi16::<0>(_mm_slli_si128::<2>(keys), r as i32);
+            let k = _mm_srli_epi16::<8>(used);
+            _mm_storel_epi64(o.as_mut_ptr() as *mut __m128i, _mm_xor_si128(c, _mm_packus_epi16(k, k)));
+            r = _mm_extract_epi16::<7>(keys) as u16;
+        }
+    }
+    r
 }
 
 fn is_ws(c: u8) -> bool {
@@ -841,6 +903,21 @@ impl<'a, 's> T1<'a, 's> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decrypts_as_byte_by_byte() {
+        for n in [0, 1, 7, 8, 9, 16, 300, 1001] {
+            let data: Vec<u8> = (0..n as u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+            let mut r = EEXEC_R;
+            let mut want = Vec::new();
+            for &c in &data {
+                want.push(c ^ (r >> 8) as u8);
+                r = (c as u16).wrapping_add(r).wrapping_mul(52845).wrapping_add(22719);
+            }
+            assert_eq!(decrypt(&data, EEXEC_R, 0), want);
+            assert_eq!(decrypt(&data, EEXEC_R, 4), want.get(4..).unwrap_or(&[]));
+        }
+    }
     use crate::font::outline::RecordingSink;
 
     fn afm_widths(path: &str) -> std::collections::HashMap<String, f32> {

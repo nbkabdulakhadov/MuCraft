@@ -238,7 +238,13 @@ fn by_name() -> &'static HashMap<String, Vec<(PathBuf, u32, bool, bool)>> {
 fn read_names(p: &Path, index: u32) -> Option<(String, bool, bool, bool)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(p).ok()?;
+    // Most of what is asked for is at the start of the file.
+    let mut start = [0; 4096];
+    let have = f.read(&mut start).ok()?;
     let mut read = |at: u64, n: usize| -> Option<Vec<u8>> {
+        if let Some(b) = start[..have].get(at as usize..(at as usize).saturating_add(n)) {
+            return Some(b.to_vec());
+        }
         let mut b = vec![0; n];
         f.seek(SeekFrom::Start(at)).ok()?;
         f.read_exact(&mut b).ok()?;
