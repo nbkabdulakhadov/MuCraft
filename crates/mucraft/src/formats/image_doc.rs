@@ -191,6 +191,13 @@ pub fn placement(d: &[u8], ifd: Option<usize>) -> Placement {
     Placement { turn, dpi: dpi.filter(|d| sound(d.0) && sound(d.1)).unwrap_or((96.0, 96.0)) }
 }
 
+/// The size of an image file in points, at its own resolution.
+pub fn natural_size(d: &[u8]) -> Option<(f32, f32)> {
+    let (w, h) = quick_size(d).or_else(|| decode_image_file(d).map(|i| (i.w, i.h)))?;
+    let p = placement(d, None);
+    Some((w as f32 * 72.0 / p.dpi.0, h as f32 * 72.0 / p.dpi.1)).filter(|s| s.0 > 0.0 && s.1 > 0.0)
+}
+
 /// An image of a document, decoded when it is needed.
 enum Source {
     /// A file and, in TIFF files, the place of the page.

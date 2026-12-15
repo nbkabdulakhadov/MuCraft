@@ -213,7 +213,33 @@ impl<'a> Iterator for Children<'a> {
     }
 }
 
+/// What an element holds: text or another element.
+pub enum Child<'a> {
+    Text(Cow<'a, str>),
+    Element(El<'a>),
+}
+
 impl<'a> El<'a> {
+    /// Text and elements in their order.
+    pub fn nodes(&self) -> impl Iterator<Item = Child<'a>> {
+        let dom = self.dom;
+        let mut next = if self.node().text { NONE } else { self.node().first };
+        std::iter::from_fn(move || {
+            if next == NONE {
+                return None;
+            }
+            let id = next;
+            let n = &dom.nodes[id as usize];
+            next = n.next;
+            let t = &dom.src[n.start as usize..(n.start + n.len) as usize];
+            Some(match (n.text, n.attrs) {
+                (false, _) => Child::Element(El { dom, id }),
+                (true, 1) => Child::Text(Cow::Borrowed(t)),
+                (true, _) => Child::Text(unescape(t)),
+            })
+        })
+    }
+
     fn node(&self) -> &'a Node {
         &self.dom.nodes[self.id as usize]
     }
@@ -264,6 +290,15 @@ impl<'a> El<'a> {
             .iter()
             .find(|a| a.prefix > 0 && self.slice(a.name + a.prefix as u32, (a.name_len - a.prefix) as u32) == name)
             .map(|a| self.slice(a.value, a.value_len))
+    }
+
+    /// The attributes with this local name: their prefixes and values.
+    pub fn attrs_named<'n>(&self, name: &'n str) -> impl Iterator<Item = (&'a str, &'a str)> + 'n
+    where
+        'a: 'n,
+    {
+        let e = *self;
+        self.attrs().iter().filter(move |a| e.slice(a.name + a.prefix as u32, (a.name_len - a.prefix) as u32) == name).map(move |a| (e.slice(a.name, a.prefix.saturating_sub(1) as u32), e.slice(a.value, a.value_len)))
     }
 
     pub fn num<T: std::str::FromStr>(&self, name: &str) -> Option<T> {

@@ -1,0 +1,1145 @@
+//! Frames, pictures and drawn shapes, as DrawingML.
+
+use super::super::dom::El;
+use super::super::word::{emu, hex};
+use super::inline::is_shape;
+use super::{attr_in, color, get2, inner, len, percent, prop, Chain, Odf, Scope};
+use crate::geom::Matrix;
+use crate::raster::path::{Path, Verb};
+use std::collections::HashMap;
+use std::fmt::Write;
+use std::rc::Rc;
+
+/// What draws shapes: it knows pictures by relationships, and text in the
+/// markup of its kind of document.
+pub trait Target<'a> {
+    /// Whether shapes are those of WordprocessingML.
+    fn word(&self) -> bool;
+    /// Adds a picture; the same one has the same key.
+    fn image(&mut self, key: &str, data: &mut dyn FnMut() -> Option<Vec<u8>>) -> Option<String>;
+    fn chart(&mut self, xml: String) -> String;
+    /// The elements with the text of a shape, with its body properties.
+    fn text(&mut self, e: El<'a>, style: &Style<'a>) -> String;
+    /// A table in a frame of this size.
+    fn table(&mut self, _e: El<'a>, _place: [f32; 4]) -> String {
+        String::new()
+    }
+    /// The relationship of a link.
+    fn link(&mut self, _to: &str) -> Option<String> {
+        None
+    }
+}
+
+/// The styles of a shape.
+pub struct Style<'a> {
+    pub scope: Scope,
+    pub chain: Chain<'a>,
+    /// Style of the paragraphs in it.
+    pub text: Option<&'a str>,
+    /// What it stands in for on a slide ("title", "outline", …).
+    pub class: &'a str,
+}
+
+impl<'a> Style<'a> {
+    pub fn of(o: &Odf<'a>, scope: Scope, e: El<'a>) -> Style<'a> {
+        let (mut family, mut name) = ("graphic", "");
+        // Shapes of presentations name a style of one of two kinds.
+        if let Some(n) = e.attrs_named("style-name").find_map(|(p, v)| (p == "presentation").then_some(v)) {
+            (family, name) = ("presentation", n);
+        } else if let Some(n) = e.attrs_named("style-name").find_map(|(p, v)| (p != "text").then_some(v)) {
+            name = n;
+        }
+        let mut chain = o.chain(scope, family, name);
+        if chain.len() <= 1 && !name.is_empty() && o.style(scope, family, name).is_none() {
+            // Old files name the family in another way.
+            chain = o.chain(scope, "graphics", name);
+        }
+        Style { scope, chain, text: e.attr("text-style-name"), class: e.attr("class").unwrap_or("") }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&'a str> {
+        prop(&self.chain, "graphic-properties", name)
+    }
+
+    pub fn size(&self, name: &str) -> Option<f32> {
+        self.get(name).and_then(len)
+    }
+}
+
+/// Where a shape is: its box before it is turned, the turn (clockwise, in
+/// degrees) and whether it is mirrored.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Place {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub turn: f32,
+    pub flip: (bool, bool),
+}
+
+impl Place {
+    /// The box around the turned shape.
+    pub fn bounds(&self) -> [f32; 4] {
+        let (s, c) = self.turn.to_radians().sin_cos();
+        let (w, h) = ((self.w * c).abs() + (self.h * s).abs(), (self.w * s).abs() + (self.h * c).abs());
+        let (cx, cy) = (self.x + self.w / 2.0, self.y + self.h / 2.0);
+        [cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0]
+    }
+
+    fn write(&self, s: &mut String, group: bool) {
+        let _ = write!(s, "<xfrm rot=\"{}\"", (self.turn * 60_000.0) as i64);
+        if self.flip.0 {
+            s.push_str(" flipH=\"1\"");
+        }
+        if self.flip.1 {
+            s.push_str(" flipV=\"1\"");
+        }
+        let b = [emu(self.x), emu(self.y), emu(self.w), emu(self.h)];
+        let _ = write!(s, "><off x=\"{}\" y=\"{}\"/><ext cx=\"{}\" cy=\"{}\"/>", b[0], b[1], b[2], b[3]);
+        if group {
+            let _ = write!(s, "<chOff x=\"{}\" y=\"{}\"/><chExt cx=\"{}\" cy=\"{}\"/>", b[0], b[1], b[2], b[3]);
+        }
+        s.push_str("</xfrm>");
+    }
+}
+
+fn size(e: El, n: &str) -> Option<f32> {
+    e.attr(n).and_then(len).map(|v| v.clamp(-20_000.0, 20_000.0))
+}
+
+/// Where a shape says that it is.
+pub fn place(e: El) -> Place {
+    let mut p = Place::default();
+    match e.name() {
+        "line" | "connector" | "measure" => {
+            let v = |n: &str| size(e, n).unwrap_or(0.0);
+            let (a, b) = ((v("x1"), v("y1")), (v("x2"), v("y2")));
+            p = Place { x: a.0.min(b.0), y: a.1.min(b.1), w: (a.0 - b.0).abs(), h: (a.1 - b.1).abs(), turn: 0.0, flip: (b.0 < a.0, b.1 < a.1) };
+        }
+        "g" => {
+            let mut all: Option<[f32; 4]> = None;
+            for c in e.elements().filter(|c| is_shape(c.name())) {
+                let b = place(c).bounds();
+                all = Some(all.map_or(b, |a| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]));
+            }
+            let b = all.unwrap_or_default();
+            return Place { x: b[0], y: b[1], w: b[2] - b[0], h: b[3] - b[1], ..p };
+        }
+        _ => {
+            let v = |n: &str| size(e, n);
+            let r = v("r");
+            p.w = v("width").or(r.map(|r| 2.0 * r)).or_else(|| e.elements().find_map(|c| size(c, "min-width"))).unwrap_or(0.0);
+            p.h = v("height").or(r.map(|r| 2.0 * r)).or_else(|| e.elements().find_map(|c| size(c, "min-height"))).unwrap_or(0.0);
+            p.x = v("x").or_else(|| Some(v("cx")? - p.w / 2.0)).unwrap_or(0.0);
+            p.y = v("y").or_else(|| Some(v("cy")? - p.h / 2.0)).unwrap_or(0.0);
+        }
+    }
+    if let Some(t) = e.attr("transform") {
+        let m = transform(t);
+        let o = m.transform_xy(p.x, p.y);
+        let (a, b) = (m.transform_xy(p.x + p.w, p.y), m.transform_xy(p.x, p.y + p.h));
+        let (u, v) = ((a.0 - o.0, a.1 - o.1), (b.0 - o.0, b.1 - o.1));
+        // A box without a side keeps the direction of the other.
+        let k = (m.a.hypot(m.b), m.c.hypot(m.d));
+        let turn = m.b.atan2(m.a).to_degrees();
+        let (w, h) = (p.w * k.0, p.h * k.1);
+        let (cx, cy) = (o.0 + (u.0 + v.0) / 2.0, o.1 + (u.1 + v.1) / 2.0);
+        p = Place { x: cx - w / 2.0, y: cy - h / 2.0, w, h, turn, flip: (p.flip.0, p.flip.1 ^ (m.a * m.d - m.b * m.c < 0.0)) };
+    }
+    p
+}
+
+/// The matrix of `draw:transform`: each step works on what the ones before
+/// it made.
+fn transform(t: &str) -> Matrix {
+    let mut m = Matrix::scale(1.0, 1.0);
+    for step in t.split(')') {
+        let Some((name, args)) = step.split_once('(') else { continue };
+        let args: Vec<&str> = args.split([' ', ',']).filter(|a| !a.is_empty()).collect();
+        let num = |i: usize| args.get(i).and_then(|a| a.trim_end_matches("deg").parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0);
+        let dist = |i: usize| args.get(i).and_then(|a| len(a)).unwrap_or(0.0);
+        let step = match name.trim() {
+            // Against the clock.
+            "rotate" => {
+                let (s, c) = num(0).sin_cos();
+                Matrix::new(c, -s, s, c, 0.0, 0.0)
+            }
+            "translate" => Matrix::translate(dist(0), dist(1)),
+            "scale" => Matrix::scale(num(0), if args.len() > 1 { num(1) } else { num(0) }),
+            "skewX" => Matrix::new(1.0, 0.0, num(0).tan(), 1.0, 0.0, 0.0),
+            "skewY" => Matrix::new(1.0, num(0).tan(), 0.0, 1.0, 0.0, 0.0),
+            "matrix" => Matrix::new(num(0), num(1), num(2), num(3), dist(4), dist(5)),
+            _ => continue,
+        };
+        m = m.concat(&step);
+    }
+    m
+}
+
+/// Draws a shape, with its place measured from `origin`.
+pub fn draw<'a>(o: &Odf<'a>, scope: Scope, e: El<'a>, origin: (f32, f32), t: &mut dyn Target<'a>, depth: u8, out: &mut String) {
+    let mut p = place(e);
+    (p.x, p.y) = (p.x - origin.0, p.y - origin.1);
+    draw_at(o, scope, e, p, t, depth, out)
+}
+
+pub fn draw_at<'a>(o: &Odf<'a>, scope: Scope, e: El<'a>, p: Place, t: &mut dyn Target<'a>, depth: u8, out: &mut String) {
+    if depth > 30 || e.attr("display").is_some_and(|d| matches!(d, "none" | "screen")) {
+        return;
+    }
+    let link = |t: &mut dyn Target<'a>, x: El<'a>| x.attr_text("href").filter(|h| !h.is_empty()).and_then(|h| t.link(&h));
+    match e.name() {
+        "g" => {
+            let q = place(e);
+            let origin = (q.x - p.x, q.y - p.y);
+            let (tag, inner_tag) = if t.word() { ("wgp", "grpSp") } else { ("grpSp", "grpSp") };
+            let tag = if depth > 0 { inner_tag } else { tag };
+            let _ = write!(out, "<{tag}><grpSpPr>");
+            p.write(out, true);
+            out.push_str("</grpSpPr>");
+            for c in e.elements().filter(|c| is_shape(c.name())) {
+                draw(o, scope, c, origin, t, depth + 1, out);
+            }
+            let _ = write!(out, "</{tag}>");
+        }
+        // Links around shapes.
+        "a" => {
+            for c in e.elements().filter(|c| is_shape(c.name())) {
+                draw_at(o, scope, c, p, t, depth + 1, out);
+            }
+        }
+        "frame" => frame(o, scope, e, p, t, depth, out),
+        "control" | "scene" => {}
+        _ => {
+            let style = Style::of(o, scope, e);
+            let tag = if t.word() { "wsp" } else { "sp" };
+            let _ = write!(out, "<{tag}>");
+            if !t.word() {
+                if let Some(l) = e.elements().find(|c| c.name() == "event-listeners").and_then(|l| l.elements().next()).and_then(|l| link(t, l)) {
+                    let _ = write!(out, "<nvSpPr><cNvPr><hlinkClick r:id=\"{l}\"/></cNvPr></nvSpPr>");
+                }
+            }
+            out.push_str("<spPr>");
+            let mut p = p;
+            let mut g = String::new();
+            let closed = geometry(e, &mut p, &mut g);
+            p.write(out, false);
+            out.push_str(&g);
+            paint(o, &style.chain, "graphic-properties", closed, true, t, out);
+            out.push_str("</spPr>");
+            let text = t.text(e, &style);
+            out.push_str(&text);
+            let _ = write!(out, "</{tag}>");
+        }
+    }
+}
+
+/// What a frame shows: the first of its contents that is understood.
+fn frame<'a>(o: &Odf<'a>, scope: Scope, e: El<'a>, p: Place, t: &mut dyn Target<'a>, depth: u8, out: &mut String) {
+    let style = Style::of(o, scope, e);
+    for c in e.elements() {
+        match c.name() {
+            "text-box" => {
+                let tag = if t.word() { "wsp" } else { "sp" };
+                let _ = write!(out, "<{tag}>");
+                if style.class == "title" && !t.word() {
+                    out.push_str("<nvSpPr><cNvPr/><nvPr><ph type=\"title\"/></nvPr></nvSpPr>");
+                }
+                out.push_str("<spPr>");
+                p.write(out, false);
+                match c.attr("corner-radius").and_then(len).filter(|r| *r > 0.0) {
+                    Some(r) => drop(write!(out, "<prstGeom prst=\"roundRect\"><avLst><gd name=\"adj\" fmla=\"val {}\"/></avLst></prstGeom>", (r / p.w.min(p.h).max(0.1) * 100_000.0) as i64)),
+                    None => out.push_str("<prstGeom prst=\"rect\"/>"),
+                }
+                paint(o, &style.chain, "graphic-properties", true, false, t, out);
+                out.push_str("</spPr>");
+                let text = t.text(c, &style);
+                out.push_str(&text);
+                let _ = write!(out, "</{tag}>");
+                return;
+            }
+            "table" => {
+                let x = t.table(c, [p.x, p.y, p.w, p.h]);
+                if !x.is_empty() {
+                    out.push_str(&x);
+                    return;
+                }
+            }
+            "object" if !has_picture(o, e) => {
+                if let Some(x) = chart_of(o, c, p) {
+                    let id = t.chart(x);
+                    let _ = write!(out, "<graphicFrame>");
+                    p.write(out, false);
+                    let _ = write!(out, "<graphic><graphicData><chart r:id=\"{id}\"/></graphicData></graphic></graphicFrame>");
+                    return;
+                }
+            }
+            "image" => {
+                if let Some(x) = picture(o, c, &style, p, t) {
+                    out.push_str(&x);
+                    return;
+                }
+            }
+            "g" => return draw_at(o, scope, c, p, t, depth + 1, out),
+            _ => {}
+        }
+    }
+}
+
+/// Whether a frame has a picture that can be shown.
+fn has_picture(o: &Odf, e: El) -> bool {
+    e.elements().filter(|c| c.name() == "image").any(|c| c.child("binary-data").is_some() || c.attr("href").is_some_and(|h| o.files.get(h).is_some()))
+}
+
+/// The chart in an object.
+fn chart_of(o: &Odf, e: El, p: Place) -> Option<String> {
+    if let Some(d) = e.elements().next() {
+        return super::chart::read(o, d, None, (p.w, p.h));
+    }
+    let href = e.attr("href")?.trim_end_matches('/');
+    let part = |n: &str| o.files.get(&format!("{href}/{n}")).map(super::super::dom::Dom::parse);
+    let (content, styles) = (part("content.xml")?, part("styles.xml"));
+    super::chart::read(o, content.root(), styles.as_ref(), (p.w, p.h))
+}
+
+/// The bytes of a picture: a file of the document, or what stands here.
+pub fn picture_data(o: &Odf, e: El) -> Option<Vec<u8>> {
+    if let Some(b) = e.child("binary-data") {
+        return Some(crate::util::base64_decode(&b.text())).filter(|d| !d.is_empty());
+    }
+    let href = e.attr_text("href")?;
+    if let Some((_, b)) = href.strip_prefix("data:").and_then(|d| d.split_once("base64,")) {
+        return Some(crate::util::base64_decode(b));
+    }
+    o.files.get(&href)
+}
+
+fn picture<'a>(o: &Odf<'a>, e: El<'a>, style: &Style<'a>, p: Place, t: &mut dyn Target<'a>) -> Option<String> {
+    let key = match e.attr("href") {
+        Some(h) if !h.starts_with("data:") => h.to_string(),
+        _ => format!("{}-{}", style.scope, e.key()),
+    };
+    let mut data = None;
+    let crop = style.get("clip").filter(|c| *c != "auto" && !c.contains("0cm, 0cm, 0cm, 0cm"));
+    if crop.is_some() {
+        data = picture_data(o, e);
+    }
+    // What is cut off, measured on the picture in its own size.
+    let cut = crop.and_then(|c| {
+        let v: Vec<f32> = c.trim_start_matches("rect(").trim_end_matches(')').split([',', ' ']).filter(|v| !v.is_empty()).map(|v| len(v).unwrap_or(0.0)).collect();
+        let (w, h) = crate::formats::image_doc::natural_size(data.as_deref()?)?;
+        let [top, right, bottom, left] = v.try_into().ok()?;
+        let c = [left / w, top / h, right / w, bottom / h];
+        (c[0] + c[2] < 0.99 && c[1] + c[3] < 0.99).then_some(c)
+    });
+    let id = t.image(&key, &mut || data.take().or_else(|| picture_data(o, e)))?;
+    let mut s = format!("<pic><blipFill><blip r:embed=\"{id}\">");
+    let clear = style.get("image-opacity").and_then(percent).or_else(|| style.get("transparency").and_then(percent).map(|v| 1.0 - v)).unwrap_or(1.0);
+    let clear = if style.get("color-mode") == Some("watermark") { clear * 0.35 } else { clear };
+    if clear < 1.0 {
+        let _ = write!(s, "<alphaModFix amt=\"{}\"/>", (clear.max(0.0) * 100_000.0) as i64);
+    }
+    s.push_str("</blip>");
+    if let Some(c) = cut {
+        let c = c.map(|c| (c * 100_000.0) as i64);
+        let _ = write!(s, "<srcRect l=\"{}\" t=\"{}\" r=\"{}\" b=\"{}\"/>", c[0], c[1], c[2], c[3]);
+    }
+    s.push_str("<stretch/></blipFill><spPr>");
+    let mut p = p;
+    if style.get("mirror").is_some_and(|m| m.contains("horizontal")) {
+        p.flip.0 = !p.flip.0;
+    }
+    if style.get("mirror").is_some_and(|m| m.contains("vertical")) {
+        p.flip.1 = !p.flip.1;
+    }
+    p.write(&mut s, false);
+    s.push_str("<prstGeom prst=\"rect\"/>");
+    paint(o, &style.chain, "graphic-properties", false, false, t, &mut s);
+    s.push_str("</spPr></pic>");
+    Some(s)
+}
+
+/// Writes the outline of a shape; returns whether it has an inside.
+fn geometry(e: El, p: &mut Place, s: &mut String) -> bool {
+    match e.name() {
+        "rect" | "caption" => {
+            let r = size(e, "corner-radius").or(size(e, "rx")).unwrap_or(0.0);
+            if e.name() == "caption" {
+                // The box with a line to what it is about.
+                let (x, y) = (size(e, "caption-point-x").unwrap_or(0.0), size(e, "caption-point-y").unwrap_or(0.0));
+                let mut path = Path::new();
+                path.rect(0.0, 0.0, p.w, p.h);
+                custom(s, &[(&path, true, true)], p.w, p.h, None);
+                let (cx, cy) = (x.clamp(0.0, p.w), y.clamp(0.0, p.h));
+                let mut line = Path::new();
+                line.move_to(cx, cy);
+                line.line_to(x, y);
+                let at = s.rfind("</pathLst>").unwrap_or(s.len());
+                let mut more = String::new();
+                path_xml(&mut more, &line, p.w, p.h, false, true);
+                s.insert_str(at, &more);
+            } else if r > 0.0 {
+                let _ = write!(s, "<prstGeom prst=\"roundRect\"><avLst><gd name=\"adj\" fmla=\"val {}\"/></avLst></prstGeom>", (r / p.w.min(p.h).max(0.1) * 100_000.0).min(50_000.0) as i64);
+            } else {
+                s.push_str("<prstGeom prst=\"rect\"/>");
+            }
+            true
+        }
+        "circle" | "ellipse" => {
+            let kind = e.attr("kind").unwrap_or("full");
+            if kind == "full" {
+                s.push_str("<prstGeom prst=\"ellipse\"/>");
+                return true;
+            }
+            let angle = |n: &str| e.attr(n).and_then(|v| v.trim_end_matches("deg").parse::<f32>().ok()).unwrap_or(0.0);
+            let (a, b) = (angle("start-angle"), angle("end-angle"));
+            let sweep = (b - a).rem_euclid(360.0);
+            let sweep = if sweep == 0.0 { 360.0 } else { sweep };
+            let mut path = Path::new();
+            let c = [p.w / 2.0, p.h / 2.0, p.w / 2.0, p.h / 2.0];
+            super::super::vector::arc(&mut path, c, -a.to_radians(), -sweep.to_radians(), match kind {
+                "section" => 2,
+                "cut" => 1,
+                _ => 0,
+            });
+            custom(s, &[(&path, kind != "arc", true)], p.w, p.h, None);
+            kind != "arc"
+        }
+        "line" | "measure" => {
+            s.push_str("<prstGeom prst=\"line\"/>");
+            false
+        }
+        "connector" => {
+            match e.attr("d").map(crate::formats::svg::parse_path).filter(|d| !d.is_empty()) {
+                Some(d) => {
+                    // The path is in hundredths of a millimetre, or in the
+                    // units of its box.
+                    let b = d.bounds();
+                    let k = 72.0 / 2540.0;
+                    let m = match view_box(e) {
+                        Some(v) if v[2] > 0.0 && v[3] > 0.0 && size(e, "width").is_some() => Matrix::translate(-v[0], -v[1]).concat(&Matrix::scale(p.w / v[2], p.h / v[3])),
+                        _ => {
+                            *p = Place { x: p.x + if p.flip.0 { p.w } else { 0.0 }, y: p.y + if p.flip.1 { p.h } else { 0.0 }, ..*p };
+                            let first = d.pts[0];
+                            let (dx, dy) = ((b.x0 - first.x) * k, (b.y0 - first.y) * k);
+                            *p = Place { x: p.x + dx, y: p.y + dy, w: b.width() * k, h: b.height() * k, turn: 0.0, flip: (false, false) };
+                            Matrix::translate(-b.x0, -b.y0).concat(&Matrix::scale(k, k))
+                        }
+                    };
+                    let d = d.transformed(&m);
+                    custom(s, &[(&d, false, true)], p.w, p.h, None);
+                }
+                None => s.push_str("<prstGeom prst=\"line\"/>"),
+            }
+            false
+        }
+        "polyline" | "polygon" | "regular-polygon" | "path" => {
+            let mut d = Path::new();
+            if e.name() == "path" {
+                d = e.attr("d").map(crate::formats::svg::parse_path).unwrap_or_default();
+            } else if e.name() == "regular-polygon" {
+                let n = e.num::<usize>("corners").unwrap_or(5).clamp(3, 360);
+                let sharp = if e.attr("concave") == Some("true") { e.attr("sharpness").and_then(percent).unwrap_or(0.5) } else { 0.0 };
+                let steps = if sharp > 0.0 { 2 * n } else { n };
+                for i in 0..steps {
+                    let a = (i as f32 / steps as f32 * 360.0 - 90.0).to_radians();
+                    let r = if sharp > 0.0 && i % 2 == 1 { 1.0 - sharp } else { 1.0 };
+                    let q = (p.w / 2.0 * (1.0 + r * a.cos()), p.h / 2.0 * (1.0 + r * a.sin()));
+                    if i == 0 { d.move_to(q.0, q.1) } else { d.line_to(q.0, q.1) }
+                }
+                d.close();
+                custom(s, &[(&d, true, true)], p.w, p.h, None);
+                return true;
+            } else {
+                let v: Vec<f32> = e.attr("points").unwrap_or("").split([' ', ',', '\n', '\t']).filter(|v| !v.is_empty()).filter_map(|v| v.parse().ok()).collect();
+                for (i, q) in v.chunks_exact(2).enumerate() {
+                    if i == 0 { d.move_to(q[0], q[1]) } else { d.line_to(q[0], q[1]) }
+                }
+                if e.name() == "polygon" && !d.is_empty() {
+                    d.close();
+                }
+            }
+            let closed = e.name() == "polygon" || d.verbs.contains(&Verb::Close);
+            let v = view_box(e).unwrap_or_else(|| {
+                let b = d.bounds();
+                [b.x0, b.y0, b.width(), b.height()]
+            });
+            let k = |a: f32, b: f32| if b > 0.0 { a / b } else { 1.0 };
+            let d = d.transformed(&Matrix::translate(-v[0], -v[1]).concat(&Matrix::scale(k(p.w, v[2]), k(p.h, v[3]))));
+            custom(s, &[(&d, closed, true)], p.w, p.h, None);
+            closed
+        }
+        "custom-shape" => {
+            let g = e.child("enhanced-geometry");
+            if let Some(g) = g {
+                if g.attr("mirror-horizontal") == Some("true") {
+                    p.flip.0 = !p.flip.0;
+                }
+                if g.attr("mirror-vertical") == Some("true") {
+                    p.flip.1 = !p.flip.1;
+                }
+            }
+            let made = g.and_then(|g| enhanced(g, p.w, p.h));
+            match made {
+                Some((paths, text)) => {
+                    let list: Vec<(&Path, bool, bool)> = paths.iter().map(|p| (&p.0, p.1, p.2)).collect();
+                    custom(s, &list, p.w, p.h, text);
+                }
+                None => s.push_str("<prstGeom prst=\"rect\"/>"),
+            }
+            true
+        }
+        _ => {
+            s.push_str("<prstGeom prst=\"rect\"/>");
+            true
+        }
+    }
+}
+
+fn view_box(e: El) -> Option<[f32; 4]> {
+    let v: Vec<f32> = e.attr("viewBox")?.split([' ', ',']).filter(|v| !v.is_empty()).filter_map(|v| v.parse().ok()).collect();
+    v.try_into().ok()
+}
+
+/// `custGeom` with paths given in points, and the box for text.
+fn custom(s: &mut String, paths: &[(&Path, bool, bool)], w: f32, h: f32, text: Option<[f32; 4]>) {
+    s.push_str("<custGeom>");
+    if let Some(t) = text {
+        let t = t.map(emu);
+        let _ = write!(s, "<rect l=\"{}\" t=\"{}\" r=\"{}\" b=\"{}\"/>", t[0], t[1], t[2], t[3]);
+    }
+    s.push_str("<pathLst>");
+    for (p, filled, stroked) in paths {
+        path_xml(s, p, w, h, *filled, *stroked);
+    }
+    s.push_str("</pathLst></custGeom>");
+}
+
+fn path_xml(s: &mut String, p: &Path, w: f32, h: f32, filled: bool, stroked: bool) {
+    let side = |v: f32| ((v * 100.0) as i64).max(1);
+    // Sides without length keep their units.
+    let k = |v: f32| if v > 0.01 { 100.0 } else { 1.0 };
+    let (kx, ky) = (k(w), k(h));
+    let _ = write!(s, "<path w=\"{}\" h=\"{}\"{}{}>", side(w), side(h), if filled { "" } else { " fill=\"none\"" }, if stroked { "" } else { " stroke=\"0\"" });
+    let mut at = 0;
+    for v in &p.verbs {
+        let (tag, n) = match v {
+            Verb::Move => ("moveTo", 1),
+            Verb::Line => ("lnTo", 1),
+            Verb::Quad => ("quadBezTo", 2),
+            Verb::Cubic => ("cubicBezTo", 3),
+            Verb::Close => {
+                s.push_str("<close/>");
+                continue;
+            }
+        };
+        let _ = write!(s, "<{tag}>");
+        for q in &p.pts[at..at + n] {
+            let _ = write!(s, "<pt x=\"{}\" y=\"{}\"/>", (q.x * kx).round() as i64, (q.y * ky).round() as i64);
+        }
+        at += n;
+        let _ = write!(s, "</{tag}>");
+    }
+    s.push_str("</path>");
+}
+
+/// The fill and the line of a shape. Those that say nothing are filled and
+/// lined when they are `plain` shapes.
+pub fn paint<'a>(o: &Odf<'a>, chain: &[El<'a>], group: &str, closed: bool, plain: bool, t: &mut dyn Target<'a>, s: &mut String) {
+    let get = |n: &str| prop(chain, group, n);
+    if closed {
+        fill(o, chain, group, plain, t, s);
+    }
+    let stroke = get("stroke").unwrap_or(if plain { "solid" } else { "none" });
+    if stroke == "none" {
+        // Frames of texts have borders instead.
+        let b = if plain { None } else { ["border", "border-top", "border-left"].into_iter().find_map(|n| get(n).and_then(super::border)) };
+        match b {
+            Some(b) => drop(write!(s, "<ln w=\"{}\"><solidFill><srgbClr val=\"{}\"/></solidFill></ln>", emu(b.width), hex(b.color))),
+            None => s.push_str("<ln><noFill/></ln>"),
+        }
+        return;
+    }
+    let width = get("stroke-width").and_then(len).unwrap_or(0.0).max(0.0);
+    let shown = width.max(0.25);
+    let _ = write!(s, "<ln w=\"{}\"", emu(shown));
+    match get("stroke-linecap") {
+        Some("round") => s.push_str(" cap=\"rnd\""),
+        Some("square") => s.push_str(" cap=\"sq\""),
+        _ => {}
+    }
+    let _ = write!(s, "><solidFill><srgbClr val=\"{}\">", hex(get("stroke-color").and_then(color).unwrap_or([0; 3])));
+    if let Some(a) = get("stroke-opacity").and_then(share).filter(|a| *a < 1.0) {
+        let _ = write!(s, "<alpha val=\"{}\"/>", (a * 100_000.0) as i64);
+    }
+    s.push_str("</srgbClr></solidFill>");
+    if stroke == "dash" {
+        match get("stroke-dash").and_then(|d| o.named("stroke-dash", d)) {
+            Some(d) => {
+                let dist = |n: &str, usual: f32| match d.attr(n) {
+                    Some(v) => percent(v).or_else(|| Some(len(v)? / shown)).unwrap_or(usual).max(0.0),
+                    None => usual,
+                };
+                let round = d.attr("style") == Some("round");
+                let gap = dist("distance", 1.0).max(0.1);
+                s.push_str("<custDash>");
+                for (n, l) in [("dots1", "dots1-length"), ("dots2", "dots2-length")] {
+                    for _ in 0..d.num::<u32>(n).unwrap_or(0).min(16) {
+                        let l = dist(l, if round { 0.01 } else { 1.0 }).max(0.01);
+                        let _ = write!(s, "<ds d=\"{}\" sp=\"{}\"/>", (l * 100_000.0) as i64, (gap * 100_000.0) as i64);
+                    }
+                }
+                s.push_str("</custDash>");
+            }
+            None => s.push_str("<prstDash val=\"dash\"/>"),
+        }
+    }
+    s.push_str(match get("stroke-linejoin") {
+        Some("miter") => "<miter/>",
+        _ => "<round/>",
+    });
+    for (tag, n, w) in [("headEnd", "marker-start", "marker-start-width"), ("tailEnd", "marker-end", "marker-end-width")] {
+        let Some(m) = get(n).filter(|m| !m.is_empty()) else { continue };
+        let l = m.to_lowercase();
+        let kind = if l.contains("circle") || l.contains("oval") {
+            "oval"
+        } else if l.contains("square") || l.contains("diamond") {
+            "diamond"
+        } else if l.contains("concave") || l.contains("stealth") {
+            "stealth"
+        } else if l.contains("line") || l.contains("open") {
+            "arrow"
+        } else if l.contains("dimension") {
+            continue;
+        } else {
+            "triangle"
+        };
+        let k = get(w).and_then(len).unwrap_or(0.0) / shown.max(0.75);
+        let size = if k < 2.6 { "sm" } else if k < 4.2 { "med" } else { "lg" };
+        let _ = write!(s, "<{tag} type=\"{kind}\" w=\"{size}\" len=\"{size}\"/>");
+    }
+    s.push_str("</ln>");
+}
+
+fn share(v: &str) -> Option<f32> {
+    percent(v).or_else(|| v.trim().parse().ok()).filter(|v: &f32| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
+}
+
+/// The fill of a shape, or of the background of a page.
+pub fn fill<'a>(o: &Odf<'a>, chain: &[El<'a>], group: &str, plain: bool, t: &mut dyn Target<'a>, s: &mut String) {
+    let get = |n: &str| prop(chain, group, n);
+    let alpha = get("opacity").and_then(share).or_else(|| get("transparency").and_then(share).map(|v| 1.0 - v)).filter(|a| *a < 1.0);
+    let one = |s: &mut String, c: [u8; 3]| {
+        let _ = write!(s, "<srgbClr val=\"{}\">", hex(c));
+        if let Some(a) = alpha {
+            let _ = write!(s, "<alpha val=\"{}\"/>", (a * 100_000.0) as i64);
+        }
+        s.push_str("</srgbClr>");
+    };
+    let base = get("fill-color").and_then(color);
+    match get("fill").unwrap_or(if plain { "solid" } else { "none" }) {
+        "none" => {
+            // Frames of texts have a background instead.
+            match get("background-color").and_then(color).filter(|_| get("fill").is_none()) {
+                Some(c) => {
+                    s.push_str("<solidFill>");
+                    one(s, c);
+                    s.push_str("</solidFill>");
+                }
+                None => s.push_str("<noFill/>"),
+            }
+        }
+        "gradient" => match get("fill-gradient-name").and_then(|g| o.named("gradient", g)) {
+            Some(g) => gradient(g, alpha, s),
+            None => s.push_str("<noFill/>"),
+        },
+        "bitmap" => {
+            let image = get("fill-image-name").and_then(|n| o.named("fill-image", n));
+            let key = image.map(|i| i.attr("href").map_or_else(|| format!("f{}", i.key()), |h| h.to_string()));
+            let id = key.and_then(|k| t.image(&k, &mut || picture_data(o, image?)));
+            match id {
+                Some(id) => {
+                    let _ = write!(s, "<blipFill><blip r:embed=\"{id}\">");
+                    if let Some(a) = alpha {
+                        let _ = write!(s, "<alphaModFix amt=\"{}\"/>", (a * 100_000.0) as i64);
+                    }
+                    s.push_str("</blip>");
+                    s.push_str(if matches!(get("repeat"), Some("stretch" | "no-repeat")) { "<stretch/>" } else { "<tile sx=\"100000\" sy=\"100000\"/>" });
+                    s.push_str("</blipFill>");
+                }
+                None => s.push_str("<noFill/>"),
+            }
+        }
+        "hatch" => {
+            let h = get("fill-hatch-name").and_then(|h| o.named("hatch", h));
+            let fore = h.and_then(|h| h.attr("color")).and_then(color).unwrap_or([0; 3]);
+            let solid = get("fill-hatch-solid") == Some("true");
+            s.push_str("<pattFill prst=\"pct15\"><fgClr>");
+            one(s, fore);
+            s.push_str("</fgClr><bgClr>");
+            one(s, base.filter(|_| solid).unwrap_or([255; 3]));
+            s.push_str("</bgClr></pattFill>");
+        }
+        _ => {
+            s.push_str("<solidFill>");
+            one(s, base.unwrap_or([0x72, 0x9F, 0xCF]));
+            s.push_str("</solidFill>");
+        }
+    }
+}
+
+fn gradient(g: El, alpha: Option<f32>, s: &mut String) {
+    let tone = |n: &str, k: &str| {
+        let c = g.attr(n).and_then(color).unwrap_or([0; 3]);
+        let k = g.attr(k).and_then(share).unwrap_or(1.0);
+        c.map(|v| (v as f32 * k) as u8)
+    };
+    // Colours in the order from the start to the end.
+    let mut stops: Vec<(f32, [u8; 3])> = g.elements().filter(|e| e.name() == "gradient-stop").filter_map(|e| Some((e.num::<f32>("offset")?.clamp(0.0, 1.0), color(e.attr("color-value").or(e.attr("stop-color"))?)?))).collect();
+    if stops.len() < 2 {
+        stops = vec![(0.0, tone("start-color", "start-intensity")), (1.0, tone("end-color", "end-intensity"))];
+    }
+    let border = g.attr("border").and_then(share).unwrap_or(0.0).min(0.99);
+    let angle = g.attr("angle").map_or(0.0, |a| match a.strip_suffix("deg") {
+        Some(d) => d.parse().unwrap_or(0.0),
+        None => a.parse::<f32>().unwrap_or(0.0) / 10.0,
+    });
+    let style = g.attr("style").unwrap_or("linear");
+    let mut list: Vec<(f32, [u8; 3])> = match style {
+        "linear" => std::iter::once((0.0, stops[0].1)).chain(stops.iter().map(|x| (border + x.0 * (1.0 - border), x.1))).collect(),
+        // The end is in the middle, the start at both sides.
+        "axial" => {
+            let half: Vec<(f32, [u8; 3])> = stops.iter().map(|x| ((1.0 - border) * x.0 / 2.0, x.1)).collect();
+            half.iter().rev().map(|x| (0.5 - x.0, x.1)).chain(half.iter().map(|x| (0.5 + x.0, x.1))).collect()
+        }
+        // From the middle out: the end comes first.
+        _ => stops.iter().rev().map(|x| ((1.0 - x.0) * (1.0 - border), x.1)).chain(std::iter::once((1.0, stops[0].1))).collect(),
+    };
+    list.dedup();
+    s.push_str("<gradFill><gsLst>");
+    for (at, c) in list {
+        let _ = write!(s, "<gs pos=\"{}\"><srgbClr val=\"{}\">", (at.clamp(0.0, 1.0) * 100_000.0) as i64, hex(c));
+        if let Some(a) = alpha {
+            let _ = write!(s, "<alpha val=\"{}\"/>", (a * 100_000.0) as i64);
+        }
+        s.push_str("</srgbClr></gs>");
+    }
+    s.push_str("</gsLst>");
+    if matches!(style, "linear" | "axial") {
+        let _ = write!(s, "<lin ang=\"{}\"/>", ((90.0 - angle).rem_euclid(360.0) * 60_000.0) as i64);
+    } else {
+        let at = |n: &str| g.attr(n).and_then(share).unwrap_or(0.5);
+        let (x, y) = ((at("cx") * 100_000.0) as i64, (at("cy") * 100_000.0) as i64);
+        let _ = write!(s, "<path path=\"{}\"><fillToRect l=\"{x}\" t=\"{y}\" r=\"{}\" b=\"{}\"/></path>", if matches!(style, "radial" | "ellipsoid") { "circle" } else { "rect" }, 100_000 - x, 100_000 - y);
+    }
+    s.push_str("</gradFill>");
+}
+
+/// The place, insets and direction of the text in a shape, as `bodyPr`
+/// has them: top, right, bottom, left.
+pub fn insets(style: &Style) -> [f32; 4] {
+    let word = [3.6, 7.1, 3.6, 7.1];
+    let mut out = [0.0; 4];
+    for (i, n) in ["padding-top", "padding-right", "padding-bottom", "padding-left"].into_iter().enumerate() {
+        out[i] = get2(&style.chain, "graphic-properties", n, "padding").and_then(len).unwrap_or(word[i]).clamp(0.0, 2000.0);
+    }
+    out
+}
+
+pub fn body_props(e: El, style: &Style) -> String {
+    let i = insets(style).map(emu);
+    let anchor = match style.get("textarea-vertical-align").or(style.get("vertical-align")) {
+        Some("middle") => "ctr",
+        Some("bottom") => "b",
+        Some(_) => "t",
+        None => if style.class == "title" { "ctr" } else { "t" },
+    };
+    let across = style.get("textarea-horizontal-align");
+    // The text of custom shapes may be turned on its own.
+    let turn = e.child("enhanced-geometry").and_then(|g| g.attr("text-rotate-angle")).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+    let vert = match prop(&style.chain, "paragraph-properties", "writing-mode").or(style.get("writing-mode")) {
+        Some("tb-rl" | "tb" | "tb-rl90") => " vert=\"vert\"",
+        Some("bt-lr") => " vert=\"vert270\"",
+        _ => "",
+    };
+    let loose = e.name() != "text-box" && (style.get("wrap-option") == Some("no-wrap") || e.name() == "custom-shape" && style.get("wrap-option").is_none() && style.get("auto-grow-width") == Some("true"));
+    let fit = if style.get("fit-to-size").is_some_and(|f| f == "shrink-to-fit") { "<normAutofit auto=\"1\"/>" } else { "" };
+    format!(
+        "<bodyPr tIns=\"{}\" rIns=\"{}\" bIns=\"{}\" lIns=\"{}\" anchor=\"{anchor}\" anchorCtr=\"{}\"{}{vert}{}>{fit}</bodyPr>",
+        i[0],
+        i[1],
+        i[2],
+        i[3],
+        (across == Some("center")) as u8,
+        if turn != 0.0 { format!(" rot=\"{}\"", (-turn * 60_000.0) as i64) } else { String::new() },
+        if loose { " wrap=\"none\"" } else { "" },
+    )
+}
+
+// --- outlines with formulas ------------------------------------------------
+
+type Outlines = (Vec<(Path, bool, bool)>, Option<[f32; 4]>);
+
+/// The formulas of a custom shape by name, with their results.
+struct Guides<'a> {
+    list: HashMap<&'a str, &'a str>,
+    done: HashMap<&'a str, f64>,
+    values: Vec<f64>,
+    /// left, top, right, bottom, then the size in hundredths of a mm.
+    space: [f64; 6],
+    stretch: (f64, f64),
+}
+
+impl<'a> Guides<'a> {
+    fn named(&mut self, n: &str, depth: u8) -> f64 {
+        if let Some(v) = self.done.get(n) {
+            return *v;
+        }
+        let Some((k, f)) = self.list.get_key_value(n).map(|(k, f)| (*k, *f)).filter(|_| depth < 80) else { return 0.0 };
+        let v = self.eval(f, depth + 1);
+        self.done.insert(k, v);
+        v
+    }
+
+    /// A value in a path: a number, a name or a place.
+    fn value(&mut self, t: &str, depth: u8) -> f64 {
+        if let Some(n) = t.strip_prefix('?') {
+            return self.named(n, depth);
+        }
+        if let Some(n) = t.strip_prefix('$') {
+            return n.parse::<usize>().ok().and_then(|n| self.values.get(n)).copied().unwrap_or(0.0);
+        }
+        let s = self.space;
+        match t {
+            "left" => s[0],
+            "top" => s[1],
+            "right" => s[2],
+            "bottom" => s[3],
+            "width" => s[2] - s[0],
+            "height" => s[3] - s[1],
+            "logwidth" => s[4],
+            "logheight" => s[5],
+            "xstretch" => self.stretch.0,
+            "ystretch" => self.stretch.1,
+            "hasstroke" | "hasfill" => 1.0,
+            "pi" => std::f64::consts::PI,
+            _ => t.parse().ok().filter(|v: &f64| v.is_finite()).unwrap_or(0.0),
+        }
+    }
+
+    fn eval(&mut self, f: &str, depth: u8) -> f64 {
+        let mut p = Parser { s: f.as_bytes(), at: 0 };
+        let v = p.sum(self, depth, 0);
+        if v.is_finite() { v.clamp(-1e12, 1e12) } else { 0.0 }
+    }
+}
+
+struct Parser<'a> {
+    s: &'a [u8],
+    at: usize,
+}
+
+impl Parser<'_> {
+    fn peek(&mut self) -> u8 {
+        while self.s.get(self.at).is_some_and(|c| c.is_ascii_whitespace()) {
+            self.at += 1;
+        }
+        self.s.get(self.at).copied().unwrap_or(0)
+    }
+
+    fn sum(&mut self, g: &mut Guides, depth: u8, nest: u8) -> f64 {
+        let mut v = self.product(g, depth, nest);
+        loop {
+            match self.peek() {
+                b'+' => {
+                    self.at += 1;
+                    v += self.product(g, depth, nest);
+                }
+                b'-' => {
+                    self.at += 1;
+                    v -= self.product(g, depth, nest);
+                }
+                _ => return v,
+            }
+        }
+    }
+
+    fn product(&mut self, g: &mut Guides, depth: u8, nest: u8) -> f64 {
+        let mut v = self.term(g, depth, nest);
+        loop {
+            match self.peek() {
+                b'*' => {
+                    self.at += 1;
+                    v *= self.term(g, depth, nest);
+                }
+                b'/' => {
+                    self.at += 1;
+                    let d = self.term(g, depth, nest);
+                    v = if d == 0.0 { 0.0 } else { v / d };
+                }
+                _ => return v,
+            }
+        }
+    }
+
+    fn term(&mut self, g: &mut Guides, depth: u8, nest: u8) -> f64 {
+        if nest > 60 {
+            self.at = self.s.len();
+            return 0.0;
+        }
+        match self.peek() {
+            b'-' => {
+                self.at += 1;
+                return -self.term(g, depth, nest + 1);
+            }
+            b'+' => {
+                self.at += 1;
+                return self.term(g, depth, nest + 1);
+            }
+            b'(' => {
+                self.at += 1;
+                let v = self.sum(g, depth, nest + 1);
+                if self.peek() == b')' {
+                    self.at += 1;
+                }
+                return v;
+            }
+            0 => return 0.0,
+            _ => {}
+        }
+        let start = self.at;
+        let number = self.s[start].is_ascii_digit() || self.s[start] == b'.';
+        while let Some(&c) = self.s.get(self.at) {
+            let part = if number {
+                c.is_ascii_digit() || c == b'.' || matches!(c, b'e' | b'E') || (matches!(c, b'-' | b'+') && matches!(self.s[self.at - 1], b'e' | b'E'))
+            } else {
+                c.is_ascii_alphanumeric() || matches!(c, b'?' | b'$' | b'_' | b'.') || c == b'-' && self.s[start] == b'?' && self.s.get(self.at + 1).is_some_and(|c| c.is_ascii_alphabetic())
+            };
+            if !part {
+                break;
+            }
+            self.at += 1;
+        }
+        if self.at == start {
+            // Nothing that belongs in a formula.
+            self.at += 1;
+            return 0.0;
+        }
+        let word = std::str::from_utf8(&self.s[start..self.at]).unwrap_or("");
+        if number || self.peek() != b'(' {
+            return g.value(word, depth);
+        }
+        self.at += 1;
+        let mut args = [0.0f64; 3];
+        for a in args.iter_mut() {
+            *a = self.sum(g, depth, nest + 1);
+            if self.peek() != b',' {
+                break;
+            }
+            self.at += 1;
+        }
+        if self.peek() == b')' {
+            self.at += 1;
+        }
+        let [a, b, c] = args;
+        match word {
+            "abs" => a.abs(),
+            "sqrt" => a.max(0.0).sqrt(),
+            "sin" => a.sin(),
+            "cos" => a.cos(),
+            "tan" => a.tan(),
+            "atan" => a.atan(),
+            "atan2" => a.atan2(b),
+            "min" => a.min(b),
+            "max" => a.max(b),
+            "if" => if a > 0.0 { b } else { c },
+            _ => 0.0,
+        }
+    }
+}
+
+/// The outlines of `draw:enhanced-geometry` in a box of this size.
+fn enhanced(e: El, w: f32, h: f32) -> Option<Outlines> {
+    let code = e.attr("enhanced-path").filter(|p| !p.trim().is_empty())?;
+    let hundredths = |v: f32| (v * 2540.0 / 72.0) as f64;
+    let (lw, lh) = (hundredths(w).max(1.0), hundredths(h).max(1.0));
+    let mut b = view_box(e).map_or([0.0, 0.0, 21_600.0, 21_600.0], |v| v.map(|v| v as f64));
+    // Without a size the shape is drawn in its own one.
+    if b[2] <= 0.0 || b[3] <= 0.0 {
+        b = [b[0], b[1], lw, lh];
+    }
+    let mut g = Guides {
+        list: e.elements().filter(|q| q.name() == "equation").filter_map(|q| Some((q.attr("name")?, q.attr("formula")?))).collect(),
+        done: HashMap::new(),
+        values: e.attr("modifiers").unwrap_or("").split_whitespace().map(|v| v.parse().unwrap_or(0.0)).collect(),
+        space: [b[0], b[1], b[0] + b[2], b[1] + b[3], lw, lh],
+        stretch: (e.num("path-stretchpoint-x").unwrap_or(0.0), e.num("path-stretchpoint-y").unwrap_or(0.0)),
+    };
+    let (kx, ky) = (w as f64 / b[2], h as f64 / b[3]);
+    let map = |x: f64, y: f64| (((x - b[0]) * kx) as f32, ((y - b[1]) * ky) as f32);
+    let mut paths: Vec<(Path, bool, bool)> = Vec::new();
+    let mut now = (Path::new(), true, true);
+    // Numbers may touch the letters of commands.
+    let mut tokens: Vec<String> = Vec::new();
+    for w in code.split([' ', ',', '\n', '\t', '\r']).filter(|w| !w.is_empty()) {
+        let c = w.chars().next().unwrap();
+        if c.is_ascii_uppercase() && w.len() > 1 {
+            tokens.push(c.to_string());
+            tokens.push(w[1..].to_string());
+        } else {
+            tokens.push(w.to_string());
+        }
+    }
+    let mut cur = (0.0f64, 0.0f64);
+    let mut i = 0;
+    while i < tokens.len() && i < 200_000 {
+        let Some(op) = tokens[i].chars().next().filter(|c| c.is_ascii_uppercase()) else {
+            i += 1;
+            continue;
+        };
+        i += 1;
+        let start = i;
+        while i < tokens.len() && !tokens[i].starts_with(|c: char| c.is_ascii_uppercase()) {
+            i += 1;
+        }
+        let a: Vec<f64> = tokens[start..i].iter().map(|t| g.value(t, 0)).collect();
+        match op {
+            'Z' => now.0.close(),
+            'N' => paths.push(std::mem::replace(&mut now, (Path::new(), true, true))),
+            'F' => now.1 = false,
+            'S' => now.2 = false,
+            'M' | 'L' => {
+                for (k, p) in a.chunks_exact(2).enumerate() {
+                    let q = map(p[0], p[1]);
+                    if op == 'M' && k == 0 || now.0.is_empty() { now.0.move_to(q.0, q.1) } else { now.0.line_to(q.0, q.1) }
+                    cur = (p[0], p[1]);
+                }
+            }
+            'C' => {
+                for p in a.chunks_exact(6) {
+                    let (q, r, t) = (map(p[0], p[1]), map(p[2], p[3]), map(p[4], p[5]));
+                    now.0.curve_to(q.0, q.1, r.0, r.1, t.0, t.1);
+                    cur = (p[4], p[5]);
+                }
+            }
+            'Q' => {
+                for p in a.chunks_exact(4) {
+                    let (q, r) = (map(p[0], p[1]), map(p[2], p[3]));
+                    now.0.quad_to(q.0, q.1, r.0, r.1);
+                    cur = (p[2], p[3]);
+                }
+            }
+            // Arcs by centre, radii and angles.
+            'T' | 'U' => {
+                for p in a.chunks_exact(6) {
+                    let (from, to) = (p[4].to_radians(), p[5].to_radians());
+                    let mut sweep = to - from;
+                    if (p[5] - p[4]).abs() >= 360.0 {
+                        sweep = std::f64::consts::TAU;
+                    } else if sweep < 0.0 {
+                        sweep += std::f64::consts::TAU;
+                    }
+                    cur = arc(&mut now.0, (p[0], p[1]), (p[2], p[3]), from, sweep, op == 'T', &map);
+                }
+            }
+            // By a box and the directions of the ends: A and B against the
+            // clock, W and V with it.
+            'A' | 'B' | 'W' | 'V' => {
+                for p in a.chunks_exact(8) {
+                    let c = ((p[0] + p[2]) / 2.0, (p[1] + p[3]) / 2.0);
+                    let r = (((p[2] - p[0]) / 2.0).abs().max(1e-6), ((p[3] - p[1]) / 2.0).abs().max(1e-6));
+                    let angle = |x: f64, y: f64| ((y - c.1) / r.1).atan2((x - c.0) / r.0);
+                    let (from, to) = (angle(p[4], p[5]), angle(p[6], p[7]));
+                    let tau = std::f64::consts::TAU;
+                    let mut sweep = (to - from).rem_euclid(tau);
+                    if matches!(op, 'A' | 'B') {
+                        sweep -= tau;
+                    } else if sweep < 1e-9 {
+                        sweep = tau;
+                    }
+                    cur = arc(&mut now.0, c, r, from, sweep, matches!(op, 'A' | 'W'), &map);
+                }
+            }
+            // As DrawingML has them: radii, where to start and how far.
+            'G' => {
+                for p in a.chunks_exact(4) {
+                    let (from, sweep) = (p[2].to_radians(), p[3].to_radians());
+                    // Angles of rays, not of the ellipse's parameter.
+                    let real = |a: f64| {
+                        let turns = (a / std::f64::consts::TAU + 0.5).floor() * std::f64::consts::TAU;
+                        (p[0] * a.sin()).atan2(p[1] * a.cos()) + turns
+                    };
+                    let (a0, a1) = (real(from), real(from + sweep));
+                    let c = (cur.0 - p[0] * a0.cos(), cur.1 - p[1] * a0.sin());
+                    cur = arc(&mut now.0, c, (p[0], p[1]), a0, a1 - a0, true, &map);
+                }
+            }
+            'X' | 'Y' => {
+                let mut x = op == 'X';
+                for p in a.chunks_exact(2) {
+                    let k = 0.552_284_75;
+                    let (q, r) = if x { ((cur.0 + k * (p[0] - cur.0), cur.1), (p[0], p[1] - k * (p[1] - cur.1))) } else { ((cur.0, cur.1 + k * (p[1] - cur.1)), (p[0] - k * (p[0] - cur.0), p[1])) };
+                    let (q, r, t) = (map(q.0, q.1), map(r.0, r.1), map(p[0], p[1]));
+                    now.0.curve_to(q.0, q.1, r.0, r.1, t.0, t.1);
+                    cur = (p[0], p[1]);
+                    x = !x;
+                }
+            }
+            _ => {}
+        }
+    }
+    paths.push(now);
+    paths.retain(|p| !p.0.is_empty());
+    let text = e.attr("text-areas").and_then(|t| {
+        let v: Vec<f64> = t.split_whitespace().take(4).map(|t| g.value(t, 0)).collect();
+        let [l, t, r, b] = v.try_into().ok()?;
+        let (a, b) = (map(l, t), map(r, b));
+        (b.0 > a.0 && b.1 > a.1).then_some([a.0, a.1, b.0, b.1])
+    });
+    (!paths.is_empty()).then_some((paths, text))
+}
+
+/// Draws part of an ellipse in the shape's units; returns its end.
+fn arc(out: &mut Path, c: (f64, f64), r: (f64, f64), from: f64, sweep: f64, joined: bool, map: &dyn Fn(f64, f64) -> (f32, f32)) -> (f64, f64) {
+    let on = |a: f64| (c.0 + r.0 * a.cos(), c.1 + r.1 * a.sin());
+    let p = on(from);
+    let q = map(p.0, p.1);
+    if joined && !out.is_empty() { out.line_to(q.0, q.1) } else { out.move_to(q.0, q.1) }
+    let sweep = sweep.clamp(-10.0, 10.0);
+    let n = (sweep.abs() / std::f64::consts::FRAC_PI_2).ceil().max(1.0);
+    let (d, k) = (sweep / n, 4.0 / 3.0 * (sweep / n / 4.0).tan());
+    for i in 0..n as usize {
+        let (a, b) = (from + d * i as f64, from + d * (i + 1) as f64);
+        let (p, q) = (on(a), on(b));
+        let (x, y, z) = (map(p.0 - k * r.0 * a.sin(), p.1 + k * r.1 * a.cos()), map(q.0 + k * r.0 * b.sin(), q.1 - k * r.1 * b.cos()), map(q.0, q.1));
+        out.curve_to(x.0, x.1, y.0, y.1, z.0, z.1);
+    }
+    on(from + sweep)
+}
+
+/// A list style that stands in the style of a shape.
+pub fn own_list<'a>(chain: &[El<'a>]) -> Option<El<'a>> {
+    inner(chain, "graphic-properties", "list-style").or_else(|| inner(chain, "paragraph-properties", "list-style"))
+}
+
+/// The style of the paragraphs of an outline at a depth: "X-outline1" has
+/// "X-outline2" and so on beside it.
+pub fn outline_style<'a>(o: &Odf<'a>, scope: Scope, style: &Style<'a>, depth: usize) -> Chain<'a> {
+    if depth > 1 && style.class == "outline" {
+        let base = style.chain.iter().filter_map(|s| s.attr("name")).find_map(|n| n.strip_suffix('1'));
+        if let Some(b) = base {
+            let name = format!("{b}{}", depth.min(9));
+            let found = style.chain.iter().find_map(|s| s.attr("name").filter(|n| *n == name));
+            if let Some(n) = found.or_else(|| o.names_of("presentation").find(|n| *n == name)) {
+                return o.chain(scope, "presentation", n);
+            }
+        }
+    }
+    Rc::clone(&style.chain)
+}
+
+/// Whether the style that a shape names itself changes a property.
+pub fn own_attr<'a>(style: &Style<'a>, name: &str) -> Option<&'a str> {
+    style.chain.first().and_then(|s| attr_in(*s, "graphic-properties", name))
+}

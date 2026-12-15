@@ -1,0 +1,618 @@
+//! OpenDocument files (ISO/IEC 26300) and those of OpenOffice.org 1 that
+//! they come from: texts, spreadsheets, presentations, drawings and
+//! formulas, as packages or as single XML files.
+
+mod chart;
+mod inline;
+mod math;
+mod pages;
+mod shapes;
+mod text;
+
+use super::dom::{Dom, El};
+use super::word::{Chars, Line, LineHeight, Para, TabStop};
+use super::{docx, slides};
+use crate::error::{Error, Result};
+use crate::formats::zip::Zip;
+use crate::formats::PagedDocument;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// Whether a zip archive holds such a document.
+pub fn is_odf(z: &Zip) -> bool {
+    let kind = z.read_name("mimetype").unwrap_or_default();
+    kind.starts_with(b"application/vnd.oasis.opendocument") || kind.starts_with(b"application/vnd.sun.xml") || z.find("content.xml").is_some() && (z.find("META-INF/manifest.xml").is_some() || z.find("styles.xml").is_some())
+}
+
+/// Whether text is such a document in one file.
+pub fn is_flat(head: &str) -> bool {
+    head.contains("urn:oasis:names:tc:opendocument") && head.contains("document")
+}
+
+/// The files of a document.
+pub struct Files {
+    zip: Option<Zip>,
+}
+
+impl Files {
+    /// What a reference leads to.
+    pub fn get(&self, href: &str) -> Option<Vec<u8>> {
+        let name = href.trim_start_matches("./").trim_start_matches('#');
+        if name.is_empty() || name.contains(':') {
+            return None;
+        }
+        let z = self.zip.as_ref()?;
+        z.read_name(name).or_else(|| z.read_name(&crate::formats::xml::unescape(name))).filter(|d| !d.is_empty())
+    }
+}
+
+pub fn open(z: Zip) -> Result<Box<dyn PagedDocument>> {
+    let kind = String::from_utf8_lossy(&z.read_name("mimetype").unwrap_or_default()).into_owned();
+    if let Some(m) = z.read_name("META-INF/manifest.xml") {
+        if String::from_utf8_lossy(&m).contains("encryption-data") && z.read_name("content.xml").is_none_or(|c| !c.contains(&b'<')) {
+            return Err(Error::Unsupported("this document is encrypted".into()));
+        }
+    }
+    let part = |n: &str| Dom::parse(z.read_name(n).unwrap_or_default());
+    let (content, styles, meta) = (part("content.xml"), part("styles.xml"), part("meta.xml"));
+    let files = Files { zip: Some(z) };
+    read(&content, &styles, &meta, &files, &kind)
+}
+
+pub fn open_flat(d: &[u8]) -> Result<Box<dyn PagedDocument>> {
+    let dom = Dom::parse(d.to_vec());
+    let kind = dom.root().attr("mimetype").unwrap_or("").to_string();
+    read(&dom, &dom, &dom, &Files { zip: None }, &kind)
+}
+
+fn read(content: &Dom, styles: &Dom, meta: &Dom, files: &Files, kind: &str) -> Result<Box<dyn PagedDocument>> {
+    let o = Odf::new(content, styles, files);
+    let old = kind.contains("sun.xml");
+    let get = |n: &str| meta.root().find(n).map(|e| e.text()).unwrap_or_default();
+    let info = (get("title"), get("initial-creator"));
+    // The kinds of old documents are known by their names only.
+    if content.root().name() == "math" {
+        return math::open(content.root(), info);
+    }
+    let body = o.body.ok_or_else(|| Error::Syntax("no text in the document".into()))?;
+    let part = body.elements().find(|e| matches!(e.name(), "text" | "spreadsheet" | "presentation" | "drawing" | "chart"));
+    let what = match part.map(|p| p.name()) {
+        Some(n) => n,
+        None if kind.contains("calc") => "spreadsheet",
+        None if kind.contains("impress") => "presentation",
+        None if kind.contains("draw") => "drawing",
+        None => "text",
+    };
+    let body = part.unwrap_or(body);
+    let names = match (what, old) {
+        ("spreadsheet", false) => "ODS",
+        ("spreadsheet", true) => "SXC",
+        ("presentation", false) => "ODP",
+        ("presentation", true) => "SXI",
+        ("drawing", false) => "ODG",
+        ("drawing", true) => "SXD",
+        ("text", true) => "SXW",
+        _ => "ODT",
+    };
+    match what {
+        "spreadsheet" => Err(Error::Unsupported("spreadsheets in this format".into())),
+        "presentation" | "drawing" | "chart" => Ok(Box::new(slides::open(pages::read(&o, body, info)?, "ppt/presentation.xml", names)?)),
+        _ => Ok(Box::new(docx::open_made(text::read(&o, body, info), names)?)),
+    }
+}
+
+/// Where automatic styles are looked up: those of the text, or those of
+/// headers and master pages.
+pub type Scope = usize;
+
+type Names<'a> = HashMap<(&'a str, &'a str), El<'a>>;
+
+pub struct Odf<'a> {
+    pub files: &'a Files,
+    pub body: Option<El<'a>>,
+    styles: Names<'a>,
+    auto: [Names<'a>; 2],
+    defaults: HashMap<&'a str, El<'a>>,
+    /// List styles by name, also by scope.
+    lists: [HashMap<&'a str, El<'a>>; 3],
+    pub outline: Option<El<'a>>,
+    pub layouts: HashMap<&'a str, El<'a>>,
+    pub masters: Vec<El<'a>>,
+    /// The families of fonts by their names here, and their kinds.
+    fonts: HashMap<&'a str, (String, &'static str)>,
+    /// Gradients, pictures, dashes and the like by kind and name.
+    named: Names<'a>,
+    /// Styles of numbers.
+    pub data: HashMap<&'a str, El<'a>>,
+    chains: RefCell<HashMap<(Scope, &'a str, &'a str), Chain<'a>>>,
+    chars: RefCell<HashMap<(Scope, &'a str), Rc<Chars>>>,
+    /// Distance of the usual tab stops.
+    pub tab: f32,
+}
+
+/// The elements of a style and of those it comes from, its own first.
+pub type Chain<'a> = Rc<Vec<El<'a>>>;
+
+impl<'a> Odf<'a> {
+    fn new(content: &'a Dom, styles: &'a Dom, files: &'a Files) -> Odf<'a> {
+        let mut o = Odf {
+            files,
+            body: content.root().child("body"),
+            styles: HashMap::new(),
+            auto: Default::default(),
+            defaults: HashMap::new(),
+            lists: Default::default(),
+            outline: None,
+            layouts: HashMap::new(),
+            masters: Vec::new(),
+            fonts: HashMap::new(),
+            named: HashMap::new(),
+            data: HashMap::new(),
+            chains: RefCell::default(),
+            chars: RefCell::default(),
+            tab: 35.45,
+        };
+        let same = std::ptr::eq(content, styles);
+        for (root, scope) in [(styles.root(), 1), (content.root(), 0)] {
+            for part in root.elements() {
+                match part.name() {
+                    "font-face-decls" | "font-decls" => o.add_fonts(part),
+                    "styles" if scope == 1 || !same => o.add(part, 2),
+                    "automatic-styles" => {
+                        o.add(part, scope);
+                        // In a single file both are the same.
+                        if same {
+                            o.add(part, 1);
+                        }
+                    }
+                    "master-styles" if o.masters.is_empty() => o.masters = part.elements().filter(|m| m.name() == "master-page").collect(),
+                    _ => {}
+                }
+            }
+        }
+        o.tab = o.defaults.get("paragraph").and_then(|s| attr_in(*s, "paragraph-properties", "tab-stop-distance")).and_then(len).filter(|t| *t > 1.0).unwrap_or(35.45);
+        o
+    }
+
+    fn add_fonts(&mut self, e: El<'a>) {
+        for f in e.elements() {
+            let Some(name) = f.attr("name") else { continue };
+            let family = f.attr_text("font-family").map(|t| family(&t)).filter(|f| !f.is_empty()).unwrap_or_else(|| name.to_string());
+            let kind = match (f.attr("font-family-generic"), f.attr("font-pitch")) {
+                (Some("roman"), _) => "roman",
+                (Some("swiss"), _) => "swiss",
+                (Some("modern"), _) => "modern",
+                (_, Some("fixed")) => "modern",
+                _ => "",
+            };
+            self.fonts.insert(name, (family, kind));
+        }
+    }
+
+    fn add(&mut self, e: El<'a>, scope: usize) {
+        for s in e.elements() {
+            let name = s.attr("name").unwrap_or("");
+            match s.name() {
+                "style" => {
+                    let key = (s.attr("family").unwrap_or(""), name);
+                    // Some name styles as they are shown.
+                    if let Some(n) = s.attr("display-name").filter(|n| *n != name && scope == 2) {
+                        self.styles.entry((key.0, n)).or_insert(s);
+                    }
+                    if scope == 2 {
+                        self.styles.insert(key, s);
+                    } else {
+                        self.auto[scope].insert(key, s);
+                    }
+                }
+                "default-style" => drop(self.defaults.insert(s.attr("family").unwrap_or(""), s)),
+                "list-style" => drop(self.lists[scope].insert(name, s)),
+                "outline-style" => self.outline = Some(s),
+                "page-layout" | "page-master" => drop(self.layouts.insert(name, s)),
+                "gradient" | "fill-image" | "stroke-dash" | "marker" | "hatch" | "opacity" => drop(self.named.insert((s.name(), name), s)),
+                n if n.ends_with("-style") => drop(self.data.insert(name, s)),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn named(&self, kind: &'a str, name: &'a str) -> Option<El<'a>> {
+        self.named.get(&(kind, name)).copied()
+    }
+
+    pub fn style(&self, scope: Scope, family: &'a str, name: &'a str) -> Option<El<'a>> {
+        self.auto[scope].get(&(family, name)).or_else(|| self.styles.get(&(family, name))).copied()
+    }
+
+    /// Whether a style is one of the document's, not an automatic one.
+    pub fn is_common(&self, family: &str, name: &str) -> bool {
+        self.styles.contains_key(&(family, name))
+    }
+
+    /// A style with what it comes from; the defaults of its family are last.
+    pub fn chain(&self, scope: Scope, family: &'a str, name: &'a str) -> Chain<'a> {
+        if let Some(c) = self.chains.borrow().get(&(scope, family, name)) {
+            return c.clone();
+        }
+        let mut v: Vec<El<'a>> = Vec::new();
+        let mut next = self.style(scope, family, name);
+        while let Some(s) = next.filter(|_| v.len() < 64) {
+            v.push(s);
+            next = s.attr("parent-style-name").and_then(|p| self.styles.get(&(family, p))).copied();
+        }
+        // Shapes and placeholders have their defaults in common.
+        v.extend(self.defaults.get(if family == "presentation" { "graphic" } else { family }).or_else(|| if family == "graphic" { self.defaults.get("graphics") } else { None }).copied());
+        let c = Rc::new(v);
+        self.chains.borrow_mut().insert((scope, family, name), c.clone());
+        c
+    }
+
+    /// The names of the document's styles of a family.
+    pub fn names_of<'s>(&'s self, family: &'s str) -> impl Iterator<Item = &'a str> + 's {
+        self.styles.keys().filter(move |k| k.0 == family).map(|k| k.1)
+    }
+
+    pub fn list(&self, scope: Scope, name: &str) -> Option<El<'a>> {
+        self.lists[scope].get(name).or_else(|| self.lists[2].get(name)).copied().or_else(|| self.outline.filter(|_| name == "Outline"))
+    }
+
+    pub fn master(&self, name: &str) -> Option<El<'a>> {
+        self.masters.iter().find(|m| m.attr("name") == Some(name)).copied()
+    }
+
+    /// The layout of a master page: the properties of its pages.
+    pub fn layout(&self, master: El<'a>) -> Option<El<'a>> {
+        self.layouts.get(master.attr("page-layout-name").or(master.attr("page-master-name"))?).copied()
+    }
+
+    /// The fonts with their kinds.
+    pub fn font_kinds(&self) -> Vec<(String, &'static str)> {
+        self.fonts.values().filter(|f| !f.1.is_empty()).cloned().collect()
+    }
+
+    fn font(&self, name: &str) -> String {
+        self.fonts.get(name).map_or_else(|| family(name), |f| f.0.clone())
+    }
+
+    /// The formatting of text in a paragraph style of the document.
+    pub fn para_chars(&self, scope: Scope, name: &'a str) -> Rc<Chars> {
+        if let Some(c) = self.chars.borrow().get(&(scope, name)) {
+            return c.clone();
+        }
+        let c = Rc::new(self.chars(&Chars::default(), &self.chain(scope, "paragraph", name)));
+        self.chars.borrow_mut().insert((scope, name), c.clone());
+        c
+    }
+
+    /// `base` with what a style and its parents change.
+    pub fn chars(&self, base: &Chars, chain: &[El<'a>]) -> Chars {
+        let mut c = base.clone();
+        for s in chain.iter().rev() {
+            for p in s.elements().filter(|p| matches!(p.name(), "text-properties" | "properties")) {
+                self.text_props(&mut c, p);
+            }
+        }
+        c
+    }
+
+    pub fn text_props(&self, c: &mut Chars, p: El<'a>) {
+        let on = |v: Option<&str>| v.is_some_and(|v| v != "none");
+        if let Some(f) = p.attr("font-name") {
+            c.font = self.font(&super::dom::unescape(f));
+        } else if let Some(f) = p.attr_text("font-family") {
+            c.font = family(&f);
+        }
+        if let Some(f) = p.attr("font-name-asian") {
+            c.east = self.font(&super::dom::unescape(f));
+        } else if let Some(f) = p.attr_text("font-family-asian") {
+            c.east = family(&f);
+        }
+        if let Some(v) = p.attr("font-size") {
+            if let Some(k) = percent(v) {
+                c.size *= k;
+            } else if let Some(v) = len(v).filter(|v| *v > 0.0) {
+                c.size = v;
+            }
+        }
+        if let Some(v) = p.attr("font-size-rel").and_then(len) {
+            c.size = (c.size + v).max(1.0);
+        }
+        if let Some(v) = p.attr("font-weight") {
+            c.bold = v == "bold" || v.parse::<u32>().is_ok_and(|w| w >= 600);
+        }
+        if let Some(v) = p.attr("font-style") {
+            c.italic = matches!(v, "italic" | "oblique");
+        }
+        let (style, kind, old) = (p.attr("text-underline-style"), p.attr("text-underline-type"), p.attr("text-underline"));
+        if style.is_some() || kind.is_some() || old.is_some() {
+            let heavy = matches!(p.attr("text-underline-width"), Some("bold" | "thick")) || old.is_some_and(|o| o.starts_with("bold"));
+            c.underline = match (style.or(old).unwrap_or("solid"), kind) {
+                ("none", _) | (_, Some("none")) => "",
+                ("solid" | "single", Some("double")) | ("double", _) => "double",
+                ("dotted" | "bold-dotted", _) => if heavy { "dottedHeavy" } else { "dotted" },
+                ("dash" | "bold-dash", _) => if heavy { "dashedHeavy" } else { "dash" },
+                ("long-dash" | "bold-long-dash", _) => if heavy { "dashLongHeavy" } else { "dashLong" },
+                ("dot-dash" | "bold-dot-dash", _) => if heavy { "dashDotHeavy" } else { "dotDash" },
+                ("dot-dot-dash" | "bold-dot-dot-dash", _) => if heavy { "dashDotDotHeavy" } else { "dotDotDash" },
+                ("wave" | "small-wave" | "bold-wave" | "double-wave", _) => if heavy { "wavyHeavy" } else { "wave" },
+                _ => if heavy { "thick" } else { "single" },
+            };
+        }
+        if let Some(v) = p.attr("text-underline-color") {
+            c.underline_color = color(v);
+        }
+        let (line, kind, old) = (p.attr("text-line-through-style"), p.attr("text-line-through-type"), p.attr("text-crossing-out"));
+        if line.is_some() || kind.is_some() || old.is_some() {
+            let any = on(line.or(old).or(Some("solid"))) && kind != Some("none");
+            c.double_strike = any && (kind == Some("double") || old == Some("double-line"));
+            c.strike = any && !c.double_strike;
+        }
+        if let Some(v) = p.attr("font-variant") {
+            c.small_caps = v == "small-caps";
+        }
+        if let Some(v) = p.attr("text-transform") {
+            c.caps = v == "uppercase";
+        }
+        if let Some(v) = p.attr("color") {
+            c.color = color(v);
+        }
+        if p.attr("use-window-font-color") == Some("true") {
+            c.color = None;
+        }
+        // Names of text backgrounds meet those of paragraphs in old files.
+        if let Some(v) = p.attr("text-background-color").or_else(|| if p.name() == "text-properties" { p.attr("background-color") } else { None }) {
+            c.back = color(v);
+        }
+        if let Some(v) = p.attr("text-position") {
+            let mut w = v.split_whitespace();
+            let (place, size) = (w.next().unwrap_or(""), w.next().and_then(percent));
+            (c.vert, c.rise) = (0, 0.0);
+            let share = match place {
+                "super" => 0.33,
+                "sub" => -0.33,
+                v => percent(v).unwrap_or(0.0),
+            };
+            let size = size.unwrap_or(0.58).clamp(0.05, 1.0);
+            if share != 0.0 {
+                if size < 0.9 {
+                    c.vert = if share > 0.0 { 1 } else { -1 };
+                } else {
+                    c.rise = share * c.size;
+                }
+            }
+        }
+        if let Some(v) = p.attr("letter-spacing") {
+            c.spacing = len(v).unwrap_or(0.0);
+        }
+        if let Some(v) = p.attr("text-scale").and_then(percent) {
+            c.stretch = v.clamp(0.05, 10.0);
+        }
+        if let Some(v) = p.attr("display") {
+            c.hidden = v == "none";
+        }
+    }
+
+    /// What a chain of paragraph styles says about paragraphs.
+    pub fn para(&self, chain: &[El<'a>]) -> Para {
+        let get = |n: &str| prop(chain, "paragraph-properties", n);
+        let size = |n: &str| get(n).and_then(len);
+        let side = |n: &str| get2(chain, "paragraph-properties", n, "margin").and_then(len).unwrap_or(0.0);
+        let mut p = Para {
+            left: side("margin-left"),
+            right: side("margin-right"),
+            before: side("margin-top"),
+            after: side("margin-bottom"),
+            first: size("text-indent").unwrap_or(0.0),
+            widow: get("widows").or(get("orphans")).is_some_and(|v| v != "0" && v != "1"),
+            keep_next: matches!(get("keep-with-next"), Some("always" | "true")),
+            keep_lines: get("keep-together") == Some("always"),
+            contextual: get("contextual-spacing") == Some("true"),
+            rtl: get("writing-mode").is_some_and(|v| v.starts_with("rl")),
+            shade: get("background-color").and_then(color),
+            page_break_before: get("break-before") == Some("page"),
+            ..Para::default()
+        };
+        // "left" is where lines start in Word documents.
+        p.align = match get("text-align") {
+            Some("end") => "right",
+            Some("right") => if p.rtl { "left" } else { "right" },
+            Some("center") => "center",
+            Some("justify") => "both",
+            Some("left") => if p.rtl { "right" } else { "left" },
+            _ => "left",
+        };
+        if get("auto-text-indent") == Some("true") {
+            p.first = 12.0;
+        }
+        p.line = match get("line-height") {
+            Some(v) => match (percent(v), len(v)) {
+                (Some(k), _) => LineHeight::Times(k.clamp(0.06, 100.0)),
+                (_, Some(v)) if v > 0.0 => LineHeight::Exactly(v),
+                _ => LineHeight::Times(1.0),
+            },
+            None => match size("line-height-at-least").filter(|v| *v > 0.0) {
+                Some(v) => LineHeight::AtLeast(v),
+                None => LineHeight::Times(1.0),
+            },
+        };
+        for (i, n) in ["border-top", "border-right", "border-bottom", "border-left"].into_iter().enumerate() {
+            let pad = get2(chain, "paragraph-properties", ["padding-top", "padding-right", "padding-bottom", "padding-left"][i], "padding").and_then(len).unwrap_or(0.0);
+            p.borders[i] = get2(chain, "paragraph-properties", n, "border").and_then(border).map(|b| Line { space: pad, ..b });
+        }
+        if let Some(t) = chain.iter().find_map(|s| s.elements().find_map(|g| if matches!(g.name(), "paragraph-properties" | "properties") { g.child("tab-stops") } else { None })) {
+            for t in t.elements() {
+                p.tabs.push(TabStop {
+                    at: t.attr("position").and_then(len).unwrap_or(0.0),
+                    align: match t.attr("type") {
+                        Some("center") => "center",
+                        Some("right") => "right",
+                        Some("char") => "decimal",
+                        _ => "left",
+                    },
+                    leader: match (t.attr("leader-style"), t.attr("leader-text").or(t.attr("leader-char"))) {
+                        (Some("none"), _) => "",
+                        (_, Some(".")) | (Some("dotted"), _) => "dot",
+                        (_, Some("_")) | (Some("solid"), _) => "underscore",
+                        (_, Some("-")) | (Some("dash"), _) => "hyphen",
+                        _ => "",
+                    },
+                });
+            }
+        }
+        p
+    }
+}
+
+/// The value of a property in a chain of styles: the nearest counts.
+pub fn prop<'a>(chain: &[El<'a>], group: &str, name: &str) -> Option<&'a str> {
+    chain.iter().find_map(|s| attr_in(*s, group, name))
+}
+
+/// The same, of a property that another sets along with others.
+pub fn get2<'a>(chain: &[El<'a>], group: &str, name: &str, all: &str) -> Option<&'a str> {
+    chain.iter().find_map(|s| attr_in(*s, group, name).or_else(|| attr_in(*s, group, all)))
+}
+
+pub fn attr_in<'a>(s: El<'a>, group: &str, name: &str) -> Option<&'a str> {
+    s.elements().filter(|p| p.name() == group || p.name() == "properties").find_map(|p| p.attr(name))
+}
+
+/// A child of the properties in a chain, such as columns.
+pub fn inner<'a>(chain: &[El<'a>], group: &str, name: &str) -> Option<El<'a>> {
+    chain.iter().find_map(|s| s.elements().filter(|p| p.name() == group || p.name() == "properties").find_map(|p| p.child(name)))
+}
+
+/// The first of the families named, without quotes.
+fn family(t: &str) -> String {
+    let f = t.split([',', ';']).next().unwrap_or("").trim().trim_matches(['\'', '"']).trim();
+    f.split(':').next().unwrap_or("").to_string()
+}
+
+/// A length in points.
+pub fn len(v: &str) -> Option<f32> {
+    let v = v.trim();
+    let at = v.find(|c: char| !matches!(c, '0'..='9' | '.' | '-' | '+' | 'e' | 'E')).unwrap_or(v.len());
+    // An exponent is none when a unit follows, as in "1em".
+    let (n, unit) = v.split_at(at);
+    let (n, unit) = match n.strip_suffix(['e', 'E']) {
+        Some(m) => (m, "em"),
+        None => (n, unit),
+    };
+    let n: f32 = n.parse().ok().filter(|n: &f32| n.is_finite())?;
+    Some(match unit.trim() {
+        "cm" => n * 72.0 / 2.54,
+        "mm" => n * 72.0 / 25.4,
+        "in" | "inch" => n * 72.0,
+        "pt" => n,
+        "pc" | "pi" => n * 12.0,
+        "px" => n * 0.75,
+        "em" => n * 12.0,
+        "twip" => n / 20.0,
+        "" if n == 0.0 => 0.0,
+        _ => return None,
+    })
+}
+
+pub fn percent(v: &str) -> Option<f32> {
+    v.trim().strip_suffix('%')?.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v / 100.0)
+}
+
+pub fn color(v: &str) -> Option<[u8; 3]> {
+    super::drawing::hex(v.trim().strip_prefix('#')?)
+}
+
+/// A border: its width, kind and colour, in any order.
+pub fn border(v: &str) -> Option<Line> {
+    let mut l = Line::single(0.75, [0; 3]);
+    let mut any = false;
+    for w in v.split_whitespace() {
+        match w {
+            "none" | "hidden" => return None,
+            "solid" => any = true,
+            "double" | "double-thin" => (l.kind, any) = ("double", true),
+            "dotted" => (l.kind, any) = ("dotted", true),
+            "dashed" | "fine-dashed" => (l.kind, any) = ("dashed", true),
+            "dash-dot" => (l.kind, any) = ("dotDash", true),
+            "dash-dot-dot" => (l.kind, any) = ("dotDotDash", true),
+            "inset" | "outset" | "groove" | "ridge" => any = true,
+            w if w.starts_with('#') => l.color = color(w).unwrap_or([0; 3]),
+            w => {
+                if let Some(v) = len(w) {
+                    l.width = v;
+                }
+            }
+        }
+    }
+    (any && l.width > 0.0).then_some(l)
+}
+
+/// Text as it counts: runs of spaces are one.
+pub fn squeeze(out: &mut String, t: &str, space: &mut bool) {
+    for c in t.chars() {
+        if matches!(c, ' ' | '\t' | '\n' | '\r') {
+            if !*space {
+                out.push(' ');
+            }
+            *space = true;
+        } else {
+            out.push(c);
+            *space = false;
+        }
+    }
+}
+
+/// A number in one of the formats of lists and pages.
+pub fn numeral(n: i32, format: &str, sync: bool) -> String {
+    let name = match format {
+        "" => return String::new(),
+        "a" if sync && n > 0 => return char::from(b'a' + ((n - 1) % 26) as u8).to_string().repeat(((n - 1) / 26 + 1).min(50) as usize),
+        "A" if sync && n > 0 => return char::from(b'A' + ((n - 1) % 26) as u8).to_string().repeat(((n - 1) / 26 + 1).min(50) as usize),
+        // Letters as the columns of sheets count, not doubled.
+        "a" if n > 0 => return super::book::column(n as u32 - 1).to_lowercase(),
+        "A" if n > 0 => return super::book::column(n as u32 - 1),
+        "i" => "lowerRoman",
+        "I" => "upperRoman",
+        _ => "decimal",
+    };
+    super::props::number(n, name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values() {
+        assert_eq!((len("1in"), len("2.54cm"), len("1em"), len("12")), (Some(72.0), Some(72.0), Some(12.0), None));
+        assert_eq!(border("0.5pt solid #ff0000").map(|b| (b.width, b.color)), Some((0.5, [255, 0, 0])));
+        assert_eq!(border("none"), None);
+        assert_eq!((numeral(27, "a", true), numeral(27, "a", false), numeral(4, "I", false)), ("aa".into(), "aa".into(), "IV".into()));
+        let mut s = String::new();
+        let mut space = true;
+        squeeze(&mut s, "  a \n b", &mut space);
+        assert_eq!(s, "a b");
+    }
+
+    /// Styles come from their parents, lists count, notes and headers are
+    /// where they belong.
+    #[test]
+    fn text_in_one_file() {
+        let d = r##"<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" office:mimetype="application/vnd.oasis.opendocument.text">
+<office:styles><style:default-style style:family="paragraph"><style:text-properties fo:font-size="10pt"/></style:default-style>
+<style:style style:name="Big" style:family="paragraph"><style:text-properties fo:font-size="200%"/></style:style></office:styles>
+<office:automatic-styles><style:style style:name="P1" style:family="paragraph" style:parent-style-name="Big" style:master-page-name="M"/>
+<text:list-style style:name="L"><text:list-level-style-number text:level="1" style:num-format="1" style:num-suffix="."/><text:list-level-style-number text:level="2" style:num-format="a" text:display-levels="2"/></text:list-style>
+<style:page-layout style:name="pl"><style:page-layout-properties fo:page-width="10cm" fo:page-height="20cm" fo:margin="1cm"/></style:page-layout></office:automatic-styles>
+<office:master-styles><style:master-page style:name="M" style:page-layout-name="pl"><style:header><text:p>Top <text:page-number>1</text:page-number></text:p></style:header></style:master-page></office:master-styles>
+<office:body><office:text><text:p text:style-name="P1">Title</text:p><text:list text:style-name="L"><text:list-item><text:p>one</text:p><text:list><text:list-item><text:p>deep</text:p></text:list-item></text:list></text:list-item><text:list-item><text:p>two</text:p></text:list-item></text:list>
+<table:table><table:table-column table:number-columns-repeated="2"/><table:table-row><table:table-cell><text:p>A</text:p></table:table-cell><table:table-cell><text:p>B</text:p></table:table-cell></table:table-row></table:table>
+</office:text></office:body></office:document>"##;
+        let doc = open_flat(d.as_bytes()).unwrap();
+        assert_eq!((doc.format(), doc.page_count()), ("ODT", 1));
+        let (w, h) = doc.page_size(0);
+        assert!((w - 283.5).abs() < 0.2 && (h - 566.9).abs() < 0.2, "{w} {h}");
+        let words: Vec<String> = doc.page_text(0).split_whitespace().map(|s| s.to_string()).collect();
+        assert_eq!(words.join(" "), "Top 1 Title 1.one 1.adeep 2.two A B");
+    }
+}

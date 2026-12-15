@@ -20,6 +20,7 @@ mod formula;
 mod math;
 mod metafile;
 mod numfmt;
+pub(crate) mod odf;
 mod package;
 mod ppt;
 mod ppt95;

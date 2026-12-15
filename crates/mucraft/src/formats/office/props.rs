@@ -501,8 +501,13 @@ impl<'a> Styles<'a> {
 
     /// Applies a paragraph's style (the default one for `None`).
     pub fn apply_para(&self, id: Option<&'a str>, p: &mut ParaProps<'a>, r: &mut RunProps<'a>, theme: &'a Theme, lists: &Lists<'a>) {
+        let named = id;
         let id = id.filter(|i| self.by_id.contains_key(i)).or(self.default_para);
-        let Some(id) = id else { return };
+        let Some(id) = id else {
+            // Documents made from other formats have names only.
+            p.style = named.unwrap_or(p.style);
+            return;
+        };
         p.style = id;
         for s in self.chain(id) {
             if let Some(e) = s.child("pPr") {

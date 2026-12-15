@@ -106,6 +106,8 @@ pub struct Para {
     pub widow: bool,
     /// No space between paragraphs of the same style.
     pub contextual: bool,
+    /// The name of the style, for that.
+    pub style: String,
     /// Top, right, bottom, left, between.
     pub borders: [Option<Line>; 5],
     pub shade: Option<[u8; 3]>,
@@ -156,6 +158,7 @@ impl Default for Para {
             page_break_before: false,
             widow: true,
             contextual: false,
+            style: String::new(),
             borders: [None; 5],
             shade: None,
             rtl: false,
@@ -186,6 +189,9 @@ pub struct Section {
     /// The first page has a header and footer of its own.
     pub title: bool,
     pub valign: &'static str,
+    /// Borders around the page: top, right, bottom, left, with their
+    /// distance from its edge.
+    pub borders: [Option<Line>; 4],
 }
 
 impl Default for Section {
@@ -205,6 +211,7 @@ impl Default for Section {
             footers: [None; 3],
             title: false,
             valign: "top",
+            borders: [None; 4],
         }
     }
 }
@@ -321,6 +328,10 @@ pub struct Word {
     /// The formatting of the run before, with its XML.
     format: Option<(Chars, String)>,
     pub even_odd: bool,
+    /// The colour of the pages.
+    pub back: Option<[u8; 3]>,
+    /// Distance of the usual tab stops, when not half an inch.
+    pub tab: f32,
     /// Kinds of fonts ("roman", "swiss" or "modern"), to replace missing
     /// ones by.
     pub fonts: Vec<(String, &'static str)>,
@@ -342,6 +353,8 @@ impl Word {
             notes: Default::default(),
             format: None,
             even_odd: false,
+            back: None,
+            tab: 36.0,
             fonts: Vec::new(),
             title: String::new(),
             author: String::new(),
@@ -585,6 +598,15 @@ impl Word {
         id
     }
 
+    /// Adds a chart (a `chartSpace`); returns the id to show it by.
+    pub fn chart(&mut self, xml: String) -> u32 {
+        let id = self.id();
+        let name = format!("word/charts/c{id}.xml");
+        self.package.put(&name, xml.into_bytes());
+        let _ = write!(self.rels, "<Relationship Id=\"r{id}\" Type=\"/chart\" Target=\"/{name}\"/>");
+        id
+    }
+
     /// The drawing of a picture: its size, what is cut off its sides (left,
     /// top, right, bottom, as shares) and the clockwise turn in degrees.
     pub fn picture(id: u32, w: f32, h: f32, crop: [f32; 4], turn: f32) -> String {
@@ -693,7 +715,8 @@ impl Word {
             self.para(&Para::default(), &Chars::default());
         }
         let mut x = std::mem::take(&mut self.story.body);
-        x.insert_str(0, "<document><body>");
+        let back = self.back.map(|c| format!("<background color=\"{}\"/>", hex(c))).unwrap_or_default();
+        x.insert_str(0, &format!("<document>{back}<body>"));
         section_props(&mut x, last);
         x.push_str("</body></document>");
         let mut p = self.package;
@@ -716,7 +739,8 @@ impl Word {
         p.put("word/fontTable.xml", kinds.into_bytes());
         let _ = write!(self.rels, "<Relationship Id=\"fonts\" Type=\"/fontTable\" Target=\"/word/fontTable.xml\"/>");
         let even = if self.even_odd { "<evenAndOddHeaders/>" } else { "" };
-        p.put("word/settings.xml", format!("<settings>{even}<compat><doNotUseHTMLParagraphAutoSpacing/><compatSetting name=\"compatibilityMode\" val=\"15\"/></compat></settings>").into_bytes());
+        let shown = if self.back.is_some() { "<displayBackgroundShape/>" } else { "" };
+        p.put("word/settings.xml", format!("<settings>{shown}{even}<defaultTabStop val=\"{}\"/><compat><doNotUseHTMLParagraphAutoSpacing/><compatSetting name=\"compatibilityMode\" val=\"15\"/></compat></settings>", tw(self.tab)).into_bytes());
         let rels = format!("<Relationships>{}</Relationships>", self.rels).into_bytes();
         for part in self.shared {
             p.put(&format!("word/_rels/{}.rels", part.trim_start_matches("word/")), rels.clone());
@@ -801,6 +825,11 @@ fn char_props(s: &mut String, c: &Chars) {
 }
 
 fn para_props(s: &mut String, p: &Para) {
+    if !p.style.is_empty() {
+        s.push_str("<pStyle val=\"");
+        escape(s, &p.style);
+        s.push_str("\"/>");
+    }
     let mut on = |v: bool, n: &str| {
         if v {
             s.push_str(n);
@@ -901,6 +930,13 @@ fn section_props(s: &mut String, x: &Section) {
             let _ = write!(s, "<col w=\"{}\" space=\"{}\"/>", tw(*w), tw(*g));
         }
         s.push_str("</cols>");
+    }
+    if x.borders.iter().any(|b| b.is_some()) {
+        s.push_str("<pgBorders offsetFrom=\"page\">");
+        for (n, b) in ["top", "right", "bottom", "left"].into_iter().zip(&x.borders) {
+            line(s, n, b);
+        }
+        s.push_str("</pgBorders>");
     }
     let _ = write!(s, "<vAlign val=\"{}\"/>", x.valign);
     if x.title {

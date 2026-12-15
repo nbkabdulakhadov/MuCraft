@@ -78,6 +78,8 @@ struct State {
     opaque: bool,
     align: u32,
     winding: bool,
+    /// Arcs go with the clock.
+    clockwise: bool,
     pos: (f32, f32),
     clip: Option<Rect>,
     /// The clip's shape, where it is more than a rectangle.
@@ -128,7 +130,7 @@ impl Player<'_> {
                 back: [255; 3],
                 opaque: true,
                 align: 0,
-                winding: false,
+                winding: false, clockwise: false,
                 pos: (0.0, 0.0),
                 clip: None,
                 within: None,
@@ -245,7 +247,9 @@ impl Player<'_> {
         // Counterclockwise on the screen, from the first ray to the second.
         let a0 = param(r[0], r[1]);
         let mut sweep = param(r[2], r[3]) - a0;
-        if sweep >= 0.0 {
+        if self.s.clockwise {
+            sweep = sweep.rem_euclid(std::f32::consts::TAU);
+        } else if sweep >= 0.0 {
             sweep -= std::f32::consts::TAU;
         }
         let n = (sweep.abs() / 0.8).ceil().max(1.0) as usize;
@@ -762,6 +766,7 @@ fn emf_record(p: &mut Player, kind: u32, r: Bytes, whole: Bytes) {
         }
         18 => p.s.opaque = r.u32(0) == 2,
         19 => p.s.winding = r.u32(0) == 2,
+        57 => p.s.clockwise = r.u32(0) == 2,
         22 => p.s.align = r.u32(0),
         24 => p.s.text = r.color(0),
         25 => p.s.back = r.color(0),

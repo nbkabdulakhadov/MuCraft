@@ -96,9 +96,9 @@ pub enum AnyDocument {
 impl AnyDocument {
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<AnyDocument> {
         let p = path.as_ref();
-        let data = std::fs::read(p)?;
+        let data = crate::util::file::read(p)?;
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        Self::from_bytes_in(data, &ext, p.parent().map(|d| d.to_path_buf()))
+        Self::from_shared_in(data, &ext, p.parent().map(|d| d.to_path_buf()))
     }
 
     /// Detects the format from content (falling back to the extension).
@@ -109,12 +109,16 @@ impl AnyDocument {
     /// Like [`from_bytes`](Self::from_bytes); `dir` is where an HTML file's
     /// linked resources are.
     pub fn from_bytes_in(data: Vec<u8>, ext: &str, dir: Option<std::path::PathBuf>) -> Result<AnyDocument> {
+        Self::from_shared_in(Arc::from(data), ext, dir)
+    }
+
+    fn from_shared_in(data: Arc<[u8]>, ext: &str, dir: Option<std::path::PathBuf>) -> Result<AnyDocument> {
         let head = data[..data.len().min(1024)].to_vec();
         let is_pdf = head.windows(5).any(|w| w == b"%PDF-") || ext == "pdf";
         if is_pdf {
-            return Document::from_bytes(data).map(AnyDocument::Pdf);
+            return Document::from_shared(data).map(AnyDocument::Pdf);
         }
-        let shared: Arc<[u8]> = Arc::from(data);
+        let shared = data;
         if zip::Zip::is_zip(&shared) {
             let z = zip::Zip::open(shared.clone()).ok_or_else(|| Error::Syntax("bad zip archive".into()))?;
             if z.find("META-INF/container.xml").is_some() || z.find("mimetype").and_then(|e| z.read(e)).map(|m| m.starts_with(b"application/epub")).unwrap_or(false) {
@@ -126,6 +130,9 @@ impl AnyDocument {
             if office::is_office(&z) {
                 return Ok(AnyDocument::Other(office::open(z)?));
             }
+            if office::odf::is_odf(&z) {
+                return Ok(AnyDocument::Other(office::odf::open(z)?));
+            }
             // A zipped FictionBook (.fb2.zip).
             if let Some(e) = z.entries.iter().find(|e| e.name.to_ascii_lowercase().ends_with(".fb2")) {
                 if let Some(d) = z.read(e) {
@@ -136,6 +143,9 @@ impl AnyDocument {
         }
         let text_head = String::from_utf8_lossy(&head);
         let lower = text_head.to_ascii_lowercase();
+        if office::odf::is_flat(&text_head) {
+            return Ok(AnyDocument::Other(office::odf::open_flat(&shared)?));
+        }
         if lower.contains("<fictionbook") || ext == "fb2" {
             return Ok(AnyDocument::Other(Box::new(epub::Fb2Document::from_bytes(&shared)?)));
         }
