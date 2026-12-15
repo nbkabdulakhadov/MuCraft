@@ -1,0 +1,24 @@
+# Command line
+
+```sh
+mucraft info  file.pdf                      # version, metadata, encryption, page sizes
+mucraft draw  -r 150 -o page%d.png file.pdf 1-3,N
+mucraft draw  -F txt file.pdf               # text to stdout
+mucraft draw  -T 8 -r 300 -o p%d.png big.pdf   # on 8 threads (default: all cores)
+mucraft convert -o out.pdf letter.docx       # any document as PDF (default: letter.pdf)
+mucraft text  -p secret encrypted.pdf
+mucraft bench -r 150 -n 3 file.pdf          # rendering benchmark
+mucraft clean -z in.pdf out.pdf 1-10        # rewrite (compressed), first 10 pages
+mucraft clean -L -z in.pdf web.pdf          # linearized (fast web view); -O: object streams
+mucraft merge -o all.pdf a.pdf b.pdf 2-5 c.pdf N
+mucraft form  form.pdf                      # list fields
+mucraft fill  form.pdf filled.pdf name=Ali agree=Yes city=Samarkand   # incremental update (-g: rewrite)
+mucraft verify -t ca.pem signed.pdf        # check signatures and certificate trust (exit code 3 if invalid)
+mucraft sign  -c me.p12 -P pass -r "Approved" in.pdf signed.pdf   # sign (or -c cert.pem -k key.pem)
+mucraft sign  -c me.p12 -P pass --tsa http://tsa.example/ --ltv in.pdf ltv.pdf   # time-stamped, with validation data
+mucraft verify -o signed.pdf                # also check revocation online
+mucraft js    -r form.pdf                   # list (or with -r run) the document's JavaScript
+mucraft js    -r in.pdf -o out.pdf          # run it and save what the scripts changed
+mucraft redact -S "John Smith" -a 2:72,600,300,640 in.pdf out.pdf  # remove text, images and line art under the areas
+mucraft redact -m -s SECRET in.pdf marked.pdf   # mark for review; `mucraft redact marked.pdf out.pdf` applies the marks
+```
