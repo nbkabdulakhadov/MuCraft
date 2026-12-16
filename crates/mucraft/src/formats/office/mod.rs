@@ -32,6 +32,7 @@ mod ppt;
 mod ppt95;
 mod preset;
 mod props;
+mod publisher;
 mod quattro;
 mod rtf;
 mod slides;
@@ -126,6 +127,9 @@ pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
         }
         if let Some(p) = legacy::works::read_cfb(&c) {
             return word(p, "WPS");
+        }
+        if publisher::is_publisher(&c) {
+            return Some(publisher::read(&c).and_then(|p| slides::open(p, "ppt/presentation.xml", "PUB")).map(|d| Box::new(d) as Box<dyn PagedDocument>));
         }
         if c.has("VisioDocument") {
             return Some(vsd::open(&c).and_then(|p| slides::open(p, "ppt/presentation.xml", "VSD")).map(|d| Box::new(d) as Box<dyn PagedDocument>));

@@ -62,6 +62,12 @@ descriptions in [iWorkFileFormat](https://github.com/obriensp/iWorkFileFormat)
 (Peter Sobot) and [numbers-parser](https://github.com/masaccio/numbers-parser)
 (Jon Connell), all under the MIT licence.
 
+## Microsoft Publisher
+
+`crates/mucraft/src/formats/office/publisher.rs` is original code. How the
+blocks of text in these files are found was learnt from the documentation of
+[Apache POI](https://poi.apache.org/components/hpbf/) (Apache-2.0).
+
 ## Office preset shapes, PowerPoint 95
 
 `crates/mucraft/src/formats/office/ppt95.rs` follows the notes on the records
