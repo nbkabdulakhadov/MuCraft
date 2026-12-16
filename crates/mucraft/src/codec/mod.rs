@@ -36,18 +36,20 @@ mod pool {
     //! A process-wide pool of worker threads running borrowed closures.
     //! [`run_all`] returns only once every closure it was given has
     //! finished, which is what makes lending them non-`'static` data sound.
-    //! A caller waiting for its closures runs queued ones meanwhile, so
-    //! nested use cannot deadlock.
+    //! A caller waiting for its closures runs those still queued itself, so
+    //! nested use cannot deadlock. It leaves the closures of others alone:
+    //! they might wait for something that this caller is about to make (a
+    //! `OnceLock` that it fills, say).
 
     use std::collections::VecDeque;
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-    use std::time::Duration;
 
     type Task = Box<dyn FnOnce() + Send + 'static>;
 
     struct Pool {
-        queue: Mutex<VecDeque<Task>>,
+        /// Closures, each with the call that they belong to.
+        queue: Mutex<VecDeque<(usize, Task)>>,
         ready: Condvar,
         /// Workers started so far.
         workers: Mutex<usize>,
@@ -72,7 +74,7 @@ mod pool {
                     let task = {
                         let mut q = lock(&p.queue);
                         loop {
-                            if let Some(t) = q.pop_front() {
+                            if let Some((_, t)) = q.pop_front() {
                                 break t;
                             }
                             q = p.ready.wait(q).unwrap_or_else(|e| e.into_inner());
@@ -102,6 +104,7 @@ mod pool {
         }
         let p = pool(rest);
         let done = Arc::new(Done { state: Mutex::new((0, None)), cv: Condvar::new() });
+        let call = Arc::as_ptr(&done) as usize;
         for t in tasks {
             let d = done.clone();
             let job: Box<dyn FnOnce() + Send + 'a> = Box::new(move || {
@@ -117,7 +120,7 @@ mod pool {
             // return (or unwind) before the counter shows that every job
             // has run to its end, so what the job borrows outlives it.
             let job: Task = unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + 'a>, Task>(job) };
-            lock(&p.queue).push_back(job);
+            lock(&p.queue).push_back((call, job));
             p.ready.notify_one();
         }
         let r = catch_unwind(AssertUnwindSafe(first));
@@ -125,16 +128,17 @@ mod pool {
             if lock(&done.state).0 == rest {
                 break;
             }
-            // Help with queued work (ours or anyone's) while waiting.
-            let next = lock(&p.queue).pop_front();
-            if let Some(t) = next {
+            let next = {
+                let mut q = lock(&p.queue);
+                q.iter().position(|j| j.0 == call).and_then(|i| q.remove(i))
+            };
+            if let Some((_, t)) = next {
                 t();
                 continue;
             }
+            // The others run on other threads.
             let g = lock(&done.state);
-            if g.0 < rest {
-                let _ = done.cv.wait_timeout(g, Duration::from_micros(200));
-            }
+            drop(done.cv.wait_while(g, |g| g.0 < rest));
         }
         if let Some(e) = lock(&done.state).1.take() {
             resume_unwind(e);
@@ -197,4 +201,26 @@ pub(crate) fn par_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], f: F
         }
     }
     out.into_iter().map(|r| r.expect("every item is mapped")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::par_map;
+    use std::sync::OnceLock;
+
+    /// Work that waits for what another thread makes in parallel: that one
+    /// must not take up more of the waiting work itself.
+    #[test]
+    fn parallel_work_within_a_lock() {
+        let items: Vec<u32> = (0..40).collect();
+        for _ in 0..50 {
+            let made: OnceLock<u32> = OnceLock::new();
+            let part = |i: &u32| {
+                std::thread::sleep(std::time::Duration::from_micros(50));
+                *i
+            };
+            let r = par_map(&items, |i| i + made.get_or_init(|| par_map(&items, part).iter().sum::<u32>()));
+            assert_eq!(r[1], 781);
+        }
+    }
 }
