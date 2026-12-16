@@ -424,7 +424,7 @@ pub fn set<'a>(c: &Context<'a>, body: El<'a>, styles: &[El<'a>], d: Defaults, wi
                 "m" | "oMath" | "oMathPara" => {
                     let m = super::math::read(k);
                     let st = |italic: bool, s: f32| RunFormat { latin: "Cambria Math", italic, size: r.size * s, ..r.clone() }.style(c, scale);
-                    pieces.push(super::math::object(c.fonts, &m, &st));
+                    pieces.push(super::math::object(c.fonts, &m, &st, false));
                     continue;
                 }
                 _ => continue,

@@ -121,11 +121,13 @@ type Styler<'s> = &'s dyn Fn(bool, f32) -> Arc<CharStyle>;
 struct Setter<'s> {
     fonts: &'s Fonts,
     style: Styler<'s>,
+    flat: bool,
 }
 
-/// The equation as an object in a line of text.
-pub fn object(fonts: &Fonts, n: &Node, style: Styler) -> Piece {
-    let s = Setter { fonts, style }.set(n, 1.0);
+/// The equation as an object in a line of text; `flat` ones have small
+/// fractions, to keep in the line.
+pub fn object(fonts: &Fonts, n: &Node, style: Styler, flat: bool) -> Piece {
+    let s = Setter { fonts, style, flat }.set(n, 1.0);
     // Stands on its lowest point; the line adds its depth.
     let d = Draw::group(Matrix::translate(0.0, -s.down), s.draws);
     Piece::Object { w: s.w + 1.0, h: s.up, depth: s.down, draws: Arc::new(vec![d]) }
@@ -211,7 +213,7 @@ impl Setter<'_> {
                 out
             }
             Node::Frac(a, b, bar) => {
-                let kk = if k < 1.0 { small } else { k * 0.9 };
+                let kk = if k < 1.0 || self.flat { small } else { k * 0.9 };
                 let (a, b) = (self.set(a, kk), self.set(b, kk));
                 let w = a.w.max(b.w) + em * 0.2;
                 let mut out = Set::default();

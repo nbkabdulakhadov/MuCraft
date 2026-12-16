@@ -989,7 +989,7 @@ impl<'a> Doc<'a> {
                         r.size *= scale;
                         self.char_style(&r, back)
                     };
-                    out.pieces.push(super::math::object(self.fonts, &m, &st));
+                    out.pieces.push(super::math::object(self.fonts, &m, &st, false));
                 }
                 _ => {}
             }

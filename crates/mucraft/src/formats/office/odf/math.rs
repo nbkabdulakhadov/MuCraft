@@ -39,6 +39,7 @@ pub fn of_object(o: &Odf, e: El, _: &Chars) -> Option<String> {
 pub fn alone(xml: &str, size: f32, color: [u8; 3]) -> Option<(OfficeDocument, [f32; 3])> {
     let d = Dom::parse(xml.as_bytes().to_vec());
     let m = Dom::parse(formula(d.root()).into_bytes());
+    let flat = d.root().attr("display") != Some("block") && d.root().attr("displaystyle") != Some("true");
     let res = Resources::new(Package::empty(), Fonts::new());
     let style = |italic: bool, k: f32| {
         let mut c = CharStyle::plain(&res.fonts, "Cambria Math", size * k);
@@ -46,7 +47,7 @@ pub fn alone(xml: &str, size: f32, color: [u8; 3]) -> Option<(OfficeDocument, [f
         c.color = color;
         Arc::new(c)
     };
-    let Piece::Object { w, h, depth, draws } = math::object(&res.fonts, &math::read(m.root()), &style) else { return None };
+    let Piece::Object { w, h, depth, draws } = math::object(&res.fonts, &math::read(m.root()), &style, flat) else { return None };
     let all = [w, h + depth, depth];
     let items = vec![Draw::group(Matrix::translate(0.0, all[1]), draws.to_vec())];
     (w > 0.0 && all[1] > 0.0).then(|| (OfficeDocument::new("MML", vec![Page { size: (w, all[1]), items }], res), all))
