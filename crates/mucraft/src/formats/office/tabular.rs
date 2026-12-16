@@ -572,6 +572,19 @@ fn lotus_format(f: u8) -> String {
     }
 }
 
+/// The format codes of Works for Windows: digits in three bits, then the
+/// kind in five.
+fn works_format(f: u8) -> String {
+    match (f & 31, f >> 5) {
+        (k @ 0..=4, n) => lotus_format(k << 4 | n),
+        (5, 4) => "h:mm".into(),
+        (5, 5) => "h:mm:ss".into(),
+        (6, 0) => "m/d/yyyy".into(),
+        (10, n) => "0".repeat(n as usize + 1),
+        _ => String::new(),
+    }
+}
+
 /// Labels start with a character that says where they stand.
 fn label(b: &[u8], page: u16) -> (String, &'static str) {
     let b = &b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())];
@@ -591,9 +604,12 @@ fn lotus(d: &[u8]) -> Option<(&'static str, Package)> {
     let version = match (u16_at(0), u16_at(2)) {
         (0, 2 | 0x1A..=0x1C) => u16_at(4),
         (0xFF, 2) => u16_at(4),
+        (0x54FF, 2) => 0x0404,
         _ => return None,
     };
-    let works = u16_at(0) == 0xFF;
+    // A database of Works 4 has its names of fields in a row of their own.
+    let fields = u16_at(0) == 0x54FF;
+    let works = u16_at(0) == 0xFF || fields;
     // Lotus 1 and 2, Symphony; Quattro; Lotus 3 and later.
     let kind = match version {
         0x0404..=0x0406 => "WK1",
@@ -630,12 +646,15 @@ fn lotus(d: &[u8]) -> Option<(&'static str, Package)> {
                 let f = r.first().copied().unwrap_or(0);
                 let name = r.get(2..).unwrap_or(&[]);
                 let n = name.iter().position(|c| *c == 0).unwrap_or(0);
-                fonts.push(Font { name: codepage::decode(1252, &name[..n]), bold: f & 1 != 0, italic: f & 2 != 0, underline: f & 4 != 0, ..plain().font });
+                // Colours go by the alphabet.
+                let color = [None, None, Some([0, 0, 255]), Some([0, 255, 255]), Some([0, 255, 0]), Some([255, 0, 255]), Some([255, 0, 0]), Some([255, 255, 0])].get((f >> 4) as usize).copied().flatten();
+                let size = if r.len() >= 38 { (v16(36) as f32 / 2.0).clamp(4.0, 200.0) } else { plain().font.size };
+                fonts.push(Font { name: codepage::decode(1252, &name[..n]), size, color, bold: f & 1 != 0, italic: f & 2 != 0, underline: f & 4 != 0, ..plain().font });
                 continue;
             }
             0x545A if works => {
                 let across = match r.get(1).copied().unwrap_or(0) & 0x0C { 4 => "left", 8 => "center", 12 => "right", _ => "" };
-                let l = Look { font: fonts.get(v16(4) as usize).cloned().unwrap_or(plain().font), format: lotus_format(r.first().copied().unwrap_or(0xFF)), across, ..plain() };
+                let l = Look { font: fonts.get(v16(4) as usize).cloned().unwrap_or(plain().font), format: works_format(r.first().copied().unwrap_or(0xFF)), across, ..plain() };
                 styles.push(b.look(&l));
                 continue;
             }
@@ -717,13 +736,19 @@ fn lotus(d: &[u8]) -> Option<(&'static str, Package)> {
             }
             continue;
         }
+        if fields && id == 0x0B && n >= 24 {
+            // A name of a whole column.
+            let name = r.get(..16).unwrap_or(&[]);
+            sheets[0].set(0, v16(16) as u32, Value::Text(label(name, 1252).0), 0);
+            continue;
+        }
         // Format, column and row come first in cells.
         let (format, col, row) = (r.first().copied().unwrap_or(0xF1), v16(1) as u32, v16(3) as u32);
         let s = &mut sheets[0];
         if works && !styles.is_empty() && matches!(id, 0x0D..=0x10 | 0x545B | 0x33) {
             // The look follows the place.
             let st = styles.get(v16(4) as usize).copied().unwrap_or(0);
-            let (col, row) = (v16(0) as u32, v16(2) as u32);
+            let (col, row) = (v16(0) as u32, v16(2) as u32 + fields as u32);
             let body = r.get(6..).unwrap_or(&[]);
             match id {
                 0x0F => s.set(row, col, Value::Text(label(body, 1252).0), st),

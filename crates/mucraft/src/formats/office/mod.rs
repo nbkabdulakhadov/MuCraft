@@ -30,6 +30,7 @@ mod ppt;
 mod ppt95;
 mod preset;
 mod props;
+mod quattro;
 mod rtf;
 mod slides;
 mod table;
@@ -107,6 +108,9 @@ pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
                 Err(e) => Some(Err(e)),
             };
         }
+        if let Some(p) = legacy::works::read_cfb(&c) {
+            return word(p, "WPS");
+        }
         if c.has("VisioDocument") {
             return Some(vsd::open(&c).and_then(|p| slides::open(p, "ppt/presentation.xml", "VSD")).map(|d| Box::new(d) as Box<dyn PagedDocument>));
         }
@@ -114,9 +118,14 @@ pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
             let p = if ppt95::is_old(&s) { ppt95::read(&c, &s) } else { ppt::read(&c) };
             return Some(p.and_then(|p| slides::open(p, "ppt/presentation.xml", "PPT")).map(|d| Box::new(d) as Box<dyn PagedDocument>));
         }
-        return None;
+        // Quattro Pro 7 and later, and Works 4.
+        let p = match c.stream("PerfectOffice_MAIN").or_else(|| c.stream("NativeContent_MAIN")) {
+            Some(s) => quattro::read(&s),
+            None => c.stream("MN0").and_then(|s| tabular::read(&s, "")),
+        };
+        return p.map(|(kind, p)| xlsx::open(p, "xl/workbook.xml", kind));
     }
-    if let Some((kind, p)) = tabular::read(d, ext) {
+    if let Some((kind, p)) = quattro::read(d).or_else(|| tabular::read(d, ext)) {
         return Some(xlsx::open(p, "xl/workbook.xml", kind));
     }
     None
