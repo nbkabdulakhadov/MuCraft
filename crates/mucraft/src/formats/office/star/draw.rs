@@ -451,7 +451,7 @@ fn polygons(r: &[u8], kind: u16) -> Vec<Vec<(f32, f32, bool)>> {
 
 fn gradient(g: &Gradient) -> String {
     let [a, b] = g.colors;
-    let stop = |s: &mut String, at: f32, c: [u8; 3]| drop(write!(s, "<gs pos=\"{}\"><srgbClr val=\"{}\"/></gs>", (at.clamp(0.0, 1.0) * 100_000.0) as i32, hex(c)));
+    let stop = |s: &mut String, at: f32, c: [u8; 3]| s.push_str(&format!("<gs pos=\"{}\"><srgbClr val=\"{}\"/></gs>", (at.clamp(0.0, 1.0) * 100_000.0) as i32, hex(c)));
     let mut s = String::from("<gradFill><gsLst>");
     let end = match g.kind {
         0 | 1 => {

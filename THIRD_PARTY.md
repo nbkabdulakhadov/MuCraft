@@ -53,6 +53,15 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+## Documents of Apple iWork
+
+`crates/mucraft/src/formats/office/iwork/` is original code. What the numbered
+fields of the messages in documents since 2013 mean was learnt from the
+descriptions in [iWorkFileFormat](https://github.com/obriensp/iWorkFileFormat)
+(Sean Patrick O'Brien), [keynote-parser](https://github.com/psobot/keynote-parser)
+(Peter Sobot) and [numbers-parser](https://github.com/masaccio/numbers-parser)
+(Jon Connell), all under the MIT licence.
+
 ## Office preset shapes, PowerPoint 95
 
 `crates/mucraft/src/formats/office/ppt95.rs` follows the notes on the records

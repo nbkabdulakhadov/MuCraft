@@ -5,8 +5,8 @@ use std::panic;
 /// A zip archive with its entries stored, one XML part of it corrupted.
 fn corrupt_zip(d: &[u8], rnd: &mut dyn FnMut() -> u64) -> Option<Vec<u8>> {
     let z = mucraft::formats::zip::Zip::open(std::sync::Arc::from(d))?;
-    let xml: Vec<usize> = z.entries.iter().enumerate().filter(|(_, e)| e.name.ends_with(".xml") || e.name.ends_with(".rels") || e.name.ends_with("html")).map(|(i, _)| i).collect();
-    let pick = xml[(rnd() as usize) % xml.len().max(1)];
+    let xml: Vec<usize> = z.entries.iter().enumerate().filter(|(_, e)| e.name.ends_with(".xml") || e.name.ends_with(".rels") || e.name.ends_with("html") || e.name.ends_with(".apxl") || e.name.ends_with(".iwa")).map(|(i, _)| i).collect();
+    let pick = *xml.get((rnd() as usize) % xml.len().max(1))?;
     let (mut out, mut dir) = (Vec::new(), Vec::new());
     for (i, e) in z.entries.iter().enumerate() {
         let mut data = z.read(e)?;
@@ -16,7 +16,8 @@ fn corrupt_zip(d: &[u8], rnd: &mut dyn FnMut() -> u64) -> Option<Vec<u8>> {
                     break;
                 }
                 let p = (rnd() as usize) % data.len();
-                match rnd() % 6 {
+                // Packed parts still open with a byte of text changed.
+                match if e.name.ends_with(".iwa") { 0 } else { rnd() % 6 } {
                     0 => data[p] = rnd() as u8,
                     // Numbers are what layouts choke on.
                     1 => {

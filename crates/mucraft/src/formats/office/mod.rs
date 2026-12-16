@@ -19,6 +19,7 @@ mod flow;
 pub mod fonts;
 mod formula;
 mod hwp;
+mod iwork;
 mod legacy;
 mod math;
 mod metafile;
@@ -150,6 +151,15 @@ pub fn open_hwpx(z: Zip) -> Result<Box<dyn PagedDocument>> {
     Ok(Box::new(docx::open_made(hwp::read_hwpx(&z)?, "HWPX")?))
 }
 
+/// Whether a zip archive is a document of Apple Pages, Numbers or Keynote.
+pub fn is_iwork(z: &Zip) -> bool {
+    iwork::is_iwork(z)
+}
+
+pub fn open_iwork(z: Zip) -> Result<Box<dyn PagedDocument>> {
+    iwork::open(z)
+}
+
 pub fn open(z: Zip) -> Result<Box<dyn PagedDocument>> {
     let p = package::Package::new(z);
     let main = p.main_part().ok_or_else(|| Error::Unsupported("Office package without a document".into()))?;
@@ -171,10 +181,14 @@ mod tests {
     use super::draw::{Draw, OfficeDocument};
     use super::*;
     use crate::geom::Matrix;
-    use std::sync::Arc;
 
     /// A zip archive of stored entries.
     pub(super) fn zip(files: &[(&str, &str)]) -> Zip {
+        let files: Vec<(&str, &[u8])> = files.iter().map(|f| (f.0, f.1.as_bytes())).collect();
+        Zip::open(zip_of(&files).into()).unwrap()
+    }
+
+    pub(super) fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
         let (mut out, mut dir) = (Vec::new(), Vec::new());
         for (name, data) in files {
             let mut head = Vec::new();
@@ -182,14 +196,14 @@ mod tests {
                 head.extend(v.to_le_bytes());
             }
             let n = data.len() as u32;
-            head.extend([crate::filter::checksum::crc32(data.as_bytes()), n, n].iter().flat_map(|v| v.to_le_bytes()));
+            head.extend([crate::filter::checksum::crc32(data), n, n].iter().flat_map(|v| v.to_le_bytes()));
             head.extend((name.len() as u16).to_le_bytes());
             head.extend([0, 0]);
             let at = out.len() as u32;
             out.extend(b"PK\x03\x04");
             out.extend(&head);
             out.extend(name.bytes());
-            out.extend(data.bytes());
+            out.extend(*data);
             dir.extend(b"PK\x01\x02\x14\x00");
             dir.extend(&head);
             dir.extend([0u8; 10]);
@@ -203,7 +217,7 @@ mod tests {
         out.extend((dir.len() as u32).to_le_bytes());
         out.extend(at.to_le_bytes());
         out.extend([0, 0]);
-        Zip::open(Arc::from(out)).unwrap()
+        out
     }
 
     #[test]

@@ -8,7 +8,7 @@ It is a clean-room alternative to MuPDF: written from the public specifications,
 
 ## What it does
 
-- **Opens** PDF, Word, Excel and PowerPoint (new and old formats), OpenDocument and OpenOffice.org 1 files, Hangul (HWP and HWPX), WordPerfect, Windows Write, Text602 and Pocket Word documents, Visio and AutoCAD DXF drawings, PostScript and EPS, CGM, RTF, CSV, EPUB, Kindle (MOBI, AZW3) and Palm books, FB2, HTML, Markdown, plain text, MathML, XPS, SVG, comic books and images
+- **Opens** PDF, Word, Excel and PowerPoint (new and old formats), OpenDocument and OpenOffice.org 1 files, Apple Keynote, Pages and Numbers, Hangul (HWP and HWPX), WordPerfect, Windows Write, Text602 and Pocket Word documents, Visio and AutoCAD DXF drawings, PostScript and EPS, CGM, RTF, CSV, EPUB, Kindle (MOBI, AZW3) and Palm books, FB2, HTML, Markdown, plain text, MathML, XPS, SVG, comic books and images
 - **Draws** pages as images and **extracts** their text
 - **Converts** any of these to PDF, with the text still searchable
 - **Edits** PDF: clean, merge, linearize, fill forms, redact, run JavaScript

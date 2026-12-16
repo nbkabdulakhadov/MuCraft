@@ -145,6 +145,9 @@ impl AnyDocument {
             if office::odf::is_odf(&z) {
                 return Ok(AnyDocument::Other(office::odf::open(z)?));
             }
+            if office::is_iwork(&z) && ext != "cbz" {
+                return Ok(AnyDocument::Other(office::open_iwork(z)?));
+            }
             // A zipped FictionBook (.fb2.zip).
             if let Some(e) = z.entries.iter().find(|e| e.name.to_ascii_lowercase().ends_with(".fb2")) {
                 if let Some(d) = z.read(e) {
