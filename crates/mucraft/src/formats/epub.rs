@@ -2952,6 +2952,31 @@ impl HtmlDocument {
     }
 }
 
+/// A book whose files were taken out of a container of another kind.
+pub struct Book {
+    pub kind: &'static str,
+    pub title: String,
+    pub author: String,
+    /// The names of its chapters in order.
+    pub spine: Vec<String>,
+    pub files: std::collections::HashMap<String, Vec<u8>>,
+    /// The style that everything starts from.
+    pub css: &'static str,
+}
+
+impl Book {
+    /// A book without chapters.
+    pub fn new(kind: &'static str, css: &'static str) -> Book {
+        Book { kind, title: String::new(), author: String::new(), spine: Vec::new(), files: Default::default(), css }
+    }
+
+    pub fn chapter(&mut self, name: &str, html: &str) {
+        // This says that it is UTF-8, whatever the file says itself.
+        self.files.insert(name.to_string(), ["\u{FEFF}", html].concat().into_bytes());
+        self.spine.push(name.to_string());
+    }
+}
+
 /// The paper that `@page` rules ask for.
 fn page_of(decls: &[(String, String)]) -> Paper {
     let mut p = SHEET;
@@ -3166,25 +3191,29 @@ impl EpubDocument {
         if spine.is_empty() {
             return Err(Error::Syntax("EPUB has an empty spine".into()));
         }
-        let mut fonts = Fonts::new();
-        let mut lay = Layout::new(&mut fonts, paper().margin[3], page_w() - paper().margin[1], true);
-        let mut first_chapter = true;
-        let read = |p: &str| zip.read_name(p);
-        for path in spine.iter() {
-            let Some(data) = zip.read_name(path) else { continue };
-            let Some(html) = super::html::parse_document(&data) else { continue };
-            if !first_chapter {
-                lay.new_page();
+        let mut d = Self::chapters("EPUB", title, &spine, &|p| zip.read_name(p), "");
+        d.author = opf.find("creator").map(|t| t.text()).unwrap_or_default();
+        Ok(d)
+    }
+
+    pub fn from_book(b: &Book) -> EpubDocument {
+        let mut d = Self::chapters(b.kind, b.title.clone(), &b.spine, &|p| b.files.get(p).cloned(), b.css);
+        d.author = b.author.clone();
+        d
+    }
+
+    /// Lays out chapters, each on a page of its own.
+    fn chapters(kind: &'static str, title: String, spine: &[String], read: &dyn Fn(&str) -> Option<Vec<u8>>, css: &str) -> EpubDocument {
+        reflow(kind, title, BOOK, |lay| {
+            let mut first = true;
+            for path in spine {
+                let Some(html) = read(path).and_then(|d| super::html::parse_document(&d)) else { continue };
+                if !std::mem::take(&mut first) {
+                    lay.new_page();
+                }
+                layout_html(lay, &html, path, read, css);
             }
-            first_chapter = false;
-            layout_html(&mut lay, &html, path, &read, "");
-        }
-        let mut pages = std::mem::take(&mut lay.pages);
-        if pages.is_empty() {
-            pages.push(Page::default());
-        }
-        let author = opf.find("creator").map(|t| t.text()).unwrap_or_default();
-        Ok(EpubDocument { paper: BOOK, pages, fonts: std::sync::Mutex::new(fonts), title, author, kind: "EPUB", places: Default::default() })
+        })
     }
 }
 

@@ -9,6 +9,7 @@ pub mod html;
 pub mod image_doc;
 mod markdown;
 pub mod office;
+mod palm;
 pub mod ps;
 pub mod svg;
 pub mod svg_filter;
@@ -149,6 +150,9 @@ impl AnyDocument {
                 }
             }
             return Ok(AnyDocument::Other(Box::new(image_doc::ImageDocument::from_zip(z)?)));
+        }
+        if let Some(b) = palm::open(&shared) {
+            return Ok(AnyDocument::Other(Box::new(b?)));
         }
         let text_head = String::from_utf8_lossy(&head);
         let lower = text_head.to_ascii_lowercase();

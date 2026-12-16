@@ -38,7 +38,7 @@ mod text;
 mod vector;
 mod visio;
 mod vsd;
-mod word;
+pub mod word;
 mod xls;
 mod xlsb;
 mod xlsx;
