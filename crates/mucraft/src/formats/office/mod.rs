@@ -196,6 +196,15 @@ mod tests {
         Zip::open(Arc::from(out)).unwrap()
     }
 
+    #[test]
+    fn pictures_in_documents_are_no_pages() {
+        let what = |f: &[(&str, &str)]| crate::formats::image_doc::not_pictures(&zip(f));
+        assert!(what(&[("a/1.JPG", ""), ("a/2.png", ""), ("ComicInfo.xml", ""), ("a/.DS_Store", "")]).is_none());
+        assert!(what(&[("index.apxl", ""), ("QuickLook/Thumbnail.jpg", "")]).unwrap().contains("Apple"));
+        assert!(what(&[("Index/Document.iwa", ""), ("preview.jpg", "")]).unwrap().contains("Apple"));
+        assert!(what(&[("content/data.bin", ""), ("preview.png", "")]).is_some());
+    }
+
     const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
     fn docx(body: &str, more: &[(&str, &str)]) -> OfficeDocument {

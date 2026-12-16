@@ -151,6 +151,10 @@ impl AnyDocument {
                     return Ok(AnyDocument::Other(Box::new(epub::open_fb2(&d)?)));
                 }
             }
+            // Documents of other programs have pictures in them, too.
+            if let Some(what) = image_doc::not_pictures(&z).filter(|_| ext != "cbz") {
+                return Err(Error::Unsupported(what.into()));
+            }
             return Ok(AnyDocument::Other(Box::new(image_doc::ImageDocument::from_zip(z)?)));
         }
         if let Some(b) = palm::open(&shared) {

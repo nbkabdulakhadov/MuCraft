@@ -256,6 +256,21 @@ const EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "jp2", "j2k", "jpx", "jpf", "jb2", "jbig2", "tif", "tiff", "gif", "webp", "bmp", "jxr", "wdp", "hdp", "pbm", "pgm", "ppm", "pnm", "pam", "pfm", "psd", "tga", "pcx",
 ];
 
+/// What an archive is that holds more than pictures and notes about them.
+pub fn not_pictures(z: &Zip) -> Option<&'static str> {
+    let names = || z.entries.iter().map(|e| e.name.to_ascii_lowercase()).filter(|n| !n.ends_with('/') && !n.starts_with("__macosx"));
+    let apple = |n: &str| matches!(n, "index.xml" | "index.xml.gz" | "index.apxl" | "index.apxl.gz" | "presentation.apxl" | "presentation.apxl.gz" | "index.zip") || n.ends_with(".iwa");
+    if names().any(|n| apple(&n)) {
+        return Some("a document of Apple Pages, Numbers or Keynote");
+    }
+    let notes = ["xml", "txt", "nfo", "json", "db", "ini", "url", "sfv", "md", "acbf", "htm", "html", "css", "opf"];
+    let other = |n: &str| {
+        let file = n.rsplit('/').next().unwrap_or(n);
+        !file.starts_with('.') && !file.rsplit_once('.').is_some_and(|(_, e)| EXTENSIONS.contains(&e) || notes.contains(&e))
+    };
+    names().any(|n| other(&n)).then_some("an archive with other files than pictures")
+}
+
 /// Width and height from the header of common formats.
 fn quick_size(d: &[u8]) -> Option<(u32, u32)> {
     if d.starts_with(&[0xFF, 0xD8]) {
