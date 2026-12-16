@@ -2,6 +2,7 @@
 //! with the attributes and styles in a stream of their own.
 
 mod calc;
+mod draw;
 mod pool;
 mod writer;
 
@@ -16,4 +17,9 @@ pub fn writer(c: &Cfb) -> Option<Package> {
 /// A spreadsheet of StarCalc.
 pub fn calc(c: &Cfb) -> Option<Package> {
     calc::read(&c.stream("StarCalcDocument")?, &c.stream("SfxStyleSheets").unwrap_or_default())
+}
+
+/// A drawing of StarDraw, or slides of StarImpress.
+pub fn draw(c: &Cfb) -> Option<Package> {
+    draw::read(&c.stream("StarDrawDocument3")?, &c.stream("SfxStyleSheets").unwrap_or_default())
 }

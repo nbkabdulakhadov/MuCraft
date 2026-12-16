@@ -112,6 +112,9 @@ pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
         if c.has("StarWriterDocument") {
             return star::writer(&c).and_then(|p| word(p, "SDW"));
         }
+        if c.has("StarDrawDocument3") {
+            return star::draw(&c).map(|p| slides::open(p, "ppt/presentation.xml", "SDA").map(|d| Box::new(d) as Box<dyn PagedDocument>));
+        }
         if c.has("StarCalcDocument") {
             return star::calc(&c).map(|p| xlsx::open(p, "xl/workbook.xml", "SDC"));
         }

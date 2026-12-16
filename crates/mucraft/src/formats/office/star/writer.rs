@@ -3,7 +3,7 @@
 
 use super::super::package::Package;
 use super::super::word::{Cell, Chars, LineHeight, Para, Row, Section, TabStop, Table, Word};
-use super::pool::{bytes_at, text, u16_at, u32_at, Pool};
+use super::pool::{bytes_at, color, text, u16_at, u32_at, Pool};
 
 const TWIPS: f32 = 1.0 / 20.0;
 
@@ -64,18 +64,6 @@ fn kind(which: u16) -> u16 {
         0x5011 => 10001,
         w => w,
     }
-}
-
-fn color(b: &[u8], at: usize) -> Option<[u8; 3]> {
-    const NAMED: [[u8; 3]; 16] = [
-        [0, 0, 0], [0, 0, 128], [0, 128, 0], [0, 128, 128], [128, 0, 0], [128, 0, 128], [128, 128, 0], [128, 128, 128], //
-        [192, 192, 192], [0, 0, 255], [0, 255, 0], [0, 255, 255], [255, 0, 0], [255, 0, 255], [255, 255, 0], [255, 255, 255],
-    ];
-    let n = u16_at(b, at);
-    if n & 0x8000 != 0 {
-        return (b.len() >= at + 8).then(|| [1, 2, 3].map(|i| (u16_at(b, at + 2 * i) >> 8) as u8));
-    }
-    NAMED.get(n as usize).copied()
 }
 
 /// A level of a list.

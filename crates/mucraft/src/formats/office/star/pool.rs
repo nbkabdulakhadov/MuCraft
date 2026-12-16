@@ -37,6 +37,19 @@ pub fn text(b: &[u8], set: u16) -> String {
     crate::util::codepage::decode(page, b)
 }
 
+/// A colour: one of sixteen, or its parts.
+pub fn color(b: &[u8], at: usize) -> Option<[u8; 3]> {
+    const NAMED: [[u8; 3]; 16] = [
+        [0, 0, 0], [0, 0, 128], [0, 128, 0], [0, 128, 128], [128, 0, 0], [128, 0, 128], [128, 128, 0], [128, 128, 128], //
+        [192, 192, 192], [0, 0, 255], [0, 255, 0], [0, 255, 255], [255, 0, 0], [255, 0, 255], [255, 255, 0], [255, 255, 255],
+    ];
+    let n = u16_at(b, at);
+    if n & 0x8000 != 0 {
+        return (b.len() >= at + 8).then(|| [1, 2, 3].map(|i| (u16_at(b, at + 2 * i) >> 8) as u8));
+    }
+    NAMED.get(n as usize).copied()
+}
+
 /// Attributes by the number of their kind, which all programs of the
 /// suite share.
 pub type Set<'a> = Vec<(u16, &'a [u8])>;
@@ -83,9 +96,11 @@ impl<'a> Pool<'a> {
         let mut p = Pool::default();
         let head = |q: usize| matches!(u16_at(d, q), 0xBBBB | 0x1111);
         let mut at = (0..d.len().min(64)).find(|q| head(*q)).unwrap_or(d.len());
-        while head(at) {
-            let end = at + 14 + (u32_at(d, at + 10) >> 8) as usize;
-            let mut q = at + 14;
+        // Only the first has a head; pools that it hands on to come after it.
+        at += 10;
+        while d.get(at) == Some(&1) && d.get(at + 4) == Some(&0x10) {
+            let end = at + 4 + (u32_at(d, at) >> 8) as usize;
+            let mut q = at + 4;
             // Its name comes first.
             q += 4 + (u32_at(d, q) >> 8) as usize;
             while q < end.min(d.len()) {
@@ -95,7 +110,7 @@ impl<'a> Pool<'a> {
                     match tag {
                         0x3000 => {
                             for i in parts(c, 8).map(|p| p.1).unwrap_or_default() {
-                                p.items.insert((which, u16_at(i, 0)), (slot, version, i.get(4..).unwrap_or(&[])));
+                                p.items.insert((which, u16_at(i, 0)), (if slot == 0 { which } else { slot }, version, i.get(4..).unwrap_or(&[])));
                             }
                         }
                         0x5000 => {
@@ -141,11 +156,11 @@ impl<'a> Pool<'a> {
     }
 
     /// The attributes of a style with those of its parents, the nearest
-    /// last.
+    /// last; `family` 0 is any.
     pub fn whole(&self, name: &str, family: u16) -> Set<'a> {
         let mut chain = Vec::new();
         let mut n = name;
-        while let Some(s) = self.styles.iter().find(|s| s.name == n && s.family == family) {
+        while let Some(s) = self.styles.iter().find(|s| s.name == n && (family == 0 || s.family == family)) {
             chain.push(s);
             n = &s.parent;
             if n.is_empty() || chain.len() > 20 {
