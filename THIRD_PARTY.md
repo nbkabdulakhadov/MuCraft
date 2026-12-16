@@ -1,12 +1,14 @@
 # Third-party material
 
 MuCraft's code is original and MIT-licensed, except for the JPEG XR
-decoder (below). It embeds two data files:
+decoder (below). It embeds these data files:
 
 | File | Source | License |
 |---|---|---|
 | `crates/mucraft/data/glyphlist.txt` | Adobe Glyph List (agl-aglfn) | BSD-3-Clause, Copyright 2002-2019 Adobe — header preserved in the file |
 | `crates/mucraft/data/zapfdingbats.txt` | ITC Zapf Dingbats Glyph List (agl-aglfn) | BSD-3-Clause, Copyright 2002-2019 Adobe — header preserved in the file |
+| `crates/mucraft/src/filter/brotli.dict` | The dictionary of the Brotli format (RFC 7932, Appendix A), packed | MIT, Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors |
+| `crates/mucraft/src/formats/web/breaks.bin` | Classes of characters from the Unicode Character Database 15.0, packed | Unicode License v3, Copyright 1991-2022 Unicode, Inc. |
 
 No fonts, ICC profiles or CMap resources are bundled. Substitute fonts for
 non-embedded PDF fonts (e.g. URW base35, Liberation, DejaVu) and predefined

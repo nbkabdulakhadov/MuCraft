@@ -19,6 +19,7 @@ pub enum ImageCodec {
 fn canonical(name: &[u8]) -> &[u8] {
     match name {
         b"Fl" => b"FlateDecode",
+        b"Br" => b"BrotliDecode",
         b"LZW" => b"LZWDecode",
         b"AHx" => b"ASCIIHexDecode",
         b"A85" => b"ASCII85Decode",
@@ -97,6 +98,7 @@ fn apply_one(
             let (out, _err) = filter::flate_decode(&data, hint);
             predict(out, params)
         }
+        b"BrotliDecode" => predict(filter::brotli::decode(&data, hint).0, params),
         b"LZWDecode" => {
             let (out, _err) = filter::lzw_decode(&data, pint(params, b"EarlyChange", 1) != 0);
             predict(out, params)

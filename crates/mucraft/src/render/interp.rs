@@ -1386,6 +1386,7 @@ pub(crate) fn read_inline(doc: &Document, lex: &mut Lexer<'_>, res: Option<&Dict
             b"A85" => b"ASCII85Decode",
             b"LZW" => b"LZWDecode",
             b"Fl" => b"FlateDecode",
+            b"Br" => b"BrotliDecode",
             b"RL" => b"RunLengthDecode",
             b"CCF" => b"CCITTFaxDecode",
             b"DCT" => b"DCTDecode",

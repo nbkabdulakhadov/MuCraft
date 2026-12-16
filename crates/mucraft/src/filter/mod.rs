@@ -4,6 +4,7 @@
 //! return everything decoded up to the problem plus `Some(error)`.
 
 pub mod ascii;
+pub mod brotli;
 pub mod checksum;
 pub mod deflate;
 pub mod inflate;

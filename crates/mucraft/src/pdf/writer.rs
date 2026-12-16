@@ -36,6 +36,7 @@ pub struct PdfWriter {
 
 const GENERIC_FILTERS: &[&[u8]] = &[
     b"FlateDecode", b"Fl", b"LZWDecode", b"LZW", b"ASCII85Decode", b"A85", b"ASCIIHexDecode", b"AHx", b"RunLengthDecode", b"RL",
+    b"BrotliDecode", b"Br",
 ];
 
 impl PdfWriter {
