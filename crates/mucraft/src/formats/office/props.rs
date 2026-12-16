@@ -284,6 +284,8 @@ pub struct ParaProps<'a> {
     pub keep_lines: bool,
     pub page_break_before: bool,
     pub widow: bool,
+    /// Lines may end within Korean words.
+    pub break_words: bool,
     pub contextual: bool,
     /// List and level.
     pub num: Option<(i32, usize)>,
@@ -312,6 +314,7 @@ impl Default for ParaProps<'_> {
             keep_lines: false,
             page_break_before: false,
             widow: true,
+            break_words: false,
             contextual: false,
             num: None,
             borders: [None; 5],
@@ -421,6 +424,7 @@ impl<'a> ParaProps<'a> {
                 "keepLines" => self.keep_lines = on(e),
                 "pageBreakBefore" => self.page_break_before = on(e),
                 "widowControl" => self.widow = on(e),
+                "wordWrap" => self.break_words = !on(e),
                 "contextualSpacing" => self.contextual = on(e),
                 "pBdr" => {
                     for b in e.elements() {

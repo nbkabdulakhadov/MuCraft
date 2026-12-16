@@ -206,7 +206,7 @@ pub fn open(package: Package, main: &str) -> Result<OfficeDocument> {
 
 fn plain_row(f: &Flow, w: f32) -> Row {
     let parts = f.parts.iter().map(|p| flow::Part { top: p.top, bottom: p.bottom, draws: p.draws.clone() }).collect();
-    let cell = Cell { x: 0.0, w, pad: [0.0; 4], shade: None, valign: 0.0, flow: Flow { parts, h: f.h, floats: Vec::new() }, full: None };
+    let cell = Cell { x: 0.0, w, pad: [0.0; 4], shade: None, fill: None, valign: 0.0, flow: Flow { parts, h: f.h, floats: Vec::new() }, full: None };
     Row { h: f.h, cells: vec![cell], cant_split: false, keep_next: false, top: Vec::new(), bottom: Vec::new(), sides: Vec::new() }
 }
 
@@ -608,6 +608,11 @@ impl<'a> Doc<'a> {
         Rules { notes: &[], add_spaces: self.add_spaces }
     }
 
+    /// The DrawingML fill within an element.
+    pub fn fill(&self, e: El, part: &Part<'_>) -> Option<super::draw::Fill> {
+        drawing::fill_in(e, &self.colors(), part.rels).flatten()
+    }
+
     fn colors(&self) -> Colors<'_> {
         Colors { theme: self.theme, map: if self.map.is_empty() { None } else { Some(&self.map) }, placeholder: None }
     }
@@ -827,6 +832,7 @@ impl<'a> Doc<'a> {
             .enumerate()
             .map(|(i, (pieces, anchors, notes, then))| {
                 let shaped = Shaped::new(self.fonts, &pieces, &end_style, p.rtl);
+                let shaped = if p.break_words { shaped } else { shaped.keep_words() };
                 let mut ls = ls.clone();
                 if i > 0 {
                     ls.first = 0.0;

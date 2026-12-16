@@ -466,6 +466,7 @@ pub fn build<'a>(doc: &Doc<'a>, e: El<'a>, width: f32, part: &DocPart<'_>, base:
                     pad: pads[r][k],
                     // Cells that go on have the colour of where they start.
                     shade: if c.merge == Merge::Goes { (0..r).rev().find_map(|q| rows[q].2.iter().position(|d| d.col == c.col && d.merge == Merge::Start).map(|i| shades[q][i])).flatten() } else { shades[r][k] },
+                    fill: c.pr.and_then(|p| p.child("cellFill")).filter(|_| c.merge != Merge::Goes).and_then(|f| doc.fill(f, part)),
                     valign: match c.pr.and_then(|p| p.val("vAlign")).or_else(|| chain.iter().rev().find_map(|s| s.child("tcPr")?.val("vAlign"))) {
                         Some("center") => 0.5,
                         Some("bottom") => 1.0,

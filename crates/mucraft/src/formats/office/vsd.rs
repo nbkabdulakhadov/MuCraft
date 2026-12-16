@@ -725,7 +725,7 @@ fn curve(b: Bytes) -> String {
 }
 
 /// The picture that an embedded object keeps of itself.
-fn presentation(d: &[u8]) -> Option<Vec<u8>> {
+pub fn presentation(d: &[u8]) -> Option<Vec<u8>> {
     let c = Cfb::open(d)?;
     let s = c.stream("\u{2}OlePres000")?;
     let b = Bytes(&s);

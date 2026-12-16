@@ -411,6 +411,18 @@ impl Shaped {
         }
     }
 
+    /// Lets lines end only between Korean words, not within them.
+    pub fn keep_words(mut self) -> Shaped {
+        let hangul = |c: char| matches!(c as u32, 0x1100..=0x11FF | 0x3131..=0x318E | 0xAC00..=0xD7AF);
+        for i in 1..self.cells.len() {
+            let (a, b) = (&self.cells[i - 1], &self.cells[i]);
+            if self.breaks[i - 1] && a.kind == Kind::Glyph && b.kind == Kind::Glyph && (hangul(a.c) && (hangul(b.c) || b.c.is_ascii()) || hangul(b.c) && a.c.is_ascii_alphanumeric()) {
+                self.breaks[i - 1] = false;
+            }
+        }
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.cells.iter().all(|c| matches!(c.kind, Kind::Mark(_)))
     }

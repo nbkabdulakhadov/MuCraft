@@ -107,6 +107,8 @@ pub struct Para {
     pub keep_lines: bool,
     pub page_break_before: bool,
     pub widow: bool,
+    /// Lines may end within Korean words.
+    pub break_words: bool,
     /// No space between paragraphs of the same style.
     pub contextual: bool,
     /// The name of the style, for that.
@@ -160,6 +162,7 @@ impl Default for Para {
             keep_lines: false,
             page_break_before: false,
             widow: true,
+            break_words: false,
             contextual: false,
             style: String::new(),
             borders: [None; 5],
@@ -229,6 +232,8 @@ pub struct Cell {
     /// Top, right, bottom, left.
     pub borders: [Option<Line>; 4],
     pub shade: Option<[u8; 3]>,
+    /// A fill of DrawingML, for a gradient or a picture.
+    pub fill: String,
     pub pad: Option<[f32; 4]>,
     pub valign: &'static str,
     /// "btLr" or "tbRl" for turned text.
@@ -427,6 +432,12 @@ impl Word {
         self.story.runs.push_str(xml);
     }
 
+    /// Adds paragraphs, as [`close`](Self::close) returns them.
+    pub fn paragraphs(&mut self, xml: &str) {
+        self.story.last = None;
+        self.story.body.push_str(xml);
+    }
+
     /// Takes the runs of the open paragraph out, to put them elsewhere.
     pub fn take_runs(&mut self) -> String {
         std::mem::take(&mut self.story.runs)
@@ -566,6 +577,9 @@ impl Word {
                     b.push_str("</tcBorders>");
                 }
                 shade(b, c.shade);
+                if !c.fill.is_empty() {
+                    let _ = write!(b, "<cellFill>{}</cellFill>", c.fill);
+                }
                 if let Some(p) = &c.pad {
                     b.push_str("<tcMar>");
                     sides(b, p);
@@ -866,6 +880,7 @@ fn para_props(s: &mut String, p: &Para) {
     };
     on(p.widow, "<widowControl/>");
     on(!p.widow, "<widowControl val=\"0\"/>");
+    on(p.break_words, "<wordWrap val=\"0\"/>");
     if p.borders.iter().any(|b| b.is_some()) {
         s.push_str("<pBdr>");
         for (n, l) in ["top", "right", "bottom", "left", "between"].into_iter().zip(&p.borders) {

@@ -126,6 +126,10 @@ impl AnyDocument {
         let shared = data;
         if zip::Zip::is_zip(&shared) {
             let z = zip::Zip::open(shared.clone()).ok_or_else(|| Error::Syntax("bad zip archive".into()))?;
+            // They have a container like books.
+            if office::is_hwpx(&z) {
+                return Ok(AnyDocument::Other(office::open_hwpx(z)?));
+            }
             if z.find("META-INF/container.xml").is_some() || z.find("mimetype").and_then(|e| z.read(e)).map(|m| m.starts_with(b"application/epub")).unwrap_or(false) {
                 return Ok(AnyDocument::Other(epub::EpubDocument::open(z)?));
             }

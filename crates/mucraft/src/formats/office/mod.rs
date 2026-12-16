@@ -18,6 +18,7 @@ mod escher;
 mod flow;
 mod fonts;
 mod formula;
+mod hwp;
 mod legacy;
 mod math;
 mod metafile;
@@ -80,6 +81,12 @@ pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
     if xls::is_bare(d) {
         return Some(xls::read(d, Default::default()).and_then(|p| xlsx::open(p, "xl/workbook.xml", "XLS")));
     }
+    if hwp::is_hwp3(d) {
+        return match hwp::read_hwp3(d) {
+            Ok(p) => word(p, "HWP"),
+            Err(e) => Some(Err(e)),
+        };
+    }
     if let Some((kind, p)) = legacy::read(d, ext) {
         return p.map_or_else(|e| Some(Err(e)), |p| word(p, kind));
     }
@@ -94,6 +101,12 @@ pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
         if let Some(s) = c.stream("Workbook").or_else(|| c.stream("Book")) {
             return Some(xls::read(&s, c.summary()).and_then(|p| xlsx::open(p, "xl/workbook.xml", "XLS")));
         }
+        if c.stream("FileHeader").is_some_and(|h| h.starts_with(b"HWP Document File")) {
+            return match hwp::read_hwp(&c) {
+                Ok(p) => word(p, "HWP"),
+                Err(e) => Some(Err(e)),
+            };
+        }
         if c.has("VisioDocument") {
             return Some(vsd::open(&c).and_then(|p| slides::open(p, "ppt/presentation.xml", "VSD")).map(|d| Box::new(d) as Box<dyn PagedDocument>));
         }
@@ -107,6 +120,15 @@ pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
         return Some(xlsx::open(p, "xl/workbook.xml", kind));
     }
     None
+}
+
+/// Whether a zip archive is a Hangul document.
+pub fn is_hwpx(z: &Zip) -> bool {
+    hwp::is_hwpx(z)
+}
+
+pub fn open_hwpx(z: Zip) -> Result<Box<dyn PagedDocument>> {
+    Ok(Box::new(docx::open_made(hwp::read_hwpx(&z)?, "HWPX")?))
 }
 
 pub fn open(z: Zip) -> Result<Box<dyn PagedDocument>> {

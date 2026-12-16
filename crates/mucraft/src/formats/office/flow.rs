@@ -2,7 +2,7 @@
 //! cells and text boxes as well as in the columns of pages, with floating
 //! objects and footnotes.
 
-use super::draw::{draw_line, Draw, Pen};
+use super::draw::{draw_line, Draw, Fill, Pen};
 use super::props::{Border, BorderKind};
 use super::text::{Line, LineStyle, Shaped, Spot};
 use crate::geom::{Matrix, Rect};
@@ -122,6 +122,8 @@ pub struct Cell {
     pub w: f32,
     pub pad: [f32; 4],
     pub shade: Option<[u8; 3]>,
+    /// A background of more than one colour.
+    pub fill: Option<Fill>,
     /// 0 top, 0.5 centre, 1 bottom.
     pub valign: f32,
     /// What is in it; nothing for a cell that goes on from above.
@@ -888,6 +890,11 @@ impl<'a> Filler<'a> {
         for c in &row.cells {
             if let Some(s) = c.shade {
                 out.push(Draw::Rect { r: Rect::new(x + c.x, y, x + c.x + c.w, y + h), color: s, alpha: 1.0 });
+            }
+            if let Some(f) = &c.fill {
+                let mut p = Path::new();
+                p.rect(0.0, 0.0, c.w, c.full.unwrap_or(h).max(h));
+                out.push(Draw::group(Matrix::translate(x + c.x, y), vec![Draw::Path { path: Arc::new(p), even_odd: false, fill: Some(f.clone()), pen: None, m: Matrix::IDENTITY }]));
             }
         }
         for c in &row.cells {

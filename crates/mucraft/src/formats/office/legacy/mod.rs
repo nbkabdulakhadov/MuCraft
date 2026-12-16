@@ -1,7 +1,7 @@
 //! Documents of word processors that are no longer made. Each is read into
 //! a Word document (see [`super::word`]), which is then laid out.
 
-mod equation;
+pub mod equation;
 mod flow;
 mod wp;
 mod wp4;
