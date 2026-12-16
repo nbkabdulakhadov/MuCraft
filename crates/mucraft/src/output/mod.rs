@@ -468,18 +468,25 @@ fn embed(f: &Font) -> (String, FontFile, Vec<u8>, Vec<u8>) {
     let gids: Vec<Option<u32>> = f.codes.iter().map(|c| c.map(|c| c.0)).collect();
     let file = f.font.program.as_ref().map_or(FontFile::Cff(Vec::new()), |p| subset(p, &name, &gids));
     let mut s = String::from("/CIDInit/ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo<</Registry(Adobe)/Ordering(UCS)/Supplement 0>>def\n/CMapName/Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n");
-    let chars: Vec<(usize, char)> = f
+    let chars: Vec<(usize, String)> = f
         .codes
         .iter()
         .enumerate()
-        .filter_map(|(i, c)| Some((i, char::from_u32(c.as_ref()?.1).filter(|&c| c != '\0')?)))
+        .filter_map(|(i, c)| {
+            let c = c.as_ref()?.1;
+            let t = match char::from_u32(c) {
+                Some('\0') => return None,
+                Some(c) => crate::formats::office::plain_char(c).to_string(),
+                None => f.font.cluster_text(c)?.to_string(),
+            };
+            Some((i, t))
+        })
         .collect();
     for part in chars.chunks(100) {
         let _ = writeln!(s, "{} beginbfchar", part.len());
         for (i, c) in part {
             let _ = write!(s, "<{i:04X}><");
-            let c = crate::formats::office::plain_char(*c);
-            for u in c.encode_utf16(&mut [0; 2]) {
+            for u in c.encode_utf16() {
                 let _ = write!(s, "{u:04X}");
             }
             s.push_str(">\n");

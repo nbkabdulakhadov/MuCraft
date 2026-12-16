@@ -6,7 +6,9 @@
 //! `PATH`).
 
 use crate::font::data::FontData;
-use crate::font::{encodings, glyphlist};
+use crate::font::sfnt::SfntFont;
+use crate::font::shape::{Shaper, Tag};
+use crate::font::{encodings, glyphlist, otl};
 use crate::render::font::{FontProgram, PdfFont};
 use crate::render::fontsub::{self, classify, load_cjk, load_cjk_style, Cjk, Family};
 use std::collections::HashMap;
@@ -33,6 +35,8 @@ pub struct Face {
     /// Bold is what was asked for.
     pub bold: bool,
     pub fake_italic: bool,
+    /// What shapes text with it.
+    shaper: Shaper,
     direct: OnceLock<Vec<(u32, f32)>>,
     others: RwLock<HashMap<char, Option<(u32, f32)>>>,
 }
@@ -52,9 +56,44 @@ impl Face {
             fake_bold: bold && !sub.style.0,
             bold,
             fake_italic: italic && !sub.style.1,
+            shaper: Shaper::default(),
             direct: OnceLock::new(),
             others: RwLock::default(),
         }
+    }
+
+    /// A face of a font that came with a document.
+    pub fn of(program: Arc<FontProgram>, style: Style, real: Style) -> Face {
+        Face::new(program, &Found::new(PathBuf::new(), real), style.0, style.1)
+    }
+
+    pub fn sfnt(&self) -> Option<&SfntFont> {
+        match self.program.as_deref()? {
+            FontProgram::Sfnt(s) | FontProgram::OpenTypeCff(s, _) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Characters of one script and direction as glyphs, with distances in
+    /// em.
+    pub fn shape(&self, text: &[char], rtl: bool, lang: Tag, features: &[(Tag, u32)]) -> Vec<otl::Glyph> {
+        let glyph = |c: char| self.glyph(c).map_or(0, |g| g.0);
+        let Some(f) = self.sfnt() else {
+            let one = |(i, &c): (usize, &char)| {
+                let (gid, adv) = self.glyph(c).unwrap_or((0, 0.0));
+                let mut g = otl::Glyph::new(gid, c as u32, i as u32);
+                g.adv = adv;
+                g
+            };
+            return text.iter().enumerate().map(one).collect();
+        };
+        let mut g = self.shaper.shape(f, &glyph, text, rtl, lang, features);
+        for g in &mut g {
+            g.adv *= self.scale * self.squeeze;
+            g.dx *= self.scale * self.squeeze;
+            g.dy *= self.scale;
+        }
+        g
     }
 
     fn find(&self, c: char) -> Option<(u32, f32)> {
@@ -409,6 +448,29 @@ impl Fonts {
         self.faces.write().unwrap().entry(key).or_insert(f).clone()
     }
 
+    /// The face of a family that is installed itself, or as one with the
+    /// same metrics.
+    pub fn exact(&self, family: &str, bold: bool, italic: bool) -> Option<Arc<Face>> {
+        const SAME: [&str; 15] = [
+            "arial", "helvetica", "arialmt", "timesnewroman", "times", "couriernew", "courier", "calibri", "cambria", "arialnarrow", "liberationserif", "liberationsans", "liberationmono", //
+            "dejavusans", "dejavusansmono",
+        ];
+        let name = normal(family);
+        let found = if SAME.contains(&&name[..]) {
+            Self::installed(&name, (bold, italic))
+        } else {
+            let plain = family.replace(' ', "");
+            let files = [(&plain[..], DASH), (&plain[..], DASH_OTF), (&plain[..], DEJAVU)];
+            pick(&files, (bold, italic)).or_else(|| Self::named(&name, (bold, italic)))
+        }?;
+        let key = (format!("={family}"), (bold, italic));
+        if let Some(f) = self.faces.read().unwrap().get(&key) {
+            return Some(f.clone());
+        }
+        let f = Arc::new(Face::new(program(&found.path, found.index)?, &found, bold, italic));
+        Some(self.faces.write().unwrap().entry(key).or_insert(f).clone())
+    }
+
     fn load(&self, family: &str, style: Style) -> Arc<Face> {
         let name = normal(family);
         {
@@ -459,6 +521,10 @@ impl Fonts {
         if let Some(f) = pick(&[(name, DASH), (name, DASH_OTF), (name, DEJAVU)], style) {
             return Some(f);
         }
+        Self::named(name, style)
+    }
+
+    fn named(name: &str, style: Style) -> Option<Found> {
         let v = by_name().get(name)?;
         let (p, i, b, it) = v.iter().max_by_key(|(p, _, b, i)| (*b == style.0) as u8 * 2 + (*i == style.1) as u8 * 2 + p.to_string_lossy().contains("Regular") as u8)?;
         Some(Found { index: *i, ..Found::new(p.clone(), (*b, *it)) })

@@ -3,11 +3,15 @@
 pub mod afm;
 pub mod cff;
 pub mod cmap;
+mod compose;
 pub mod data;
 pub mod encodings;
 pub mod glyphlist;
+mod indic;
+pub mod otl;
 pub mod outline;
 pub mod sfnt;
+pub mod shape;
 pub mod std_strings;
 pub mod subset;
 pub mod type1;

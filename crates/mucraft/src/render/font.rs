@@ -248,7 +248,12 @@ pub struct PdfFont {
     outlines: Mutex<crate::util::FxHashMap<u32, Option<Arc<Path>>>>,
     /// Horizontal glyph scale per code to match /Widths (substituted fonts).
     hscale: Vec<f32>,
+    /// What glyphs stand for that are more than one character.
+    clusters: Mutex<Vec<Arc<str>>>,
 }
+
+/// Codes from here on are of [`PdfFont::cluster`].
+const CLUSTERS: u32 = 0x11_0000;
 
 impl std::fmt::Debug for PdfFont {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -309,7 +314,27 @@ impl PdfFont {
             type3: None,
             outlines: Mutex::default(),
             hscale: Vec::new(),
+            clusters: Mutex::default(),
         }
+    }
+
+    /// A code for a glyph that stands for several characters.
+    pub fn cluster(&self, text: &str) -> u32 {
+        let mut c = text.chars();
+        if let (Some(a), None) = (c.next(), c.next()) {
+            return a as u32;
+        }
+        let mut l = self.clusters.lock().unwrap();
+        let i = l.iter().position(|t| **t == *text).unwrap_or_else(|| {
+            l.push(text.into());
+            l.len() - 1
+        });
+        CLUSTERS + i as u32
+    }
+
+    /// The characters of such a code.
+    pub fn cluster_text(&self, code: u32) -> Option<Arc<str>> {
+        self.clusters.lock().unwrap().get(code.checked_sub(CLUSTERS)? as usize).cloned()
     }
 
     pub fn load(doc: &Document, font_obj: &Object) -> Option<Arc<PdfFont>> {
@@ -543,6 +568,7 @@ impl PdfFont {
             type3: None,
             outlines: Mutex::new(Default::default()),
             hscale,
+            clusters: Mutex::default(),
         })
     }
 
@@ -597,6 +623,7 @@ impl PdfFont {
             type3: Some(Type3Font { char_procs, resources, matrix, names }),
             outlines: Mutex::new(Default::default()),
             hscale: vec![1.0; 256],
+            clusters: Mutex::default(),
         })
     }
 
@@ -726,6 +753,7 @@ impl PdfFont {
             type3: None,
             outlines: Mutex::new(Default::default()),
             hscale: Vec::new(),
+            clusters: Mutex::default(),
         })
     }
 
