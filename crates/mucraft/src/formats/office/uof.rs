@@ -6,7 +6,7 @@ use super::book::{self, Book, Look, Sheet, Value};
 use super::deck::{paragraph, Bullet, Deck, Lines, Run};
 use super::dom::{Dom, El};
 use super::package::Package;
-use super::word::{self, emu, hex, Cell, Chars, Float, Line, LineHeight, Para, Row, Section, Spot, TabStop, Table, Word};
+use super::word::{emu, hex, Cell, Chars, Float, Line, LineHeight, Para, Row, Section, Spot, TabStop, Table, Word};
 use crate::util::base64_decode;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;

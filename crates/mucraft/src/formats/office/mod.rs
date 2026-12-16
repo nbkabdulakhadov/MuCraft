@@ -7,6 +7,7 @@ mod body;
 mod book;
 mod cfb;
 mod chart;
+mod corel;
 mod deck;
 mod doc;
 mod doc6;
@@ -84,6 +85,9 @@ pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
     }
     if xls::is_bare(d) {
         return Some(xls::read(d, Default::default()).and_then(|p| xlsx::open(p, "xl/workbook.xml", "XLS")));
+    }
+    if let Some((kind, p)) = corel::read(d) {
+        return Some(p.and_then(|p| slides::open(p, "ppt/presentation.xml", kind)).map(|d| Box::new(d) as Box<dyn PagedDocument>));
     }
     if hwp::is_hwp3(d) {
         return match hwp::read_hwp3(d) {
@@ -173,6 +177,15 @@ pub fn is_iwork(z: &Zip) -> bool {
 
 pub fn open_iwork(z: Zip) -> Result<Box<dyn PagedDocument>> {
     iwork::open(z)
+}
+
+/// Whether a zip archive is a drawing of CorelDRAW X4 or later.
+pub fn is_cdr(z: &Zip) -> bool {
+    corel::main_part(z).is_some()
+}
+
+pub fn open_cdr(z: Zip) -> Result<Box<dyn PagedDocument>> {
+    Ok(Box::new(slides::open(corel::read_zip(&z)?, "ppt/presentation.xml", "CDR")?))
 }
 
 pub fn open(z: Zip) -> Result<Box<dyn PagedDocument>> {

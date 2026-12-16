@@ -133,6 +133,9 @@ impl AnyDocument {
             if office::is_hwpx(&z) {
                 return Ok(AnyDocument::Other(office::open_hwpx(z)?));
             }
+            if office::is_cdr(&z) {
+                return Ok(AnyDocument::Other(office::open_cdr(z)?));
+            }
             if z.find("META-INF/container.xml").is_some() || z.find("mimetype").and_then(|e| z.read(e)).map(|m| m.starts_with(b"application/epub")).unwrap_or(false) {
                 return Ok(AnyDocument::Other(epub::open(z)?));
             }
