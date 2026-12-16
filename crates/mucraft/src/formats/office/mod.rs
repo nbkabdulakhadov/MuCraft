@@ -33,6 +33,7 @@ mod props;
 mod quattro;
 mod rtf;
 mod slides;
+mod star;
 mod table;
 mod tabular;
 mod text;
@@ -107,6 +108,12 @@ pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
                 Ok(p) => word(p, "HWP"),
                 Err(e) => Some(Err(e)),
             };
+        }
+        if c.has("StarWriterDocument") {
+            return star::writer(&c).and_then(|p| word(p, "SDW"));
+        }
+        if c.has("StarCalcDocument") {
+            return star::calc(&c).map(|p| xlsx::open(p, "xl/workbook.xml", "SDC"));
         }
         if let Some(p) = legacy::works::read_cfb(&c) {
             return word(p, "WPS");
