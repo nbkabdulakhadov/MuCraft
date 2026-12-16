@@ -697,6 +697,9 @@ impl Style {
         if now != was && !self.text.sized {
             self.font(|f| f.size *= if now { 13.0 / 16.0 } else { 16.0 / 13.0 });
         }
+        // An em of the height of lines is that of the final size.
+        let font = decls.iter().rposition(|d| *d.name == *"font").map_or(0, |i| i + 1);
+        decls[font..].iter().filter(|d| *d.name == *"line-height").for_each(|d| run(self, d));
         decls.iter().filter(|d| !first(&d.name) && !d.name.starts_with("--")).for_each(|d| run(self, d));
     }
 

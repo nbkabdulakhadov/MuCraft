@@ -356,6 +356,8 @@ pub struct Maker<'a> {
     /// The text of the sheets, for drawings in the page.
     css: String,
     depth: u32,
+    /// Laid out as old browsers did.
+    old: bool,
 }
 
 /// The sheet of the browser itself.
@@ -375,7 +377,7 @@ impl<'a> Maker<'a> {
             let x = Index::new(&s);
             (s, x)
         });
-        Maker { dom, sheets, fonts, load, path: path.into(), media, rem: 16.0, counters: Vec::new(), level: 0, quotes: 0, pics: RefCell::default(), css, depth: 0 }
+        Maker { dom, sheets, fonts, load, path: path.into(), media, rem: 16.0, counters: Vec::new(), level: 0, quotes: 0, pics: RefCell::default(), css, depth: 0, old: quirks > 1 }
     }
 
     /// The declarations for an element (or for a part that rules add to
@@ -626,6 +628,61 @@ impl<'a> Maker<'a> {
         }
     }
 
+    /// A picture that is not there: its text, with a sign before it.
+    fn missing(&self, el: &Element, named: bool, inline: bool, n: &mut Node) {
+        let mut s = (*n.style).clone();
+        let alt = el.attr("alt");
+        let text = alt.or(el.attr("title")).unwrap_or("");
+        let given = |v: &Size| matches!(v, Size::Len(_));
+        let size = (given(&s.own.width), given(&s.own.height));
+        // One whose size is known keeps it.
+        let boxed = if self.old { size.0 || size.1 } else { size.0 && size.1 && alt.is_none_or(str::is_empty) };
+        let child = |s: &Style, f: &dyn Fn(&mut Own)| {
+            let mut c = s.child();
+            f(&mut c.own);
+            Rc::new(c)
+        };
+        let mut sign = !text.is_empty() || alt.is_none() && named;
+        if boxed {
+            if !size.0 {
+                s.own.width = s.own.height.clone();
+            }
+            if !size.1 {
+                s.own.height = s.own.width.clone();
+            }
+            let small = |v: &Size| matches!(v, Size::Len(Len::Px(v)) if *v < 18.0);
+            sign &= !small(&s.own.width) && !small(&s.own.height);
+            s.own.hidden = true;
+        } else if inline {
+            (s.own.width, s.own.height) = (Size::Auto, Size::Auto);
+        }
+        let mut kids = Vec::new();
+        if sign {
+            let style = child(&s, &|o| {
+                (o.display, o.float) = (Display::Block, Side::Left);
+                (o.width, o.height) = (Size::Len(Len::Px(16.0)), Size::Len(Len::Px(16.0)));
+            });
+            let sign = drawing(xml::parse(SIGN).unwrap_or_default(), "", [0, 0, 0], &|_| None);
+            kids.push(Node::new(style, Kind::Picture(sign.map(Rc::new))));
+        }
+        if !text.is_empty() {
+            kids.push(Node::new(child(&s, &|_| {}), Kind::Text(text.into())));
+        }
+        if boxed {
+            let whole = Size::Len(Len::Pct(1.0));
+            let style = child(&s, &|o| {
+                o.display = Display::Block;
+                (o.width, o.height) = (whole.clone(), whole.clone());
+                (o.border_box, o.border, o.pens) = (true, [1.0; 4], [Pen::Solid; 4]);
+                o.border_colors = [Some([192, 192, 192, 255]); 4];
+                o.padding = std::array::from_fn(|_| Len::Px(1.0));
+            });
+            kids = vec![Node { kids, ..Node::new(style, Kind::Box) }];
+        }
+        n.style = Rc::new(s);
+        n.kids = kids;
+    }
+
     /// What is in an element.
     fn fill(&mut self, e: usize, s: &Rc<Style>, n: &mut Node) {
         let dom = self.dom;
@@ -643,6 +700,16 @@ impl<'a> Maker<'a> {
             "img" | "image" | "embed" | "object" | "video" | "input" if it.tag != "input" || el.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image")) => {
                 let src = self.source(e);
                 let pic = src.as_deref().and_then(|s| self.picture(s));
+                let inline = s.own.display == Display::Inline;
+                if inline {
+                    let mut b = (**s).clone();
+                    b.own.display = Display::InlineBlock;
+                    n.style = Rc::new(b);
+                }
+                if pic.is_none() && matches!(it.tag, "img" | "image" | "input") && self.media.print {
+                    self.missing(el, src.is_some(), inline, n);
+                    return;
+                }
                 if pic.is_none() && it.tag == "object" {
                     // What it has for those who cannot show it.
                     self.children(e, s, n);
@@ -1075,6 +1142,9 @@ fn recase(e: &mut Element) {
 }
 
 /// A drawing in SVG as a picture.
+/// The sign of a picture that is missing: a torn sheet with a hill.
+const SIGN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M1.5 1.5h8l5 5v2l-3 2.5-2.500-2-3 3-1.500-1-1.500 1.500h-1.500z" fill="#cfe3fb"/><path d="M1.500 12.500c2-4 5-4 7.500-2.500l-3 3-1.500-1-1.500 1.500z" fill="#5ba84a"/><path d="M1.500 14.500v-13h8l5 5v2M9.500 1.500v5h5M1.500 14.500l1.500-1 1.500-1.500 1.500 1 3-3 2.500 2 3-2.500" fill="none" stroke="#8a929b"/></svg>"##;
+
 fn drawing(mut root: Element, css: &str, color: [u8; 3], load: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<Pic> {
     if root.tag() != "svg" {
         root = root.find("svg")?.clone();

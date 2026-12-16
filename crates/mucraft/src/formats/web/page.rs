@@ -115,8 +115,11 @@ fn lead(f: &Frag, depth: u32) -> f32 {
         let k = f.kids.iter().filter(|k| matches!(k.frag.what, What::Line)).nth(need - 1).unwrap();
         return k.y + k.frag.h;
     }
-    let first = f.kids.iter().filter(|k| is_box(&k.frag) && !is_placed(&k.frag) && k.frag.h > 0.0 && k.frag.style.own.float == Side::None).min_by(|a, b| a.y.total_cmp(&b.y));
+    let flows = |k: &&Kid| is_box(&k.frag) && !is_placed(&k.frag) && k.frag.style.own.float == Side::None;
+    let first = f.kids.iter().filter(flows).min_by(|a, b| a.y.total_cmp(&b.y));
     match first {
+        // After one that takes no room a page may end, too.
+        Some(k) if k.frag.h <= 0.0 && f.kids.iter().filter(flows).any(|k| k.frag.h > 0.0) => k.y,
         Some(k) => k.y + lead(&k.frag, depth + 1),
         None => f.h.min(f.frame[0] + f.frame[2] + 1.0),
     }

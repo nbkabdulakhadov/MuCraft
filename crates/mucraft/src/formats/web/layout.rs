@@ -198,6 +198,8 @@ pub struct Engine<'n> {
     contents: HashMap<*const Node, Rc<Content<'n>>>,
     widths: HashMap<*const Node, (f32, f32)>,
     pub page: (f32, f32),
+    /// What boxes are placed in that stand on the sheet itself.
+    pub sheet: (f32, f32),
     pub depth: u32,
     /// Lines without text are only as high as what is in them.
     pub quirks: bool,
@@ -220,18 +222,19 @@ pub fn sum(a: &[f32; 4]) -> (f32, f32) {
 
 impl<'n> Engine<'n> {
     pub fn new(fonts: &'n Fonts, page: (f32, f32)) -> Engine<'n> {
-        Engine { fonts, nodes: Vec::new(), done: HashMap::new(), contents: HashMap::new(), widths: HashMap::new(), page, depth: 0, quirks: false, tables: HashMap::new() }
+        Engine { fonts, nodes: Vec::new(), done: HashMap::new(), contents: HashMap::new(), widths: HashMap::new(), page, sheet: page, depth: 0, quirks: false, tables: HashMap::new() }
     }
 
     /// The whole page as one long box, and what is fixed to each sheet.
     pub fn run(&mut self, root: &'n Node) -> (Rc<Frag>, Vec<Kid>) {
-        let (w, h) = self.page;
+        let w = self.page.0;
         let m = self.margins(root, w);
         let mut floats = Floats::default();
         let mut top = Margin::default();
         self.leading(root, w, &mut top);
         let at = (m[3], top.sum());
-        let f = if self.is_root(root) { self.layout(root, Space::of(w, Some(h))) } else { self.block(root, Space::of(w, Some(h)), &mut floats, at) };
+        let h = Some(self.sheet.1);
+        let f = if self.is_root(root) { self.layout(root, Space::of(w, h)) } else { self.block(root, Space::of(w, h), &mut floats, at) };
         let own = f.h + at.1 + m[2];
         let mut style = Style::root().child();
         style.own.display = Display::Block;
@@ -244,7 +247,7 @@ impl<'n> Engine<'n> {
             let still = n.style.own.position == Position::Fixed;
             // The sheet is the base of both, the first one for what is
             // not fixed.
-            let k = self.settle(n, (x, y), (w, h), page.kids[0].frag.style.text.rtl);
+            let k = self.settle(n, (x, y), self.sheet, page.kids[0].frag.style.text.rtl);
             // What waits in it finds its place there, too.
             if still { fixed.push(k) } else { page.kids.push(k) }
         }

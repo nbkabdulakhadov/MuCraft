@@ -1,6 +1,7 @@
 //! Lines: text and what stands in it, broken where it may be, in the
 //! order it is read, set on baselines.
 
+use super::breaks::{may_break, TAG};
 use super::fonts::{Fonts, Set};
 use super::layout::{Engine, Floats, Frag, Kid, What};
 use super::style::*;
@@ -89,45 +90,6 @@ fn no_start(c: char) -> bool {
     "、。，．・：；？！゛゜ヽヾゝゞ々ー）］｝〕〉》」』】°′″℃￠％‰ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ,.:;?!)]}%’”»…‥".contains(c)
 }
 
-fn no_end(c: char) -> bool {
-    "（［｛〔〈《「『【￥＄([{‘“«".contains(c)
-}
-
-/// Whether a line may end between two characters.
-fn may_end(a: char, b: char, keep: bool) -> bool {
-    if matches!(a, '\u{A0}' | '\u{2060}' | '\u{202F}' | '\u{200D}') || matches!(b, '\u{A0}' | '\u{2060}' | '\u{202F}' | '\u{200D}') || is_mark(b as u32) {
-        return false;
-    }
-    if a == '\u{200B}' {
-        return true;
-    }
-    if b == '\u{200B}' {
-        return false;
-    }
-    if a == '\u{AD}' {
-        return true;
-    }
-    if a == OBJECT || b == OBJECT {
-        return !(a == OBJECT && no_start(b) && b != '…') && !(b == OBJECT && no_end(a));
-    }
-    match a {
-        '-' | '\u{2010}' | '\u{2012}' | '\u{2013}' => return !b.is_ascii_digit() && !b.is_whitespace() && !no_start(b) && b != '-' && b != a,
-        '\u{2014}' => return !no_start(b) && b != a,
-        '?' => return b.is_alphanumeric(),
-        _ => {}
-    }
-    if b == '\u{2014}' && a != b {
-        return !no_end(a);
-    }
-    if cjk(a) || cjk(b) {
-        if keep && cjk(a) && cjk(b) {
-            return false;
-        }
-        return !no_end(a) && !no_start(b);
-    }
-    false
-}
-
 /// Spaces that other characters than the usual one are.
 fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\u{1680}' | '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200A}' | '\u{205F}' | '\u{3000}')
@@ -167,9 +129,9 @@ impl<'n> Collector<'n> {
                         self.space = false;
                         continue;
                     }
-                    self.push(Piece::Open(n), '\u{2060}');
+                    self.push(Piece::Open(n), TAG);
                     self.add(&n.kids, depth + 1);
-                    self.push(Piece::Close(n), '\u{2060}');
+                    self.push(Piece::Close(n), TAG);
                 }
                 Kind::Box | Kind::Legend => {
                     self.push(Piece::Atom(n), OBJECT);
@@ -184,10 +146,12 @@ impl<'n> Collector<'n> {
         self.pieces.push(Piece::Text(style.clone()));
         let p = self.pieces.len() as u32 - 1;
         let start = self.chars.len();
-        let mut word = !self.chars.iter().rev().find(|c| c.0 != '\u{2060}').is_some_and(|c| c.0.is_alphanumeric());
+        let mut word = !self.chars.iter().rev().find(|c| c.0 != TAG).is_some_and(|c| c.0.is_alphanumeric());
         for c in t.chars() {
             let c = match c {
                 '\r' => continue,
+                // The same without what stands for tags here.
+                TAG => '\u{FEFF}',
                 '\n' if s.newlines => {
                     if s.collapse {
                         // Spaces around line breaks go away.
@@ -233,7 +197,7 @@ impl<'n> Content<'n> {
         let mut c = Collector { pieces: Vec::new(), chars: Vec::new(), space: true };
         c.add(kids, 0);
         // A space at the end of the text shows nothing.
-        if let Some(i) = c.chars.iter().rposition(|x| x.0 != '\u{2060}') {
+        if let Some(i) = c.chars.iter().rposition(|x| x.0 != TAG) {
             if c.chars[i].0 == ' ' && matches!(&c.pieces[c.chars[i].1 as usize], Piece::Text(s) if s.text.collapse) {
                 c.chars.remove(i);
             }
@@ -453,7 +417,7 @@ impl<'n> Content<'n> {
                 continue;
             }
             let next = cb.at as usize;
-            let ea = self.chars[..next].iter().rev().find(|c| **c != '\u{2060}').copied().unwrap_or(ca.c);
+            let held = sa.text.keep_all && ca.c.is_alphanumeric() && cb.c.is_alphanumeric();
             let spaced = ca.space && ca.c != '\u{A0}' || ca.end == End::Yes;
             if spaced {
                 // All spaces stay together at the end.
@@ -466,7 +430,7 @@ impl<'n> Content<'n> {
             if cb.space {
                 continue;
             }
-            self.cells[i].end = if may_end(ea, cb.c, sa.text.keep_all) || sa.text.break_all && ca.c != '\u{A0}' && cb.c != '\u{A0}' && !is_mark(cb.c as u32) && !no_start(cb.c) {
+            self.cells[i].end = if !held && may_break(&self.chars, next) || sa.text.break_all && ca.c != '\u{A0}' && cb.c != '\u{A0}' && !is_mark(cb.c as u32) && !no_start(cb.c) {
                 End::Yes
             } else if sa.text.break_long || unspaced(ca.c) && unspaced(cb.c) {
                 End::Maybe
@@ -540,7 +504,8 @@ impl<'n> Content<'n> {
 
     pub fn is_empty(&self) -> bool {
         self.cells.iter().all(|c| match &self.pieces[c.piece as usize] {
-            Piece::Out(_) => true,
+            // Only the mark of a list makes a line.
+            Piece::Out(n) => !matches!(n.kind, Kind::Marker),
             // Tags that take no room.
             Piece::Open(n) | Piece::Close(n) => side(n, true, 0.0) == 0.0 && side(n, false, 0.0) == 0.0,
             Piece::Text(s) => c.space && s.text.collapse && c.c != '\u{A0}',
@@ -755,7 +720,7 @@ impl<'n> Engine<'n> {
             let line = self.line(t, i, j, &advs, &atoms, &mut open, &style, (x0 - at.0, x1 - at.0), indent, last_one && !cut, cut);
             // Lines of nothing but tags and floats have no height.
             let empty = !t.cells[i..j].iter().any(|c| match &t.pieces[c.piece as usize] {
-                Piece::Out(_) => false,
+                Piece::Out(k) => matches!(k.kind, Kind::Marker),
                 Piece::Open(k) | Piece::Close(k) => side(k, true, width) != 0.0 || side(k, false, width) != 0.0,
                 Piece::Text(s) => !(s.text.collapse && c.space && c.c != '\u{A0}'),
                 _ => true,
@@ -795,7 +760,8 @@ impl<'n> Engine<'n> {
         let set = self.fonts.set(&s.text.font);
         let h = match s.text.line_height {
             LineHeight::Normal => set.line,
-            _ => s.line_height(1.0),
+            // Browsers count in parts of 64.
+            _ => (s.line_height(1.0) * 64.0 + 0.01).floor() / 64.0,
         };
         let lead = h - (set.ascent + set.descent);
         let over = set.ascent + (lead / 2.0).floor();
@@ -862,6 +828,7 @@ impl<'n> Engine<'n> {
                 match &t.pieces[t.cells[k].piece as usize] {
                     Piece::Open(_) => depth += 1,
                     Piece::Close(_) => depth = depth.saturating_sub(1),
+                    Piece::Out(n) if matches!(n.kind, Kind::Marker) => return true,
                     _ => return depth == 0 && direct(k),
                 }
                 false

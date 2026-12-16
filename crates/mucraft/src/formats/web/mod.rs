@@ -3,6 +3,7 @@
 //! cut into pages.
 
 pub mod boxes;
+mod breaks;
 pub mod color;
 pub mod css;
 pub mod flex;
@@ -29,7 +30,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use style::*;
-use tree::{Dom, Kind, Load, Maker, Node, Pic};
+use tree::{Dom, Kind, Load, Maker, Node, Pic, Picture};
 
 /// The paper, its size and margins (top, right, bottom, left) in points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,8 +40,8 @@ pub struct Paper {
     pub margin: [f32; 4],
 }
 
-/// A4 with a centimetre around it, as browsers print.
-pub const SHEET: Paper = Paper { w: 595.28, h: 841.89, margin: [28.35; 4] };
+/// A4 with nearly a centimetre around it, as browsers print.
+pub const SHEET: Paper = Paper { w: 595.28, h: 841.89, margin: [28.0; 4] };
 /// The page of a book.
 pub const BOOK: Paper = Paper { w: 420.0, h: 595.0, margin: [27.0; 4] };
 
@@ -328,8 +329,32 @@ pub fn open_html(data: &[u8], dir: Option<std::path::PathBuf>) -> crate::error::
 }
 
 /// A formula as a picture.
-pub fn formula(_e: &Element, _s: &Style) -> Option<Pic> {
-    None
+pub fn formula(e: &Element, s: &Style) -> Option<Pic> {
+    use crate::formats::office::word::escape;
+    fn write(e: &Element, out: &mut String) {
+        let name = e.tag();
+        out.push_str(&format!("<{name}"));
+        for (k, v) in &e.attrs {
+            if !k.contains(':') && !k.starts_with("xmlns") {
+                out.push_str(&format!(" {k}=\""));
+                escape(out, v);
+                out.push('"');
+            }
+        }
+        out.push('>');
+        for c in &e.children {
+            match c {
+                super::xml::Node::Element(e) => write(e, out),
+                super::xml::Node::Text(t) => escape(out, t),
+            }
+        }
+        out.push_str(&format!("</{name}>"));
+    }
+    let mut x = String::new();
+    write(e, &mut x);
+    let c = s.text.color;
+    let (d, [w, h, depth]) = crate::formats::office::odf::math::alone(&x, s.text.font.size, [c[0], c[1], c[2]])?;
+    Some(Pic { what: Picture::Drawing(Arc::new(d)), w: Some(w), h: Some(h), ratio: Some(w / h), depth })
 }
 
 impl WebDocument {
@@ -396,11 +421,14 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
     let mut media = Media { width: (usual.w - usual.margin[1] - usual.margin[3]) / PT, height: (usual.h - usual.margin[0] - usual.margin[2]) / PT, print: o.print };
     let (mut sheet, mut text) = sheets(html, &base, load, &media);
     let (paper, first) = papers(&sheet, usual);
-    // Whole pixels, as browsers print.
+    // Whole pixels, as browsers print: what flows has the one that is
+    // begun, too, what is placed on the sheet has not.
     let whole = |v: f32| if o.print { (v - 0.01).ceil() } else { v };
-    let size = (whole(paper.w - paper.margin[1] - paper.margin[3]), whole(paper.h - paper.margin[0] - paper.margin[2]));
-    if (size.0 - media.width).abs() > 0.5 || (size.1 - media.height).abs() > 0.5 {
-        (media.width, media.height) = size;
+    let room = (paper.w - paper.margin[1] - paper.margin[3], paper.h - paper.margin[0] - paper.margin[2]);
+    let size = (whole(room.0), whole(room.1));
+    let view = if o.print { ((room.0 + 0.01).floor(), (room.1 + 0.01).floor()) } else { room };
+    if (view.0 - media.width).abs() > 0.1 || (view.1 - media.height).abs() > 0.1 {
+        (media.width, media.height) = view;
         (sheet, text) = sheets(html, &base, load, &media);
     }
     let mut fonts = Fonts::new(shared.clone());
@@ -430,6 +458,7 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
     let mut width = size.0;
     let mut scale = 1.0;
     let mut engine = Engine::new(&fonts, size);
+    engine.sheet = view;
     engine.quirks = o.quirks > 0;
     let (mut flow, mut fixed) = engine.run(&root);
     let wide = reach(&flow, 0.0, 0).min(size.0 * 1.5);
@@ -437,11 +466,12 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
         scale = size.0 / wide;
         width = wide;
         engine = Engine::new(&fonts, (width, size.1 / scale));
+        engine.sheet = (view.0 / scale, view.1 / scale);
         engine.quirks = o.quirks > 0;
         (flow, fixed) = engine.run(&root);
     }
     let height = size.1 / scale;
-    let first_height = (paper.h - first[0] - first[2]) / scale;
+    let first_height = whole(paper.h - first[0] - first[2]) / scale;
     let pages = page::Pages::new(first_height, height);
     let (placed, _) = page::set(&flow, 0.0, 0.0, &pages);
     let fixed: Vec<page::Placed> = fixed.iter().map(|k| page::set(&k.frag, k.x, k.y, &page::Pages::new(1e9, 1e9)).0).collect();
@@ -450,7 +480,7 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
     // The background of the root is that of the page.
     let back = [Some(&root), root.kids.iter().find(|k| k.style.own.display != Display::Inline && matches!(k.kind, Kind::Box))].into_iter().flatten().map(|n| &n.style).find(|s| s.own.back[3] > 0 || !s.own.layers.is_empty()).cloned();
     for n in 0..count {
-        let m = if n == 0 { first } else { paper.margin };
+        let m = (if n == 0 { first } else { paper.margin }).map(|v| if o.print { v.round() } else { v });
         let mut p = paint::Painter::new(&pictures, (width, height));
         p.page(&placed, &fixed, &pages, n, back.as_deref());
         let mut items = vec![Item::Space(Matrix::new(PT * scale, 0.0, 0.0, PT * scale, m[3] * PT, m[0] * PT))];
@@ -827,6 +857,25 @@ mod tests {
         let d = page("footer { position: fixed; bottom: 0; height: 10px; width: 10px; background: lime }", &format!("<footer></footer><table><thead><tr><th>HEAD</th></tr></thead>{rows}</table>"));
         assert!(d.page_count() == 2 && d.page_text(1).starts_with("HEAD"), "{}", d.page_text(1));
         assert!((0..2).all(|i| fills(&d, i, LIME) == [[0, 790, 10, 10]]));
+    }
+
+    #[test]
+    fn whole_pixels() {
+        // What flows has the pixel that is begun, what is placed has not.
+        let html = "<!DOCTYPE html><style>@page { size: 500px 400px; margin: 50.4px } body { margin: 0 } i { position: absolute; width: 100%; height: 5px; top: 20px; background: lime } p { margin: 0; height: 5.3px; background: red }</style><i></i><p></p><p></p>";
+        let d = open_html(html.as_bytes(), None).unwrap();
+        assert_eq!((fills(&d, 0, RED), fills(&d, 0, LIME)), (vec![[50, 50, 400, 5], [50, 55, 400, 6]], vec![[50, 70, 399, 5]]));
+        // The line of an item of a list without text is there for its mark.
+        let d = page("li { font: 16px/20px Arial } ul { margin: 0 } p { margin: 0; height: 5px; background: red }", "<ul><li><a></a></ul><p></p>");
+        assert_eq!(fills(&d, 0, RED), [[0, 20, 600, 5]]);
+    }
+
+    #[test]
+    fn missing_pictures_and_formulas() {
+        let at = |b: &str| fills(&page("i { display: inline-block; width: 7px; height: 5px; background: red }", b), 0, RED)[0][0];
+        assert_eq!((at("<img src=no.png><i></i>"), at("<img src=no.png alt=''><i></i>"), at("<img src=no.png width=50 height=40><i></i>")), (16, 0, 50));
+        assert!(page("", "<img src=no.png alt='a cat'>").page_text(0).contains("a cat"));
+        assert!(at("<math><mfrac><mi>a</mi><mn>2</mn></mfrac></math><i></i>") > 4);
     }
 
     #[test]

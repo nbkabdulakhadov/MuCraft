@@ -6,7 +6,7 @@ mod body;
 mod chart;
 mod formats;
 mod inline;
-mod math;
+pub(crate) mod math;
 mod pages;
 mod shapes;
 mod sheets;

@@ -56,7 +56,8 @@ fieldset { margin: 0 2px; border: 2px groove; padding: 0.35em 0.75em 0.625em; mi
 legend { padding: 0 2px }
 summary { display: list-item; list-style: disclosure-closed inside; counter-increment: list-item 0 }
 details[open] > summary { list-style-type: disclosure-open }
-img, svg, video, canvas, iframe, embed, object, audio { display: inline-block }
+svg, video, canvas, iframe, embed, object, audio, math { display: inline-block }
+math[display="block" i] { display: block; margin: 0 auto }
 video { object-fit: contain }
 iframe { border: 2px inset; width: 300px; height: 150px }
 input, textarea, select, button { font: 13.333px Arial; color: fieldtext; text-align: start; text-indent: 0; letter-spacing: normal; word-spacing: normal; text-transform: none; display: inline-block; box-sizing: border-box; margin: 0 }

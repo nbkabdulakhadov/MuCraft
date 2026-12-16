@@ -290,7 +290,7 @@ fn measures(f: &Face) -> Measures {
         }
     }
     if let Some(t) = s.table(b"OS/2") {
-        if t.get(62).is_some_and(|b| *b & 0 != 0) || get(t, 62).is_some() && t[63] & 0x80 != 0 {
+        if t.get(63).is_some_and(|b| b & 0x80 != 0) {
             if let (Some(a), Some(d), Some(g)) = (get(t, 68), get(t, 70), get(t, 72)) {
                 (m.ascent, m.descent, m.gap) = (a, -d, g.max(0.0));
             }

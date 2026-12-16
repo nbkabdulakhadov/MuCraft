@@ -227,6 +227,13 @@ fn positioned(p: &Placed) -> bool {
     boxed(p) && p.frag.style.own.position != Position::Static
 }
 
+/// A box with its edges on whole pixels, unless nothing would remain.
+fn snap(r: Rect) -> Rect {
+    let side = |a: f32, b: f32| if a.round() == b.round() { (a, b) } else { (a.round(), b.round()) };
+    let ((x0, x1), (y0, y1)) = (side(r.x0, r.x1), side(r.y0, r.y1));
+    Rect::new(x0, y0, x1, y1)
+}
+
 impl<'a> Painter<'a> {
     pub fn new(pictures: &'a dyn Fn(&str) -> Option<Rc<Pic>>, page: (f32, f32)) -> Painter<'a> {
         Painter { out: Vec::new(), range: (0.0, 0.0), shift: 0.0, pictures, filters: Vec::new(), link: None, depth: 0, page }
@@ -476,7 +483,7 @@ impl<'a> Painter<'a> {
 
     fn rect(&self, p: &Placed) -> Rect {
         let y = p.y - self.shift;
-        Rect::new(p.x, y, p.x + p.frag.w, y + p.h)
+        snap(Rect::new(p.x, y, p.x + p.frag.w, y + p.h))
     }
 
     /// The box itself: shadow, background, border, outline.
@@ -579,7 +586,8 @@ impl<'a> Painter<'a> {
         let Some(pic) = pic.filter(|_| s.text.visible && at[2] > 0.0 && at[3] > 0.0) else { return };
         let o = &s.own;
         let r = self.rect(p);
-        let b = Rect::new(r.x0 + at[0], r.y0 + at[1], r.x0 + at[0] + at[2], r.y0 + at[1] + at[3]);
+        let y = p.y - self.shift;
+        let b = snap(Rect::new(p.x + at[0], y + at[1], p.x + at[0] + at[2], y + at[1] + at[3]));
         let (w, h) = (b.width(), b.height());
         let ratio = pic.ratio.unwrap_or(w / h);
         let natural = (pic.w.unwrap_or(w), pic.h.unwrap_or(pic.w.unwrap_or(w) / ratio));
@@ -667,7 +675,7 @@ impl<'a> Painter<'a> {
     fn text(&mut self, p: &Placed, r: &Run) {
         let s = &p.frag.style;
         let t = &s.text;
-        let (x, y) = (p.x, p.y - self.shift + r.base);
+        let (x, y) = (p.x, (p.y - self.shift + r.base).round());
         if let Some(l) = &t.link {
             let b = Rect::new(x, y - r.set.ascent, x + r.width, y + r.set.descent);
             // It goes on from the word before.
@@ -1533,7 +1541,11 @@ impl<'a> Painter<'a> {
                 Pen::Dashed | Pen::Dotted => self.stroke(a, z, s.width, s.pen, color),
                 pen => {
                     let mut p = Path::new();
-                    let mut bar = |off: f32, w: f32| if flat { p.rect(a.0.min(z.0), a.1 + off, (z.0 - a.0).abs(), w) } else { p.rect(a.0 + off, a.1, w, z.1 - a.1) };
+                    let mut bar = |off: f32, w: f32| {
+                        let b = if flat { Rect::new(a.0.min(z.0), a.1 + off, a.0.max(z.0), a.1 + off + w) } else { Rect::new(a.0 + off, a.1, a.0 + off + w, z.1) };
+                        let b = snap(b);
+                        p.rect(b.x0, b.y0, b.width(), b.height());
+                    };
                     if pen == Pen::Double && s.width >= 3.0 {
                         bar(-s.width / 2.0, s.width / 3.0);
                         bar(s.width / 6.0, s.width / 3.0);

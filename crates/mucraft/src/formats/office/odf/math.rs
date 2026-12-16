@@ -2,10 +2,17 @@
 
 use super::super::docx;
 use super::super::dom::{Child, Dom, El};
+use super::super::draw::{Draw, OfficeDocument, Page, Resources};
+use super::super::fonts::Fonts;
+use super::super::math;
+use super::super::package::Package;
+use super::super::text::{CharStyle, Piece};
 use super::super::word::{escape, Chars, Para, Section, Word};
 use super::Odf;
 use crate::error::Result;
 use crate::formats::PagedDocument;
+use crate::geom::Matrix;
+use std::sync::Arc;
 
 /// A document that is one formula.
 pub fn open(e: El, (title, author): (String, String)) -> Result<Box<dyn PagedDocument>> {
@@ -25,6 +32,24 @@ pub fn of_object(o: &Odf, e: El, _: &Chars) -> Option<String> {
     let href = e.attr("href")?.trim_end_matches('/');
     let d = o.files.get(&format!("{href}/content.xml")).or_else(|| o.files.get(href)).map(Dom::parse)?;
     (d.root().name() == "math").then(|| formula(d.root()))
+}
+
+/// A formula by itself, with its width, height and how much of that is
+/// under the line.
+pub fn alone(xml: &str, size: f32, color: [u8; 3]) -> Option<(OfficeDocument, [f32; 3])> {
+    let d = Dom::parse(xml.as_bytes().to_vec());
+    let m = Dom::parse(formula(d.root()).into_bytes());
+    let res = Resources::new(Package::empty(), Fonts::new());
+    let style = |italic: bool, k: f32| {
+        let mut c = CharStyle::plain(&res.fonts, "Cambria Math", size * k);
+        c.face = res.fonts.face("Cambria Math", false, italic);
+        c.color = color;
+        Arc::new(c)
+    };
+    let Piece::Object { w, h, depth, draws } = math::object(&res.fonts, &math::read(m.root()), &style) else { return None };
+    let all = [w, h + depth, depth];
+    let items = vec![Draw::group(Matrix::translate(0.0, all[1]), draws.to_vec())];
+    (w > 0.0 && all[1] > 0.0).then(|| (OfficeDocument::new("MML", vec![Page { size: (w, all[1]), items }], res), all))
 }
 
 fn formula(e: El) -> String {
