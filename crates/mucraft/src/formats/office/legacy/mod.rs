@@ -3,6 +3,8 @@
 
 pub mod equation;
 mod flow;
+mod pocketword;
+mod t602;
 mod wp;
 mod wp4;
 mod wp5;
@@ -22,6 +24,12 @@ pub fn read(d: &[u8], ext: &str) -> Option<(&'static str, Result<Package>)> {
     }
     if write::is_write(d) {
         return Some(("WRI", Ok(write::read(d))));
+    }
+    if d.starts_with(pocketword::HEAD) {
+        return Some(("PSW", Ok(pocketword::read(d))));
+    }
+    if t602::is_t602(d, ext) {
+        return Some(("T602", Ok(t602::read(d))));
     }
     if matches!(ext, "wpd" | "wp" | "wp4" | "wp5" | "doc" | "") && wp4::is_wp4(d) {
         return Some(("WPD", Ok(wp4::read(d))));
@@ -291,5 +299,28 @@ mod tests {
         d.resize(640, 0);
         let p = pages(&d, "wri");
         assert_eq!(p, ["Bold\nplain\n"]);
+    }
+
+    #[test]
+    fn text602() {
+        // Two pages of Czech in the code page of the brothers Kamenický,
+        // with a soft hyphen, an end of the text and what is after it.
+        let d = b"@CT 0\r\n@PL 60\r\n@HE  list #\r\n\x02Z\x8Fkon\x02 \xAD 1 o do\xAD\x8D\nprav\x88\r\n.PA\r\n\xA7 end\r\n.ENDTEXT\r\nnot this\x1A";
+        let p = pages(d, "602");
+        assert_eq!(p.len(), 2);
+        assert!(p[0].contains("ZÁkon § 1 o do-\npravě") && p[0].contains("list 1") && p[1].contains("Ô end") && !p[1].contains("not"), "{p:?}");
+        // Without a header, the letters tell the code page.
+        let p = pages("Příliš žluťoučký kůň".chars().map(|c| if c.is_ascii() { c as u8 } else { (0x80..=255).find(|b| crate::util::codepage::char_of(852, *b) == c).unwrap() }).collect::<Vec<u8>>().as_slice(), "602");
+        assert_eq!(p[0].trim(), "Příliš žluťoučký kůň");
+    }
+
+    #[test]
+    fn pocket_word() {
+        let mut d = b"{\\pwi".to_vec();
+        d.resize(0x100, 0);
+        d.extend(b"\xFF\xFF\x22\0");
+        d.extend([0; 14]);
+        d.extend(b"\xE5\x01\0\xE6\x0A\0one\ntwo\xC4\x04caf\xC1\xE9\xC4\0junk");
+        assert_eq!(pages(&d, "psw"), ["one\ntwo\tcafé\n"]);
     }
 }
