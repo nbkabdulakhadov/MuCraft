@@ -27,6 +27,9 @@ pub struct SvgDocument {
     width: f32,
     height: f32,
     view: Matrix,
+    /// What `currentColor` is at first, and the files that images name.
+    color: [u8; 3],
+    files: HashMap<String, Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -631,11 +634,27 @@ impl SvgDocument {
     pub fn parse(data: &[u8]) -> Result<Box<dyn PagedDocument>> {
         let text = xml::decode_text(data);
         let root = xml::parse(&text).ok_or_else(|| Error::Syntax("bad SVG XML".into()))?;
+        Self::of(root, "", [0; 3], &|_| None)
+    }
+
+    /// A drawing within another document, whose style sheets are for it,
+    /// too, and whose files `load` reads.
+    pub fn of(root: Element, sheets: &str, color: [u8; 3], load: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Box<dyn PagedDocument>> {
         if root.tag() != "svg" {
             return Err(Error::Syntax("not an SVG document".into()));
         }
+        let mut files = HashMap::new();
+        fn images(e: &Element, files: &mut HashMap<String, Vec<u8>>, load: &dyn Fn(&str) -> Option<Vec<u8>>) {
+            if let Some(h) = e.attr("href").filter(|h| e.tag() == "image" && !h.starts_with("data:")) {
+                if let Some(d) = load(h) {
+                    files.insert(h.to_string(), d);
+                }
+            }
+            e.elements().for_each(|c| images(c, files, load));
+        }
+        images(&root, &mut files, load);
         let mut ids = HashMap::new();
-        let mut css = Vec::new();
+        let mut css = parse_css(sheets);
         fn index(e: &Element, ids: &mut HashMap<String, Element>, css: &mut Vec<(Selector, Vec<(String, String)>)>) {
             if let Some(id) = e.attr("id") {
                 ids.insert(id.to_string(), e.clone());
@@ -672,7 +691,7 @@ impl SvgDocument {
             }
         }
         // One SVG user unit (px) is drawn as one point, like other renderers' 72 dpi convention.
-        Ok(Box::new(SvgDocument { root, ids, css, width: w, height: h, view }))
+        Ok(Box::new(SvgDocument { root, ids, css, width: w, height: h, view, color, files }))
     }
 
     fn matches(&self, sel: &Selector, e: &Element) -> bool {
@@ -1189,16 +1208,30 @@ impl SvgDocument {
             }
             "image" => {
                 let href = e.attr("href").unwrap_or("");
-                if let Some(data) = href.strip_prefix("data:") {
-                    if let Some((_, b64)) = data.split_once("base64,") {
-                        let bytes = crate::util::base64_decode(b64);
-                        if let Some(img) = super::image_doc::decode_image_file(&bytes) {
-                            let (x, y) = (self.len(e, "x", &s, ctx.vp.0), self.len(e, "y", &s, ctx.vp.1));
-                            let w = e.attr("width").and_then(|v| parse_len(v, s.font_size, ctx.vp.0)).unwrap_or(img.w as f32);
-                            let h = e.attr("height").and_then(|v| parse_len(v, s.font_size, ctx.vp.1)).unwrap_or(img.h as f32);
-                            let im = Matrix::new(w, 0.0, 0.0, -h, x, y + h).concat(&m);
-                            ctx.dev.fill_image(&img, &im, child_opacity, BlendMode::Normal);
-                        }
+                let bytes = self.files.get(href).cloned().or_else(|| super::web::data_uri(href));
+                if let Some(img) = bytes.and_then(|b| super::image_doc::decode_image_file(&b)) {
+                    let (x, y) = (self.len(e, "x", &s, ctx.vp.0), self.len(e, "y", &s, ctx.vp.1));
+                    let (iw, ih) = (img.w.max(1) as f32, img.h.max(1) as f32);
+                    let size = |n: &str, full: f32| e.attr(n).and_then(|v| parse_len(v, s.font_size, full));
+                    let (w, h) = match (size("width", ctx.vp.0), size("height", ctx.vp.1)) {
+                        (Some(w), Some(h)) => (w, h),
+                        (Some(w), None) => (w, w * ih / iw),
+                        (None, Some(h)) => (h * iw / ih, h),
+                        _ => (iw, ih),
+                    };
+                    // It keeps its shape within the area.
+                    let par = e.attr("preserveAspectRatio").unwrap_or("xMidYMid");
+                    let fit = viewbox_transform(&[0.0, 0.0, iw, ih], par, w, h);
+                    let im = Matrix::new(iw, 0.0, 0.0, -ih, 0.0, ih).concat(&fit).concat(&Matrix::translate(x, y)).concat(&m);
+                    let cut = par.contains("slice");
+                    if cut {
+                        let mut p = Path::new();
+                        p.rect(x, y, w, h);
+                        ctx.dev.clip_path(&p, false, &m);
+                    }
+                    ctx.dev.fill_image(&img, &im, child_opacity, BlendMode::Normal);
+                    if cut {
+                        ctx.dev.pop_clip();
                     }
                 }
             }
@@ -1630,7 +1663,7 @@ impl PagedDocument for SvgDocument {
         let mut ctx = Ctx { dev, fonts: HashMap::new(), depth: 0, vp: (self.width, self.height), skip_filter: false, anc: Vec::new() };
         let m = self.view.concat(ctm);
         let mut text = String::new();
-        self.element(&mut ctx, &self.root, &Style::default(), &m, &mut text);
+        self.element(&mut ctx, &self.root, &Style { color: self.color, ..Style::default() }, &m, &mut text);
     }
     fn page_text(&self, _: usize) -> String {
         let mut out = String::new();

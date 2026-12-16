@@ -3,9 +3,10 @@
 //! comic-book archives (CBZ), SVG, XPS, EPUB, FictionBook and HTML.
 //! `AnyDocument` opens any supported file by content.
 
-pub mod css;
 pub mod epub;
+mod entities;
 pub mod html;
+mod htmltree;
 pub mod image_doc;
 mod markdown;
 pub mod office;
@@ -13,6 +14,7 @@ mod palm;
 pub mod ps;
 pub mod svg;
 pub mod svg_filter;
+pub mod web;
 pub mod xml;
 pub mod xps;
 pub mod zip;
@@ -132,7 +134,7 @@ impl AnyDocument {
                 return Ok(AnyDocument::Other(office::open_hwpx(z)?));
             }
             if z.find("META-INF/container.xml").is_some() || z.find("mimetype").and_then(|e| z.read(e)).map(|m| m.starts_with(b"application/epub")).unwrap_or(false) {
-                return Ok(AnyDocument::Other(epub::EpubDocument::open(z)?));
+                return Ok(AnyDocument::Other(epub::open(z)?));
             }
             if z.find("FixedDocumentSequence.fdseq").is_some() || z.entries.iter().any(|e| e.name.ends_with(".fdseq") || e.name.ends_with(".fpage")) {
                 return Ok(AnyDocument::Other(xps::XpsDocument::open(z)?));
@@ -146,7 +148,7 @@ impl AnyDocument {
             // A zipped FictionBook (.fb2.zip).
             if let Some(e) = z.entries.iter().find(|e| e.name.to_ascii_lowercase().ends_with(".fb2")) {
                 if let Some(d) = z.read(e) {
-                    return Ok(AnyDocument::Other(Box::new(epub::Fb2Document::from_bytes(&d)?)));
+                    return Ok(AnyDocument::Other(Box::new(epub::open_fb2(&d)?)));
                 }
             }
             return Ok(AnyDocument::Other(Box::new(image_doc::ImageDocument::from_zip(z)?)));
@@ -160,11 +162,11 @@ impl AnyDocument {
             return Ok(AnyDocument::Other(office::odf::open_flat(&shared)?));
         }
         if lower.contains("<fictionbook") || ext == "fb2" {
-            return Ok(AnyDocument::Other(Box::new(epub::Fb2Document::from_bytes(&shared)?)));
+            return Ok(AnyDocument::Other(Box::new(epub::open_fb2(&shared)?)));
         }
         let html_ext = matches!(ext, "html" | "htm" | "xhtml" | "xht");
         if html_ext || (!lower.contains("<svg") && (lower.contains("<!doctype html") || lower.contains("<html"))) {
-            return Ok(AnyDocument::Other(Box::new(epub::HtmlDocument::from_bytes(&shared, dir)?)));
+            return Ok(AnyDocument::Other(Box::new(web::open_html(&shared, dir)?)));
         }
         if text_head.contains("<svg") || ext == "svg" {
             return Ok(AnyDocument::Other(svg::SvgDocument::parse(&shared)?));
@@ -181,7 +183,7 @@ impl AnyDocument {
         if office::plain::is_text(&shared, ext) {
             if matches!(ext, "md" | "markdown") {
                 let html = markdown::to_html(&office::plain::decode(&shared));
-                return Ok(AnyDocument::Other(Box::new(epub::HtmlDocument::from_bytes(html.as_bytes(), dir)?)));
+                return Ok(AnyDocument::Other(Box::new(web::open_html(html.as_bytes(), dir)?)));
             }
             return Ok(AnyDocument::Other(office::plain::open(&shared)?));
         }

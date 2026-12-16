@@ -7,7 +7,8 @@ mod ereader;
 mod mobi;
 mod plucker;
 
-use super::epub::{Book, EpubDocument};
+use super::epub::Book;
+use super::web::WebDocument;
 use super::office::word::escape;
 use crate::error::{Error, Result};
 use crate::util::codepage;
@@ -50,7 +51,7 @@ impl<'a> Records<'a> {
 }
 
 /// A document in a database of Palm OS, told by its type and creator.
-pub fn open(d: &[u8]) -> Option<Result<EpubDocument>> {
+pub fn open(d: &[u8]) -> Option<Result<WebDocument>> {
     let kind = d.get(60..68)?;
     if !matches!(kind, b"TEXtREAd" | b"TEXtTlDc" | b"TEXtTlPt" | b"zTXTGPlm" | b"PNRdPPrs" | b"PDctPPrs" | b"DataPlkr" | b"BOOKMOBI" | b"TEXtMOBI") {
         return None;
@@ -68,7 +69,7 @@ pub fn open(d: &[u8]) -> Option<Result<EpubDocument>> {
         if b.title.is_empty() {
             b.title = name;
         }
-        EpubDocument::from_book(&b)
+        b.open()
     }))
 }
 

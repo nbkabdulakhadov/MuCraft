@@ -5,48 +5,8 @@
 //! implicit `html`/`head`/`body`, and XHTML (`/>`, CDATA). XHTML files that
 //! are well-formed XML are parsed as XML.
 
-use super::xml::{self, Element, Node};
+use super::xml::{self, Element};
 use crate::util::codepage;
-
-const VOID: &[&str] = &["area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "image", "img", "input", "keygen", "link", "meta", "param", "source", "track", "wbr"];
-const RAW: &[&str] = &["script", "style", "xmp", "iframe", "noembed", "noframes", "textarea", "title", "plaintext"];
-const HEAD: &[&str] = &["base", "basefont", "bgsound", "link", "meta", "noscript", "script", "style", "template", "title"];
-/// Start tags that close an open `p`.
-const CLOSES_P: &[&str] = &[
-    "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div", "dl", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "li", "main", "menu", "nav", "ol", "p", "pre", "section", "summary", "table", "ul", "dd", "dt", "listing", "plaintext",
-];
-
-/// Named character references (the common ones of the HTML table).
-const ENTITIES: &[(&str, &str)] = &[
-    ("nbsp", "\u{A0}"), ("amp", "&"), ("lt", "<"), ("gt", ">"), ("quot", "\""), ("apos", "'"), ("copy", "©"), ("reg", "®"), ("trade", "™"),
-    ("hellip", "…"), ("mdash", "—"), ("ndash", "–"), ("lsquo", "‘"), ("rsquo", "’"), ("sbquo", "‚"), ("ldquo", "“"), ("rdquo", "”"), ("bdquo", "„"),
-    ("laquo", "«"), ("raquo", "»"), ("lsaquo", "‹"), ("rsaquo", "›"), ("bull", "•"), ("middot", "·"), ("deg", "°"), ("plusmn", "±"), ("times", "×"),
-    ("divide", "÷"), ("frac12", "½"), ("frac14", "¼"), ("frac34", "¾"), ("sup1", "¹"), ("sup2", "²"), ("sup3", "³"), ("euro", "€"), ("pound", "£"),
-    ("yen", "¥"), ("cent", "¢"), ("curren", "¤"), ("sect", "§"), ("para", "¶"), ("shy", "\u{AD}"), ("iexcl", "¡"), ("iquest", "¿"), ("ordf", "ª"),
-    ("ordm", "º"), ("not", "¬"), ("macr", "¯"), ("acute", "´"), ("micro", "µ"), ("cedil", "¸"), ("uml", "¨"), ("brvbar", "¦"), ("dagger", "†"),
-    ("Dagger", "‡"), ("permil", "‰"), ("prime", "′"), ("Prime", "″"), ("oline", "‾"), ("frasl", "⁄"), ("larr", "←"), ("uarr", "↑"), ("rarr", "→"),
-    ("darr", "↓"), ("harr", "↔"), ("lArr", "⇐"), ("rArr", "⇒"), ("hArr", "⇔"), ("forall", "∀"), ("part", "∂"), ("exist", "∃"), ("empty", "∅"),
-    ("nabla", "∇"), ("isin", "∈"), ("notin", "∉"), ("ni", "∋"), ("prod", "∏"), ("sum", "∑"), ("minus", "−"), ("lowast", "∗"), ("radic", "√"),
-    ("prop", "∝"), ("infin", "∞"), ("ang", "∠"), ("and", "∧"), ("or", "∨"), ("cap", "∩"), ("cup", "∪"), ("int", "∫"), ("there4", "∴"), ("sim", "∼"),
-    ("cong", "≅"), ("asymp", "≈"), ("ne", "≠"), ("equiv", "≡"), ("le", "≤"), ("ge", "≥"), ("sub", "⊂"), ("sup", "⊃"), ("sube", "⊆"), ("supe", "⊇"),
-    ("oplus", "⊕"), ("otimes", "⊗"), ("perp", "⊥"), ("sdot", "⋅"), ("loz", "◊"), ("spades", "♠"), ("clubs", "♣"), ("hearts", "♥"), ("diams", "♦"),
-    ("ensp", "\u{2002}"), ("emsp", "\u{2003}"), ("thinsp", "\u{2009}"), ("zwnj", "\u{200C}"), ("zwj", "\u{200D}"), ("lrm", "\u{200E}"), ("rlm", "\u{200F}"),
-    ("circ", "ˆ"), ("tilde", "˜"), ("fnof", "ƒ"), ("OElig", "Œ"), ("oelig", "œ"), ("Scaron", "Š"), ("scaron", "š"), ("Yuml", "Ÿ"),
-    ("Agrave", "À"), ("Aacute", "Á"), ("Acirc", "Â"), ("Atilde", "Ã"), ("Auml", "Ä"), ("Aring", "Å"), ("AElig", "Æ"), ("Ccedil", "Ç"), ("Egrave", "È"),
-    ("Eacute", "É"), ("Ecirc", "Ê"), ("Euml", "Ë"), ("Igrave", "Ì"), ("Iacute", "Í"), ("Icirc", "Î"), ("Iuml", "Ï"), ("ETH", "Ð"), ("Ntilde", "Ñ"),
-    ("Ograve", "Ò"), ("Oacute", "Ó"), ("Ocirc", "Ô"), ("Otilde", "Õ"), ("Ouml", "Ö"), ("Oslash", "Ø"), ("Ugrave", "Ù"), ("Uacute", "Ú"), ("Ucirc", "Û"),
-    ("Uuml", "Ü"), ("Yacute", "Ý"), ("THORN", "Þ"), ("szlig", "ß"), ("agrave", "à"), ("aacute", "á"), ("acirc", "â"), ("atilde", "ã"), ("auml", "ä"),
-    ("aring", "å"), ("aelig", "æ"), ("ccedil", "ç"), ("egrave", "è"), ("eacute", "é"), ("ecirc", "ê"), ("euml", "ë"), ("igrave", "ì"), ("iacute", "í"),
-    ("icirc", "î"), ("iuml", "ï"), ("eth", "ð"), ("ntilde", "ñ"), ("ograve", "ò"), ("oacute", "ó"), ("ocirc", "ô"), ("otilde", "õ"), ("ouml", "ö"),
-    ("oslash", "ø"), ("ugrave", "ù"), ("uacute", "ú"), ("ucirc", "û"), ("uuml", "ü"), ("yacute", "ý"), ("thorn", "þ"), ("yuml", "ÿ"),
-    ("Alpha", "Α"), ("Beta", "Β"), ("Gamma", "Γ"), ("Delta", "Δ"), ("Epsilon", "Ε"), ("Zeta", "Ζ"), ("Eta", "Η"), ("Theta", "Θ"), ("Iota", "Ι"),
-    ("Kappa", "Κ"), ("Lambda", "Λ"), ("Mu", "Μ"), ("Nu", "Ν"), ("Xi", "Ξ"), ("Omicron", "Ο"), ("Pi", "Π"), ("Rho", "Ρ"), ("Sigma", "Σ"), ("Tau", "Τ"),
-    ("Upsilon", "Υ"), ("Phi", "Φ"), ("Chi", "Χ"), ("Psi", "Ψ"), ("Omega", "Ω"), ("alpha", "α"), ("beta", "β"), ("gamma", "γ"), ("delta", "δ"),
-    ("epsilon", "ε"), ("zeta", "ζ"), ("eta", "η"), ("theta", "θ"), ("iota", "ι"), ("kappa", "κ"), ("lambda", "λ"), ("mu", "μ"), ("nu", "ν"), ("xi", "ξ"),
-    ("omicron", "ο"), ("pi", "π"), ("rho", "ρ"), ("sigmaf", "ς"), ("sigma", "σ"), ("tau", "τ"), ("upsilon", "υ"), ("phi", "φ"), ("chi", "χ"),
-    ("psi", "ψ"), ("omega", "ω"), ("thetasym", "ϑ"), ("upsih", "ϒ"), ("piv", "ϖ"), ("alefsym", "ℵ"), ("image", "ℑ"), ("weierp", "℘"), ("real", "ℜ"),
-    ("crarr", "↵"), ("lceil", "⌈"), ("rceil", "⌉"), ("lfloor", "⌊"), ("rfloor", "⌋"), ("lang", "⟨"), ("rang", "⟩"), ("check", "✓"), ("star", "☆"),
-];
 
 /// Windows-1252 bytes 0x80..0x9F.
 const CP1252: [char; 32] = [
@@ -112,15 +72,14 @@ pub fn unescape(s: &str) -> String {
                 j += 1;
             }
             let name: String = c[i + 1..j].iter().collect();
+            let end = c.get(j) == Some(&';');
             // The longest known prefix (references may lack `;`).
             let mut k = name.len();
             while k > 0 {
-                if let Some((_, v)) = ENTITIES.iter().find(|(n, _)| *n == &name[..k]) {
+                let whole = k == name.len() && end;
+                if let Some((v, _)) = entity(&name[..k]).filter(|e| e.1 || whole) {
                     out.push_str(v);
-                    i += 1 + k;
-                    if k == name.len() && c.get(i) == Some(&';') {
-                        i += 1;
-                    }
+                    i += 1 + k + whole as usize;
                     break;
                 }
                 k -= 1;
@@ -148,301 +107,21 @@ pub fn parse_document(d: &[u8]) -> Option<Element> {
     Some(parse_html(&text))
 }
 
-struct Builder {
-    stack: Vec<Element>,
-}
-
-impl Builder {
-    fn open(&self, tag: &str) -> bool {
-        self.stack.iter().any(|e| e.name == tag)
-    }
-
-    /// Pops the top element into its parent.
-    fn pop(&mut self) {
-        if self.stack.len() <= 1 {
-            return;
-        }
-        let e = self.stack.pop().unwrap();
-        self.stack.last_mut().unwrap().children.push(Node::Element(e));
-    }
-
-    /// Closes elements up to and including the innermost `tag`, stopping at
-    /// any of `scope`.
-    fn close(&mut self, tag: &str, scope: &[&str]) -> bool {
-        let Some(pos) = self.stack.iter().rposition(|e| e.name == tag) else { return false };
-        if self.stack[pos..].iter().any(|e| scope.contains(&e.name.as_str()) && e.name != tag) {
-            return false;
-        }
-        while self.stack.len() > pos {
-            self.pop();
-        }
-        true
-    }
-
-    fn text(&mut self, t: String) {
-        if t.is_empty() {
-            return;
-        }
-        let top = self.stack.last_mut().unwrap();
-        if let Some(Node::Text(prev)) = top.children.last_mut() {
-            prev.push_str(&t);
-        } else {
-            top.children.push(Node::Text(t));
-        }
-    }
-}
-
 /// The HTML tree of a string (always succeeds).
 pub fn parse_html(src: &str) -> Element {
-    let c: Vec<char> = src.chars().collect();
-    let mut b = Builder { stack: vec![Element { name: "#root".into(), ..Default::default() }] };
-    let mut i = 0;
-    let mut text = String::new();
-    let table_scope: &[&str] = &["table", "html"];
-    let list_scope: &[&str] = &["ul", "ol", "table", "html"];
-    while i < c.len() {
-        if c[i] != '<' {
-            text.push(c[i]);
-            i += 1;
-            continue;
-        }
-        // Comments, doctype, CDATA, processing instructions.
-        let rest: String = c[i..(i + 9).min(c.len())].iter().collect();
-        if rest.starts_with("<!--") {
-            let s: String = c[i..].iter().collect();
-            let end = s[4..].find("-->").map(|j| j + 7).unwrap_or(s.len());
-            i += s[..end].chars().count();
-            continue;
-        }
-        if rest.to_ascii_uppercase().starts_with("<![CDATA[") {
-            let s: String = c[i + 9..].iter().collect();
-            let end = s.find("]]>").unwrap_or(s.len());
-            text.push_str(&s[..end]);
-            i += 9 + s[..end].chars().count() + 3;
-            continue;
-        }
-        if rest.starts_with("<!") || rest.starts_with("<?") {
-            while i < c.len() && c[i] != '>' {
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        let end_tag = c.get(i + 1) == Some(&'/');
-        let ns = i + if end_tag { 2 } else { 1 };
-        if !c.get(ns).is_some_and(|ch| ch.is_ascii_alphabetic()) {
-            text.push('<');
-            i += 1;
-            continue;
-        }
-        // Tag name.
-        let mut j = ns;
-        while j < c.len() && !c[j].is_whitespace() && c[j] != '>' && c[j] != '/' {
-            j += 1;
-        }
-        let raw_name: String = c[ns..j].iter().collect();
-        let name = raw_name.rsplit(':').next().unwrap_or(&raw_name).to_ascii_lowercase();
-        // Attributes.
-        let mut attrs: Vec<(String, String)> = Vec::new();
-        let mut self_closing = false;
-        loop {
-            while j < c.len() && c[j].is_whitespace() {
-                j += 1;
-            }
-            if j >= c.len() {
-                break;
-            }
-            if c[j] == '>' {
-                j += 1;
-                break;
-            }
-            if c[j] == '/' {
-                self_closing = true;
-                j += 1;
-                continue;
-            }
-            let a0 = j;
-            while j < c.len() && !c[j].is_whitespace() && c[j] != '=' && c[j] != '>' && !(c[j] == '/' && c.get(j + 1) == Some(&'>')) {
-                j += 1;
-            }
-            let an: String = c[a0..j].iter().collect::<String>().to_ascii_lowercase();
-            while j < c.len() && c[j].is_whitespace() {
-                j += 1;
-            }
-            let mut av = String::new();
-            if j < c.len() && c[j] == '=' {
-                j += 1;
-                while j < c.len() && c[j].is_whitespace() {
-                    j += 1;
-                }
-                if j < c.len() && (c[j] == '"' || c[j] == '\'') {
-                    let q = c[j];
-                    j += 1;
-                    while j < c.len() && c[j] != q {
-                        av.push(c[j]);
-                        j += 1;
-                    }
-                    j += 1;
-                } else {
-                    while j < c.len() && !c[j].is_whitespace() && c[j] != '>' {
-                        av.push(c[j]);
-                        j += 1;
-                    }
-                }
-            }
-            if !an.is_empty() && !attrs.iter().any(|(k, _)| *k == an) {
-                attrs.push((an, unescape(&av)));
-            }
-        }
-        i = j;
-        // Flush text.
-        if !text.is_empty() {
-            let t = unescape(&std::mem::take(&mut text));
-            b.text(t);
-        }
-        if end_tag {
-            match name.as_str() {
-                "p" => {
-                    if !b.close("p", &["button", "table", "html"]) {
-                        // `</p>` without a paragraph makes an empty one.
-                    }
-                }
-                "li" => {
-                    b.close("li", list_scope);
-                }
-                "dd" | "dt" | "td" | "th" | "tr" | "thead" | "tbody" | "tfoot" | "option" | "caption" => {
-                    b.close(&name, table_scope);
-                }
-                "br" => b.stack.last_mut().unwrap().children.push(Node::Element(Element { name: "br".into(), ..Default::default() })),
-                "body" | "html" => {}
-                n => {
-                    b.close(n, &[]);
-                }
-            }
-            continue;
-        }
-        // Implicitly closed elements.
-        if CLOSES_P.contains(&name.as_str()) && b.open("p") {
-            b.close("p", &["button", "table", "html"]);
-        }
-        match name.as_str() {
-            "li" => {
-                b.close("li", list_scope);
-            }
-            "dt" | "dd" => {
-                if !b.close("dd", &["dl", "html"]) {
-                    b.close("dt", &["dl", "html"]);
-                }
-            }
-            "tr" => {
-                b.close("tr", table_scope);
-                for t in ["td", "th"] {
-                    b.close(t, table_scope);
-                }
-            }
-            "td" | "th" => {
-                for t in ["td", "th"] {
-                    b.close(t, table_scope);
-                }
-                // A cell outside a row gets one.
-                if b.stack.last().map(|e| matches!(e.name.as_str(), "table" | "tbody" | "thead" | "tfoot")).unwrap_or(false) {
-                    b.stack.push(Element { name: "tr".into(), ..Default::default() });
-                }
-            }
-            "thead" | "tbody" | "tfoot" => {
-                for t in ["thead", "tbody", "tfoot"] {
-                    b.close(t, table_scope);
-                }
-            }
-            "option" | "optgroup" => {
-                b.close("option", &["select", "html"]);
-            }
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                if let Some(top) = b.stack.last() {
-                    if matches!(top.name.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
-                        b.pop();
-                    }
-                }
-            }
-            "a" if b.open("a") => {
-                b.close("a", &[]);
-            }
-            _ => {}
-        }
-        // A tag without an end goes past the last character.
-        i = i.min(c.len());
-        let el = Element { name: name.clone(), attrs, children: Vec::new() };
-        if VOID.contains(&name.as_str()) || self_closing {
-            b.stack.last_mut().unwrap().children.push(Node::Element(el));
-            continue;
-        }
-        if RAW.contains(&name.as_str()) {
-            // Raw text up to the end tag.
-            let s: String = c[i..].iter().collect();
-            let lower = s.to_ascii_lowercase();
-            let close = format!("</{name}");
-            let end = lower.find(&close).unwrap_or(s.len());
-            let body = &s[..end];
-            let mut el = el;
-            let t = if matches!(name.as_str(), "title" | "textarea") { unescape(body) } else { body.to_string() };
-            if !t.is_empty() {
-                el.children.push(Node::Text(t));
-            }
-            b.stack.last_mut().unwrap().children.push(Node::Element(el));
-            i += body.chars().count();
-            if end < s.len() {
-                let tail: String = s[end..].chars().take_while(|ch| *ch != '>').collect();
-                i += tail.chars().count() + 1;
-            }
-            continue;
-        }
-        b.stack.push(el);
-    }
-    if !text.is_empty() {
-        b.text(unescape(&text));
-    }
-    while b.stack.len() > 1 {
-        b.pop();
-    }
-    normalize(b.stack.pop().unwrap())
+    super::htmltree::parse(src)
 }
 
-/// Puts the tree under `html` with `head` and `body`.
-fn normalize(root: Element) -> Element {
-    let mut html = None;
-    let mut loose = Vec::new();
-    for n in root.children {
-        match n {
-            Node::Element(e) if e.name == "html" && html.is_none() => html = Some(e),
-            other => loose.push(other),
-        }
-    }
-    let mut html = html.unwrap_or_else(|| Element { name: "html".into(), ..Default::default() });
-    let mut children = std::mem::take(&mut html.children);
-    children.extend(loose);
-    let mut head = Element { name: "head".into(), ..Default::default() };
-    let mut body: Option<Element> = None;
-    let mut body_children = Vec::new();
-    for n in children {
-        match n {
-            Node::Element(e) if e.name == "head" => head.children.extend(e.children),
-            Node::Element(e) if e.name == "body" => match &mut body {
-                Some(b) => b.children.extend(e.children),
-                None => body = Some(e),
-            },
-            Node::Element(e) if HEAD.contains(&e.name.as_str()) && body.is_none() && body_children.is_empty() => head.children.push(Node::Element(e)),
-            Node::Text(t) if t.trim().is_empty() && body.is_none() && body_children.is_empty() => {}
-            other => body_children.push(other),
-        }
-    }
-    let mut body = body.unwrap_or_else(|| Element { name: "body".into(), ..Default::default() });
-    if !body_children.is_empty() {
-        let mut all = body_children;
-        all.extend(std::mem::take(&mut body.children));
-        body.children = all;
-    }
-    html.children = vec![Node::Element(head), Node::Element(body)];
-    html
+/// The characters that a name stands for, and whether it may be written
+/// without a `;`.
+pub fn entity(name: &str) -> Option<(&'static str, bool)> {
+    static T: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
+    let t = T.get_or_init(|| {
+        let mut w = super::entities::NAMES.split(' ');
+        std::iter::from_fn(|| Some((w.next()?, w.next()?))).collect()
+    });
+    let v = t[t.binary_search_by(|e| e.0.cmp(name)).ok()?].1;
+    Some((&v[1..], v.starts_with('!')))
 }
 
 #[cfg(test)]
@@ -460,7 +139,7 @@ mod tests {
         let ps: Vec<String> = body.elements().filter(|e| e.tag() == "p").map(|e| e.text()).collect();
         assert_eq!(ps, vec!["One", "Two — © 2026", "AB\u{A0}"]);
         assert_eq!(body.child("ul").unwrap().elements().count(), 2);
-        let rows: Vec<usize> = body.child("table").unwrap().elements().map(|r| r.elements().count()).collect();
+        let rows: Vec<usize> = body.find("tbody").unwrap().elements().map(|r| r.elements().count()).collect();
         assert_eq!(rows, vec![2, 1]);
         assert_eq!(body.child("img").unwrap().attr("alt"), Some("pic"));
         assert_eq!(body.child("script").unwrap().text(), "if (a < b) {}");

@@ -1,0 +1,82 @@
+/* How browsers show the elements of HTML (the rendering section of the
+   HTML standard). */
+address, article, aside, blockquote, body, center, dd, details, dialog, dir, div, dl, dt, fieldset, figcaption, figure, footer, form, frameset, frame, h1, h2, h3, h4, h5, h6, header, hgroup, hr, html, legend, li, listing, main, menu, nav, ol, optgroup, option, p, plaintext, pre, search, section, summary, ul, xmp { display: block }
+area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style, template, title, source, track, command, [hidden] { display: none }
+input[type=hidden] { display: none !important }
+html { color: #000 }
+body { margin: 8px }
+p, dl, blockquote, figure, listing, plaintext, pre, xmp { margin-top: 1em; margin-bottom: 1em }
+blockquote, figure { margin-left: 40px; margin-right: 40px }
+address, cite, dfn, em, i, var { font-style: italic }
+b, strong { font-weight: bolder }
+code, kbd, samp, tt, pre, listing, plaintext, xmp { font-family: monospace }
+pre, listing, plaintext, xmp { white-space: pre }
+big { font-size: larger }
+small { font-size: smaller }
+sub { vertical-align: sub; font-size: smaller }
+sup { vertical-align: super; font-size: smaller }
+mark { background: yellow; color: black }
+u, ins { text-decoration: underline }
+s, strike, del { text-decoration: line-through }
+abbr[title], acronym[title] { text-decoration: underline dotted }
+a:any-link { color: #0000ee; text-decoration: underline }
+q::before { content: open-quote }
+q::after { content: close-quote }
+nobr { white-space: nowrap }
+h1 { font-size: 2em; margin: 0.67em 0; font-weight: bold }
+h2 { font-size: 1.5em; margin: 0.83em 0; font-weight: bold }
+h3 { font-size: 1.17em; margin: 1em 0; font-weight: bold }
+h4 { margin: 1.33em 0; font-weight: bold }
+h5 { font-size: 0.83em; margin: 1.67em 0; font-weight: bold }
+h6 { font-size: 0.67em; margin: 2.33em 0; font-weight: bold }
+hr { border: 1px inset; margin: 0.5em auto; overflow: hidden; unicode-bidi: isolate }
+center { text-align: -webkit-center }
+dd { margin-inline-start: 40px }
+dir, menu, ol, ul { margin: 1em 0; padding-inline-start: 40px }
+:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) { margin-top: 0; margin-bottom: 0 }
+li { display: list-item }
+ol { list-style-type: decimal }
+dir, menu, ul { list-style-type: disc }
+:is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: circle }
+:is(dir, menu, ol, ul) :is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: square }
+table { display: table; border-spacing: 2px; border-collapse: separate; box-sizing: border-box; text-indent: 0 }
+caption { display: table-caption; text-align: -webkit-center }
+thead { display: table-header-group; vertical-align: middle }
+tbody { display: table-row-group; vertical-align: middle }
+tfoot { display: table-footer-group; vertical-align: middle }
+tr { display: table-row; vertical-align: inherit }
+td, th { display: table-cell; vertical-align: inherit; padding: 1px }
+table > tr { vertical-align: middle }
+th { font-weight: bold; text-align: -internal-center }
+col { display: table-column }
+colgroup { display: table-column-group }
+ruby { display: ruby }
+rt { display: ruby-text; font-size: 50%; line-height: normal }
+fieldset { margin: 0 2px; border: 2px groove; padding: 0.35em 0.75em 0.625em; min-inline-size: min-content }
+legend { padding: 0 2px }
+summary { display: list-item; list-style: disclosure-closed inside; counter-increment: list-item 0 }
+details[open] > summary { list-style-type: disclosure-open }
+img, svg, video, canvas, iframe, embed, object, audio { display: inline-block }
+video { object-fit: contain }
+iframe { border: 2px inset; width: 300px; height: 150px }
+input, textarea, select, button { font: 13.333px Arial; color: fieldtext; text-align: start; text-indent: 0; letter-spacing: normal; word-spacing: normal; text-transform: none; display: inline-block; box-sizing: border-box; margin: 0 }
+input, textarea { background: #fff; border: 1px solid #767676; border-radius: 2px; padding: 2px 3px; white-space: pre; overflow: clip }
+input { width: 185px; height: 21px }
+textarea { white-space: pre-wrap; padding: 2px; border: 1px solid #767676; border-radius: 0; font-family: monospace; overflow: hidden; overflow-wrap: break-word }
+select { position: relative; background: #fff; border: 1px solid #767676; padding: 0 18px 0 4px; white-space: pre; border-radius: 3px; height: 19px }
+button, input[type=button], input[type=submit], input[type=reset] { background: #efefef; border: 1px solid #767676; border-radius: 3px; padding: 2px 7px; text-align: center; width: auto; height: auto; white-space: nowrap }
+button { white-space: normal }
+input[type=checkbox], input[type=radio] { width: 13px; height: 13px; margin: 3px 3px 3px 4px; padding: 0; border: 0; background: none }
+input[type=radio] { margin: 3px 3px 0 5px }
+input[type=range] { width: 129px; height: 4px; border: 0; margin: 8px 2px; padding: 0; background: #0075ff; border-radius: 2px }
+input[type=color] { width: 50px; height: 27px }
+input[type=file] { border: 0; width: auto; padding: 0 }
+input[type=image] { border: 0; padding: 0; width: auto; height: auto; background: none }
+input[type=number] { text-align: start }
+progress, meter { display: inline-block; width: 160px; height: 8px; margin: 4px 0; vertical-align: -0.2em; background: #efefef; border: 1px solid #b0b0b0; box-sizing: border-box; border-radius: 4px; overflow: hidden }
+meter { width: 80px }
+dialog { position: absolute; inset-inline-start: 0; inset-inline-end: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 1em; background: white; color: black }
+dialog:not([open]) { display: none }
+slot { display: contents }
+[dir=rtl] { direction: rtl }
+[dir=ltr] { direction: ltr }

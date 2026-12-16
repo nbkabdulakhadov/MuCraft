@@ -1,0 +1,861 @@
+//! HTML with CSS as browsers lay it out for print: the cascade, blocks,
+//! lines, floats, placed boxes, flexible boxes, grids, tables and columns,
+//! cut into pages.
+
+pub mod boxes;
+pub mod color;
+pub mod css;
+pub mod flex;
+pub mod fonts;
+pub mod grid;
+pub mod inline;
+pub mod layout;
+pub mod page;
+pub mod paint;
+pub mod style;
+pub mod table;
+pub mod tree;
+pub mod value;
+
+use super::xml::Element;
+use super::{Heading, Info, Link, PagedDocument, Target};
+use crate::geom::Matrix;
+use crate::render::device::Device;
+use css::{Decl, Media, Sheet};
+use fonts::Fonts;
+use layout::{Engine, Space};
+use paint::Item;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
+use style::*;
+use tree::{Dom, Kind, Load, Maker, Node, Pic};
+
+/// The paper, its size and margins (top, right, bottom, left) in points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Paper {
+    pub w: f32,
+    pub h: f32,
+    pub margin: [f32; 4],
+}
+
+/// A4 with a centimetre around it, as browsers print.
+pub const SHEET: Paper = Paper { w: 595.28, h: 841.89, margin: [28.35; 4] };
+/// The page of a book.
+pub const BOOK: Paper = Paper { w: 420.0, h: 595.0, margin: [27.0; 4] };
+
+struct Page {
+    size: (f32, f32),
+    items: Vec<Item>,
+    text: String,
+}
+
+/// A laid-out document.
+pub struct WebDocument {
+    kind: &'static str,
+    pages: Vec<Page>,
+    pub info: Info,
+    places: OnceLock<HashMap<Arc<str>, (usize, f32)>>,
+}
+
+/// Points to a pixel.
+const PT: f32 = 0.75;
+
+/// How a document is laid out.
+pub struct Options<'a> {
+    pub kind: &'static str,
+    pub paper: Paper,
+    /// For paper, or for the screen of a reader.
+    pub print: bool,
+    /// Rules that come before those of the document.
+    pub css: &'a str,
+    /// How much it is laid out as old browsers did: not at all, only the
+    /// lines of pictures, or all.
+    pub quirks: u8,
+}
+
+/// Whether a page is from the time before standards, by its document type.
+pub fn quirks_of(text: &str) -> u8 {
+    let mut t = text.trim_start_matches('\u{FEFF}').trim_start();
+    while let Some(r) = t.strip_prefix("<!--").and_then(|r| r.split_once("-->")).or_else(|| t.strip_prefix("<?").and_then(|r| r.split_once('>'))) {
+        t = r.1.trim_start();
+    }
+    let Some(d) = t.get(..9).filter(|d| d.eq_ignore_ascii_case("<!doctype")).and_then(|_| t[9..].split('>').next()) else { return 2 };
+    let d = d.to_ascii_lowercase();
+    if !d.trim_start().starts_with("html") {
+        return 2;
+    }
+    if !d.contains("public") {
+        return 0;
+    }
+    let old = ["html 4.01 frameset", "html 4.01 transitional"].iter().any(|n| d.contains(n));
+    let xhtml = d.contains("xhtml 1.0 frameset") || d.contains("xhtml 1.0 transitional");
+    let system = d.matches('"').count() + d.matches('\'').count() >= 4;
+    match (old, xhtml) {
+        (true, _) => if system { 1 } else { 2 },
+        (_, true) => 1,
+        _ if d.contains("xhtml") || d.contains("html 4.01//") || d.contains("html 4.0//") || d.contains("iso/iec 15445") => 0,
+        _ => 2,
+    }
+}
+
+/// The bytes of a `data:` address.
+pub fn data_uri(src: &str) -> Option<Vec<u8>> {
+    let rest = src.trim().strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let plain = percent(data);
+    if meta.trim_end().ends_with(";base64") {
+        return Some(crate::util::base64_decode(&String::from_utf8_lossy(&plain)));
+    }
+    Some(plain)
+}
+
+fn percent(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if let Some(v) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+/// A name in the document's files, seen from the file `base`.
+pub fn resolve(base: &str, href: &str) -> String {
+    if let Some(h) = href.strip_prefix(WHOLE) {
+        return h.to_string();
+    }
+    let href = href.split(['#', '?']).next().unwrap_or("");
+    let href = String::from_utf8_lossy(&percent(href)).into_owned();
+    if let Some(p) = href.strip_prefix("file://") {
+        return p.to_string();
+    }
+    if href.starts_with('/') {
+        return href;
+    }
+    let mut parts: Vec<&str> = base.split('/').collect();
+    parts.pop();
+    for p in href.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_none_or(|l| *l == "..") { parts.push("..") } else { parts.pop(); }
+            }
+            p => parts.push(p),
+        }
+    }
+    parts.join("/")
+}
+
+/// What names in sheets start with once they are whole ones.
+const WHOLE: &str = "whole:";
+
+/// Makes the addresses in the sheet of a file whole: they are seen from
+/// there, not from the page.
+fn rebase(css: &str, file: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(i) = rest.find("url(") {
+        let (a, b) = rest.split_at(i + 4);
+        out.push_str(a);
+        let t = b.trim_start();
+        let q = t.chars().next().filter(|c| matches!(c, '"' | '\''));
+        let u = &t[q.map_or(0, |_| 1)..];
+        let end = u.find(|c| q.map_or(c == ')', |q| c == q)).unwrap_or(u.len());
+        let name = u[..end].trim();
+        let far = name.split_once(':').is_some_and(|(s, _)| s.len() > 1 && s.bytes().all(|b| b.is_ascii_alphanumeric()));
+        if !name.is_empty() && !far && !name.starts_with('#') && !name.contains('\\') {
+            out.extend(q);
+            out.push_str(WHOLE);
+            out.push_str(&resolve(file, name));
+            rest = &u[end..];
+        } else {
+            rest = b;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The sheets of a page: their text in order, and all in one.
+fn sheets(root: &Element, path: &str, load: Load, media: &Media) -> (Sheet, String) {
+    let mut sheet = Sheet::default();
+    let mut all = String::new();
+    fn walk(e: &Element, path: &str, load: Load, media: &Media, sheet: &mut Sheet, all: &mut String) {
+        let on = e.attr("media").is_none_or(|m| css::applies(m, media));
+        match e.tag() {
+            "style" if on => {
+                let t = e.text();
+                add(sheet, &t, path, load, media);
+                all.push_str(&t);
+            }
+            "link" if on && e.attr("rel").is_some_and(|r| r.to_ascii_lowercase().split_ascii_whitespace().any(|r| r == "stylesheet") && !r.to_ascii_lowercase().contains("alternate")) => {
+                if let Some(h) = e.attr("href") {
+                    let name = resolve(path, h);
+                    if let Some(d) = data_uri(h).or_else(|| load(&name)) {
+                        let t = rebase(&super::html::decode(&d), &name);
+                        add(sheet, &t, &name, load, media);
+                        all.push_str(&t);
+                    }
+                }
+            }
+            _ => e.elements().for_each(|c| walk(c, path, load, media, sheet, all)),
+        }
+    }
+    /// The rules of a file, whose addresses start from its own place.
+    fn add(sheet: &mut Sheet, text: &str, path: &str, load: Load, media: &Media) {
+        let here = path.to_string();
+        let import = |u: &str| -> Option<String> {
+            let name = resolve(&here, u);
+            let d = data_uri(u).or_else(|| load(&name))?;
+            Some(rebase(&super::html::decode(&d), &name))
+        };
+        sheet.add(text, media, &import);
+    }
+    walk(root, path, load, media, &mut sheet, &mut all);
+    (sheet, all)
+}
+
+/// What `@page` rules say of the paper: for all pages, and for the first.
+fn papers(sheet: &Sheet, usual: Paper) -> (Paper, [f32; 4]) {
+    let mut p = Paper { w: usual.w / PT, h: usual.h / PT, margin: usual.margin.map(|m| m / PT) };
+    let mut first = None;
+    let u = value::Units { em: 16.0, rem: 16.0, ex: 8.0, ch: 8.0, lh: 18.0, vw: p.w, vh: p.h, color: color::BLACK };
+    let read = |d: &[Decl], p: &mut Paper, size: bool| {
+        for d in d {
+            let v = &d.value;
+            match &*d.name {
+                "size" if size => {
+                    let mut sides = Vec::new();
+                    let mut wide = None;
+                    for t in v.iter() {
+                        let mm = |a: f32, b: f32| Some((a * 96.0 / 25.4, b * 96.0 / 25.4));
+                        let named = match t.ident() {
+                            Some("a3") => mm(297.0, 420.0),
+                            Some("a4") => mm(210.0, 297.0),
+                            Some("a5") => mm(148.0, 210.0),
+                            Some("a6") => mm(105.0, 148.0),
+                            Some("a2") => mm(420.0, 594.0),
+                            Some("a1") => mm(594.0, 841.0),
+                            Some("a0") => mm(841.0, 1189.0),
+                            Some("b4") => mm(250.0, 353.0),
+                            Some("b5") => mm(176.0, 250.0),
+                            Some("jis-b4") => mm(257.0, 364.0),
+                            Some("jis-b5") => mm(182.0, 257.0),
+                            Some("letter") => Some((816.0, 1056.0)),
+                            Some("legal") => Some((816.0, 1344.0)),
+                            Some("ledger" | "tabloid") => Some((1056.0, 1632.0)),
+                            _ => None,
+                        };
+                        match (named, t.ident()) {
+                            (Some(s), _) => (p.w, p.h) = s,
+                            (_, Some("landscape")) => wide = Some(true),
+                            (_, Some("portrait")) => wide = Some(false),
+                            _ => sides.extend(u.px(t).filter(|v| *v > 10.0)),
+                        }
+                    }
+                    if let Some(w) = sides.first() {
+                        (p.w, p.h) = (*w, *sides.last().unwrap());
+                    }
+                    if wide.is_some_and(|w| w != (p.w > p.h)) {
+                        (p.w, p.h) = (p.h, p.w);
+                    }
+                }
+                n if n.starts_with("margin") => {
+                    let l: Vec<Option<f32>> = v.iter().map(|t| if t.is("auto") { Some(0.0) } else { u.len(t).map(|l| l.of(p.w)) }).collect();
+                    let g = |i: usize| l.get(i).copied().flatten();
+                    let m = &mut p.margin;
+                    match n {
+                        "margin" => {
+                            if let Some(a) = g(0) {
+                                let b = g(1).unwrap_or(a);
+                                let c = g(2).unwrap_or(a);
+                                *m = [a, b, c, g(3).unwrap_or(b)];
+                            }
+                        }
+                        "margin-top" => m[0] = g(0).unwrap_or(m[0]),
+                        "margin-right" => m[1] = g(0).unwrap_or(m[1]),
+                        "margin-bottom" => m[2] = g(0).unwrap_or(m[2]),
+                        "margin-left" => m[3] = g(0).unwrap_or(m[3]),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    for r in sheet.pages.iter().filter(|r| r.pseudo.is_empty() && r.name.is_empty()) {
+        read(&r.decls, &mut p, true);
+    }
+    let mut q = p;
+    for r in sheet.pages.iter().filter(|r| r.pseudo == "first" && r.name.is_empty()) {
+        read(&r.decls, &mut q, false);
+        first = Some(q.margin);
+    }
+    (p.w, p.h) = (p.w.clamp(40.0, 20_000.0), p.h.clamp(40.0, 20_000.0));
+    let fix = |m: &mut [f32; 4]| {
+        // Some room for the text remains.
+        m.iter_mut().for_each(|v| *v = v.max(0.0));
+        if m[1] + m[3] > p.w - 20.0 {
+            (m[1], m[3]) = (0.0, 0.0);
+        }
+        if m[0] + m[2] > p.h - 20.0 {
+            (m[0], m[2]) = (0.0, 0.0);
+        }
+    };
+    fix(&mut p.margin);
+    let mut f = first.unwrap_or(p.margin);
+    fix(&mut f);
+    (p, f)
+}
+
+/// Opens a file of HTML; `dir` is where the files are that it names.
+pub fn open_html(data: &[u8], dir: Option<std::path::PathBuf>) -> crate::error::Result<WebDocument> {
+    let text = super::html::decode(data);
+    // Files called HTML are read as that, even when they look like XML.
+    let html = super::html::parse_html(&text);
+    let quirks = quirks_of(&super::html::decode(&data[..data.len().min(4096)]));
+    let load = move |p: &str| -> Option<Vec<u8>> { std::fs::read(dir.as_ref()?.join(p)).ok() };
+    Ok(WebDocument::open(&html, "index.html", &load, &Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks }))
+}
+
+/// A formula as a picture.
+pub fn formula(_e: &Element, _s: &Style) -> Option<Pic> {
+    None
+}
+
+impl WebDocument {
+    /// Lays out one file of HTML; `load` reads those that it names.
+    pub fn open(html: &Element, path: &str, load: Load, o: &Options) -> WebDocument {
+        let mut d = WebDocument { kind: o.kind, pages: Vec::new(), info: Info::default(), places: OnceLock::new() };
+        d.info.title = html.find("title").map(|t| t.text().split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+        fn metas(e: &Element, info: &mut Info) {
+            if e.tag() == "meta" {
+                if let (Some(n), Some(c)) = (e.attr("name"), e.attr("content")) {
+                    match &n.to_ascii_lowercase()[..] {
+                        "author" => info.author = c.trim().into(),
+                        "description" | "subject" => info.subject = c.trim().into(),
+                        "keywords" => info.keywords = c.trim().into(),
+                        _ => {}
+                    }
+                }
+            }
+            e.elements().filter(|e| matches!(e.tag(), "head" | "meta")).for_each(|c| metas(c, info));
+        }
+        metas(html, &mut d.info);
+        d.pages = pages_of(html, path, load, o, &Arc::default());
+        d
+    }
+
+    /// Books of several files, each on pages of its own.
+    pub fn chapters(title: String, author: String, spine: &[String], load: Load, o: &Options) -> WebDocument {
+        let mut d = WebDocument { kind: o.kind, pages: Vec::new(), info: Info { title, author, ..Info::default() }, places: OnceLock::new() };
+        let shared = Arc::new(fonts::Shared::default());
+        // Chapters have nothing to do with each other.
+        for p in crate::codec::par_map(&spine.iter().collect::<Vec<_>>(), |p| {
+            let html = load(p).and_then(|b| super::html::parse_document(&b))?;
+            Some(pages_of(&html, p, load, o, &shared))
+        }) {
+            d.pages.extend(p.unwrap_or_default());
+        }
+        if d.pages.is_empty() {
+            d.pages.push(Page { size: (o.paper.w, o.paper.h), items: Vec::new(), text: String::new() });
+        }
+        d
+    }
+}
+
+/// The pages of one file, made with room for deeply nested elements.
+fn pages_of(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fonts::Shared>) -> Vec<Page> {
+    std::thread::scope(|s| {
+        let made = std::thread::Builder::new().stack_size(128 << 20).spawn_scoped(s, || lay_out(html, path, load, o, shared));
+        match made {
+            Ok(t) => t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            Err(_) => Vec::new(),
+        }
+    })
+}
+
+/// The pages of one file.
+fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fonts::Shared>) -> Vec<Page> {
+    let mut pages_out = Vec::new();
+    let mut base = path.to_string();
+    if let Some(h) = html.find("base").and_then(|b| b.attr("href")).filter(|h| !h.contains("://")) {
+        base = resolve(path, h) + if h.ends_with('/') { "/" } else { "" };
+    }
+    // The paper decides what rules apply, and rules what paper it is.
+    let usual = o.paper;
+    let mut media = Media { width: (usual.w - usual.margin[1] - usual.margin[3]) / PT, height: (usual.h - usual.margin[0] - usual.margin[2]) / PT, print: o.print };
+    let (mut sheet, mut text) = sheets(html, &base, load, &media);
+    let (paper, first) = papers(&sheet, usual);
+    // Whole pixels, as browsers print.
+    let whole = |v: f32| if o.print { (v - 0.01).ceil() } else { v };
+    let size = (whole(paper.w - paper.margin[1] - paper.margin[3]), whole(paper.h - paper.margin[0] - paper.margin[2]));
+    if (size.0 - media.width).abs() > 0.5 || (size.1 - media.height).abs() > 0.5 {
+        (media.width, media.height) = size;
+        (sheet, text) = sheets(html, &base, load, &media);
+    }
+    let mut fonts = Fonts::new(shared.clone());
+    fonts.serif = !o.print;
+    for f in &sheet.faces {
+        fonts.add(f, &base, &|u| data_uri(u).or_else(|| load(&resolve(&base, u))));
+    }
+    let pages_rules = sheet.pages.clone();
+    let wrapped;
+    let html = if html.tag() == "html" || html.find("body").is_none() {
+        html
+    } else {
+        wrapped = html.find("html").unwrap_or(html);
+        wrapped
+    };
+    let dom = Dom::new(html);
+    let mut maker = Maker::new(&dom, o.css, sheet, text, &fonts, load, &base, media, o.quirks);
+    let mut root = maker.make();
+    boxes::arrange(&mut root);
+    if o.quirks > 1 {
+        boxes::quirks(&mut root, false);
+        if let Some(b) = root.kids.iter_mut().find(|k| matches!(k.kind, Kind::Box)) {
+            boxes::quirks(b, true);
+        }
+    }
+    // Wider than the page: all of it is made smaller, as browsers do.
+    let mut width = size.0;
+    let mut scale = 1.0;
+    let mut engine = Engine::new(&fonts, size);
+    engine.quirks = o.quirks > 0;
+    let (mut flow, mut fixed) = engine.run(&root);
+    let wide = reach(&flow, 0.0, 0).min(size.0 * 1.5);
+    if o.print && wide > size.0 + 1.0 {
+        scale = size.0 / wide;
+        width = wide;
+        engine = Engine::new(&fonts, (width, size.1 / scale));
+        engine.quirks = o.quirks > 0;
+        (flow, fixed) = engine.run(&root);
+    }
+    let height = size.1 / scale;
+    let first_height = (paper.h - first[0] - first[2]) / scale;
+    let pages = page::Pages::new(first_height, height);
+    let (placed, _) = page::set(&flow, 0.0, 0.0, &pages);
+    let fixed: Vec<page::Placed> = fixed.iter().map(|k| page::set(&k.frag, k.x, k.y, &page::Pages::new(1e9, 1e9)).0).collect();
+    let count = pages.number((placed.h.max(content_end(&placed, 0)) - 0.5).max(0.0)) + 1;
+    let pictures = |u: &str| maker.picture(u);
+    // The background of the root is that of the page.
+    let back = [Some(&root), root.kids.iter().find(|k| k.style.own.display != Display::Inline && matches!(k.kind, Kind::Box))].into_iter().flatten().map(|n| &n.style).find(|s| s.own.back[3] > 0 || !s.own.layers.is_empty()).cloned();
+    for n in 0..count {
+        let m = if n == 0 { first } else { paper.margin };
+        let mut p = paint::Painter::new(&pictures, (width, height));
+        p.page(&placed, &fixed, &pages, n, back.as_deref());
+        let mut items = vec![Item::Space(Matrix::new(PT * scale, 0.0, 0.0, PT * scale, m[3] * PT, m[0] * PT))];
+        let mut cut = crate::raster::path::Path::new();
+        cut.rect(-m[3] / scale, 0.0, paper.w / scale, pages.start(n + 1) - pages.start(n));
+        items.push(Item::Clip(cut, false));
+        if n == 0 {
+            items.push(Item::Place(0.0, 0.0, format!("{base}#").into()));
+        }
+        items.append(&mut p.out);
+        items.push(Item::Pop);
+        items.push(Item::Back);
+        pages_out.push(Page { size: (paper.w * PT, paper.h * PT), items, text: page_text(&placed, pages.start(n), pages.start(n + 1)) });
+    }
+    margins(&mut pages_out, &pages_rules, &maker, &fonts, &paper, &first, &pictures);
+    pages_out
+}
+
+/// What `@page` rules put in the margins.
+#[allow(clippy::too_many_arguments)]
+fn margins(pages: &mut [Page], rules: &[css::PageRule], maker: &Maker, fonts: &Fonts, paper: &Paper, first: &[f32; 4], pictures: &dyn Fn(&str) -> Option<Rc<Pic>>) {
+    if rules.iter().all(|r| r.boxes.is_empty()) {
+        return;
+    }
+    let count = pages.len();
+    for n in 0..count {
+        let m = if n == 0 { *first } else { paper.margin };
+        let applies = |r: &&css::PageRule| r.name.is_empty() && match &r.pseudo[..] {
+            "" => true,
+            "first" => n == 0,
+            "left" => n % 2 == 1,
+            "right" => n % 2 == 0,
+            _ => false,
+        };
+        let mut found: HashMap<&str, Vec<&Decl>> = HashMap::new();
+        let mut list: Vec<&css::PageRule> = rules.iter().filter(applies).collect();
+        list.sort_by_key(|r| match &r.pseudo[..] {
+            "" => 0,
+            "first" => 2,
+            _ => 1,
+        });
+        let mut own: Vec<&Decl> = Vec::new();
+        for r in list {
+            own.extend(&r.decls);
+            for (name, d) in &r.boxes {
+                found.entry(name).or_default().extend(d);
+            }
+        }
+        let (iw, ih) = (paper.w - m[1] - m[3], paper.h - m[0] - m[2]);
+        for (name, decls) in found {
+            let (area, align, down) = match name {
+                "top-left-corner" => ((0.0, 0.0, m[3], m[0]), Align::Right, 0.5),
+                "top-left" => ((m[3], 0.0, iw, m[0]), Align::Left, 0.5),
+                "top-center" => ((m[3], 0.0, iw, m[0]), Align::Center, 0.5),
+                "top-right" => ((m[3], 0.0, iw, m[0]), Align::Right, 0.5),
+                "top-right-corner" => ((paper.w - m[1], 0.0, m[1], m[0]), Align::Left, 0.5),
+                "bottom-left-corner" => ((0.0, paper.h - m[2], m[3], m[2]), Align::Right, 0.5),
+                "bottom-left" => ((m[3], paper.h - m[2], iw, m[2]), Align::Left, 0.5),
+                "bottom-center" => ((m[3], paper.h - m[2], iw, m[2]), Align::Center, 0.5),
+                "bottom-right" => ((m[3], paper.h - m[2], iw, m[2]), Align::Right, 0.5),
+                "bottom-right-corner" => ((paper.w - m[1], paper.h - m[2], m[1], m[2]), Align::Left, 0.5),
+                "left-top" => ((0.0, m[0], m[3], ih), Align::Center, 0.0),
+                "left-middle" => ((0.0, m[0], m[3], ih), Align::Center, 0.5),
+                "left-bottom" => ((0.0, m[0], m[3], ih), Align::Center, 1.0),
+                "right-top" => ((paper.w - m[1], m[0], m[1], ih), Align::Center, 0.0),
+                "right-middle" => ((paper.w - m[1], m[0], m[1], ih), Align::Center, 0.5),
+                "right-bottom" => ((paper.w - m[1], m[0], m[1], ih), Align::Center, 1.0),
+                _ => continue,
+            };
+            let parent = Style::root();
+            let metrics = |f: &Font| fonts.units(f);
+            let c = Context { rem: 16.0, vw: paper.w, vh: paper.h, metrics: &metrics, attr: &|_| None };
+            let mut page = parent.child();
+            page.apply(&own.iter().copied().filter(|d| !d.name.starts_with("margin") && &*d.name != "size").collect::<Vec<_>>(), &parent, &c);
+            let mut s = Style { text: page.text.clone(), own: Own::default() };
+            (s.own.display, s.text.align) = (Display::Block, align);
+            s.apply(&decls, &page, &c);
+            s.settle(false);
+            let Some(content) = s.own.content.clone().filter(|c| !c.is_empty()) else { continue };
+            let s = Rc::new(s);
+            let mut node = Node::new(s.clone(), Kind::Box);
+            let inner = Rc::new(s.child());
+            for c in content.iter() {
+                let text = match c {
+                    Content::Text(t) => t.to_string(),
+                    Content::Counter(n2, _, st) => match &**n2 {
+                        "page" => maker.number(n as i32 + 1, st),
+                        "pages" => maker.number(count as i32, st),
+                        _ => maker.number(0, st),
+                    },
+                    Content::Image(value::Image::Url(u)) => {
+                        let mut p = s.child();
+                        p.own.display = Display::InlineBlock;
+                        node.kids.push(Node::new(Rc::new(p), Kind::Picture(pictures(u))));
+                        continue;
+                    }
+                    _ => continue,
+                };
+                node.kids.push(Node::new(inner.clone(), Kind::Text(text)));
+            }
+            boxes::arrange(&mut node);
+            let mut e = Engine::new(fonts, (area.2, area.3));
+            let frame = e.margins(&node, area.2);
+            let f = e.layout(&node, Space::of(area.2, Some(area.3)));
+            let down = match s.own.valign {
+                VAlign::Top => 0.0,
+                VAlign::Bottom => 1.0,
+                VAlign::Middle => 0.5,
+                _ => down,
+            };
+            let y = area.1 + frame[0] + ((area.3 - f.h - frame[0] - frame[2]) * down).max(0.0);
+            let (b, _) = page::set(&f, area.0 + frame[3], y, &page::Pages::new(1e9, 1e9));
+            let mut p = paint::Painter::new(pictures, (paper.w, paper.h));
+            p.page(&b, &[], &page::Pages::new(1e9, 1e9), 0, None);
+            let page = &mut pages[n];
+            page.items.push(Item::Space(Matrix::scale(PT, PT)));
+            page.items.append(&mut p.out);
+            page.items.push(Item::Back);
+        }
+    }
+}
+
+/// How far to the right what is in a box goes.
+fn reach(f: &layout::Frag, x: f32, depth: u32) -> f32 {
+    let o = &f.style.own;
+    let own = x + f.w;
+    if depth > 200 || o.hidden && matches!(f.what, layout::What::Box) || !o.steps.is_empty() {
+        return own;
+    }
+    if matches!(f.what, layout::What::Text(_)) {
+        return own;
+    }
+    f.kids.iter().filter(|k| !(matches!(k.frag.what, layout::What::Box) && k.frag.style.own.position == Position::Absolute)).map(|k| reach(&k.frag, x + k.x, depth + 1)).fold(if depth == 0 { 0.0 } else { own }, f32::max)
+}
+
+/// How far down there is something to see.
+fn content_end(p: &page::Placed, depth: u32) -> f32 {
+    let o = &p.frag.style.own;
+    let mut end = p.y + p.h;
+    if depth < 200 && !o.hidden {
+        for k in &p.kids {
+            end = end.max(content_end(k, depth + 1));
+        }
+    }
+    end
+}
+
+/// The text between two heights, a line to a line.
+fn page_text(p: &page::Placed, from: f32, to: f32) -> String {
+    let mut out = String::new();
+    fn walk(p: &page::Placed, from: f32, to: f32, out: &mut String) {
+        if p.bottom < from || p.top >= to {
+            return;
+        }
+        match &p.frag.what {
+            layout::What::Text(r) => {
+                if p.y >= from - 0.1 && p.y < to - 0.1 && p.frag.style.text.visible {
+                    out.push_str(&r.text);
+                }
+                return;
+            }
+            layout::What::Columns(f, _) => {
+                walk(f, f32::MIN, f32::MAX, out);
+                return;
+            }
+            _ => {}
+        }
+        let before = out.len();
+        let cell = p.frag.style.own.display == Display::Cell && matches!(p.frag.what, layout::What::Box);
+        // Boxes in lines, and the marks of lists.
+        let inline = matches!(p.frag.what, layout::What::Box) && p.frag.style.own.display.inline();
+        // Rows of tables are one line.
+        let row = p.frag.style.own.display == Display::Row && matches!(p.frag.what, layout::What::Box);
+        p.within((from, to)).for_each(|k| walk(k, from, to, out));
+        if out.len() == before {
+            return;
+        }
+        if matches!(p.frag.what, layout::What::Line) || row {
+            let l = out.trim_end_matches([' ', '\n', '\t']).len();
+            out.truncate(l.max(before));
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        } else if inline {
+            let l = out.trim_end_matches('\n').len();
+            out.truncate(l.max(before));
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else if cell {
+            let l = out.trim_end_matches('\n').len();
+            out.truncate(l.max(before));
+            out.push('\t');
+        }
+    }
+    walk(p, from, to, &mut out);
+    out
+}
+
+impl PagedDocument for WebDocument {
+    fn format(&self) -> &'static str {
+        self.kind
+    }
+    fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+    fn page_size(&self, i: usize) -> (f32, f32) {
+        self.pages.get(i).map_or((0.0, 0.0), |p| p.size)
+    }
+    fn run_page(&self, i: usize, dev: &mut dyn Device, ctm: &Matrix) {
+        if let Some(p) = self.pages.get(i) {
+            paint::draw(&p.items, dev, ctm);
+        }
+    }
+    fn page_text(&self, i: usize) -> String {
+        self.pages.get(i).map(|p| p.text.clone()).unwrap_or_default()
+    }
+    fn links(&self, i: usize) -> Vec<Link> {
+        let places = self.places.get_or_init(|| {
+            let mut m = HashMap::new();
+            for (i, p) in self.pages.iter().enumerate() {
+                walk(&p.items, &mut |it, at| {
+                    if let Item::Place(x, y, n) = it {
+                        m.entry(n.clone()).or_insert((i, at.transform_xy(*x, *y).1));
+                    }
+                });
+            }
+            m
+        });
+        let mut v = Vec::new();
+        if let Some(p) = self.pages.get(i) {
+            walk(&p.items, &mut |it, at| {
+                let Item::Link(r, to) = it else { return };
+                let target = match to.strip_prefix('#') {
+                    // The start of the file when the place is not known.
+                    Some(n) => match places.get(n).or_else(|| places.get(&n[..n.rfind('#').map_or(0, |i| i + 1)])) {
+                        Some(&(p, y)) => Target::Page(p, y),
+                        None => return,
+                    },
+                    None => Target::Uri(to.to_string()),
+                };
+                v.push(Link { rect: at.transform_rect(r), target });
+            });
+        }
+        v
+    }
+    fn headings(&self) -> Vec<Heading> {
+        let mut v = Vec::new();
+        for (page, p) in self.pages.iter().enumerate() {
+            walk(&p.items, &mut |it, at| {
+                if let Item::Heading(y, level, title) = it {
+                    v.push(Heading { title: title.to_string(), level: *level, page, y: at.transform_xy(0.0, *y).1 });
+                }
+            });
+        }
+        v
+    }
+    fn info(&self) -> Info {
+        self.info.clone()
+    }
+}
+
+/// Goes over a list with the space that each thing is in.
+fn walk(items: &[Item], f: &mut dyn FnMut(&Item, &Matrix)) {
+    let mut stack = vec![Matrix::IDENTITY];
+    for i in items {
+        let m = *stack.last().unwrap();
+        match i {
+            Item::Space(own) => stack.push(own.concat(&m)),
+            Item::Back => {
+                stack.pop();
+            }
+            i => f(i, &m),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page of 600 by 800 pixels without margins.
+    fn page(css: &str, body: &str) -> WebDocument {
+        let html = format!("<!DOCTYPE html><style>@page {{ size: 600px 800px; margin: 0 }} body {{ margin: 0; font: 16px/20px Arial }} {css}</style>{body}");
+        open_html(html.as_bytes(), None).unwrap()
+    }
+
+    /// The areas filled with a colour on a page, in pixels: x, y, width and
+    /// height.
+    fn fills(d: &WebDocument, page: usize, c: [u8; 3]) -> Vec<[i32; 4]> {
+        let mut v = Vec::new();
+        walk(&d.pages[page].items, &mut |i, m| {
+            if let Item::Fill { path, color, .. } = i {
+                if color[..3] == c {
+                    let r = path.transformed_bounds(m);
+                    v.push([r.x0, r.y0, r.width(), r.height()].map(|v| (v / PT).round() as i32));
+                }
+            }
+        });
+        v
+    }
+
+    const RED: [u8; 3] = [255, 0, 0];
+    const LIME: [u8; 3] = [0, 255, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+
+    #[test]
+    fn boxes_and_margins() {
+        let d = page(".a { margin: 10px auto; width: 100px; padding: 5px 10px; border: 2px solid; background: red } .b { margin: 30px 0 0 20px; height: 10px; background: lime }", "<div class=a>x</div><div class=b></div>");
+        // Padding and border are outside the width; margins meet.
+        assert_eq!(fills(&d, 0, RED), [[238, 10, 124, 34]]);
+        assert_eq!(fills(&d, 0, LIME), [[20, 74, 580, 10]]);
+        let d = page("* { box-sizing: border-box } .a { width: 50%; min-height: 40px; padding: 5px; background: red } .b { height: calc(100% - 10px); background: lime } .c { height: 60px }", "<div class=a></div><div class=c><div class=b></div></div>");
+        assert_eq!(fills(&d, 0, RED), [[0, 0, 300, 40]]);
+        assert_eq!(fills(&d, 0, LIME), [[0, 40, 600, 50]]);
+        // The margin of the first child is that of the parent.
+        let d = page(".a { background: red } p { margin: 20px 0 }", "<div class=a><p>x</p></div>");
+        assert_eq!(fills(&d, 0, RED), [[0, 20, 600, 20]]);
+    }
+
+    #[test]
+    fn floats_and_placed_boxes() {
+        let d = page(".f { float: right; width: 100px; height: 50px; background: red } .g { overflow: hidden; background: lime } .p { position: relative; height: 100px } .q { position: absolute; right: 10px; bottom: 5px; width: 20px; height: 10px; background: blue }", "<div class=f></div><div class=g>beside</div><div class=p><i class=q></i></div>");
+        assert_eq!(fills(&d, 0, RED), [[500, 0, 100, 50]]);
+        assert_eq!(fills(&d, 0, LIME), [[0, 0, 500, 20]]);
+        assert_eq!(fills(&d, 0, BLUE), [[570, 105, 20, 10]]);
+        let d = page(".f { float: left; width: 50px; height: 50px } .c { clear: both; height: 5px; background: red }", "<div class=f></div><div class=c></div>");
+        assert_eq!(fills(&d, 0, RED), [[0, 50, 600, 5]]);
+    }
+
+    #[test]
+    fn flexible_boxes() {
+        let css = ".r { display: flex; gap: 10px; width: 400px; height: 60px } .r > * { background: red } .a { width: 50px } .b { flex: 1 } .c { flex: 2; align-self: center; height: 20px }";
+        let d = page(css, "<div class=r><div class=a></div><div class=b></div><div class=c></div></div>");
+        assert_eq!(fills(&d, 0, RED), [[0, 0, 50, 60], [60, 0, 110, 60], [180, 20, 220, 20]]);
+        let d = page(".r { display: flex; justify-content: space-between; flex-wrap: wrap; width: 100px } .r > * { background: red; width: 40px; height: 10px }", "<div class=r><i></i><i></i><i></i></div>");
+        assert_eq!(fills(&d, 0, RED), [[0, 0, 40, 10], [60, 0, 40, 10], [0, 10, 40, 10]]);
+        // Items shrink, but not below what is in them.
+        let d = page(".r { display: flex; width: 100px } .r > * { background: red; width: 80px; height: 10px } .r > :first-child { flex-shrink: 0 }", "<div class=r><i></i><i></i></div>");
+        assert_eq!(fills(&d, 0, RED), [[0, 0, 80, 10], [80, 0, 20, 10]]);
+        let d = page(".r { display: flex; flex-direction: column; height: 100px; width: 50px } .r > * { background: red } .b { flex: 1 } .c { margin-left: auto; width: 10px; height: 10px }", "<div class=r><div style='height: 20px'></div><div class=b></div><div class=c></div></div>");
+        assert_eq!(fills(&d, 0, RED), [[0, 0, 50, 20], [0, 20, 50, 70], [40, 90, 10, 10]]);
+    }
+
+    #[test]
+    fn grids() {
+        let d = page(".g { display: grid; grid-template-columns: 100px 1fr 2fr; gap: 10px; width: 420px; grid-auto-rows: 30px } .g > * { background: red } .w { grid-column: 2 / -1 }", "<div class=g><i></i><i class=w></i><i></i></div>");
+        assert_eq!(fills(&d, 0, RED), [[0, 0, 100, 30], [110, 0, 310, 30], [0, 40, 100, 30]]);
+        let d = page(".g { display: grid; grid-template: \"h h\" 20px \"s m\" 1fr / 50px auto; height: 100px } .g > * { background: red } .m { grid-area: m } .h { grid-area: h }", "<div class=g><i class=m></i><i class=h></i></div>");
+        assert_eq!(fills(&d, 0, RED), [[50, 20, 550, 80], [0, 0, 600, 20]]);
+        let d = page(".g { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)) } .g > * { background: red; height: 5px }", "<div class=g><i></i><i></i></div>");
+        assert_eq!(fills(&d, 0, RED), [[0, 0, 150, 5], [150, 0, 150, 5]]);
+    }
+
+    #[test]
+    fn tables() {
+        let d = page("table { border-spacing: 5px; width: 200px } td { padding: 0; background: red; height: 10px } .a { width: 50px }", "<table><tr><td class=a><td><tr><td colspan=2></table>");
+        assert_eq!(fills(&d, 0, RED), [[5, 5, 50, 10], [60, 5, 135, 10], [5, 20, 190, 10]]);
+        let d = page("table { border-collapse: collapse } td { border: 2px solid blue; padding: 0; width: 30px; height: 10px }", "<table><tr><td rowspan=2><td><tr><td></table>");
+        assert_eq!(d.page_count(), 1);
+        assert!(fills(&d, 0, BLUE).contains(&[0, 0, 66, 2]));
+        assert_eq!(page("", "<table><tr><td>a<td>b<tr><td>c</table>").page_text(0), "a\tb\nc\n");
+    }
+
+    #[test]
+    fn pages() {
+        // Lines are not cut, and two of them stay together.
+        let d = page("div { height: 770px } p { margin: 0; background: red }", "<div></div><p>one<br>two<br>three<br>four</p>");
+        assert_eq!((d.page_count(), d.page_text(0).as_str(), d.page_text(1).as_str()), (2, "", "one\ntwo\nthree\nfour\n"));
+        let d = page("h1 { break-before: page } .k { break-inside: avoid; height: 500px }", "<p>a</p><h1>b</h1><div class=k>c</div><div class=k>d</div>");
+        assert_eq!(d.page_count(), 3);
+        // The head of a table is on each of its pages, and what is fixed too.
+        let rows = "<tr><td>r</td></tr>".repeat(60);
+        let d = page("footer { position: fixed; bottom: 0; height: 10px; width: 10px; background: lime }", &format!("<footer></footer><table><thead><tr><th>HEAD</th></tr></thead>{rows}</table>"));
+        assert!(d.page_count() == 2 && d.page_text(1).starts_with("HEAD"), "{}", d.page_text(1));
+        assert!((0..2).all(|i| fills(&d, i, LIME) == [[0, 790, 10, 10]]));
+    }
+
+    #[test]
+    fn links_and_headings() {
+        let d = page("", "<a href='https://example.com/'>x</a> <a href='#far'>y</a><div style='height:900px'></div><h2 id=far>Far <b>away</b></h2>");
+        let l = d.links(0);
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[0].target, Target::Uri("https://example.com/".into()));
+        assert!(matches!(l[1].target, Target::Page(1, _)));
+        assert_eq!(d.headings(), [Heading { title: "Far away".into(), level: 2, page: 1, y: d.headings()[0].y }]);
+    }
+
+    #[test]
+    fn text_and_lists() {
+        assert_eq!(page("ol { counter-reset: n } li::before { content: counters(n, '.') ' '; counter-increment: n }", "<ol><li>a<ol><li>b</ol><li>c</ol>").page_text(0), "1. 1 a\n1. 1.1 b\n2. 2 c\n");
+        assert_eq!(page("b { text-transform: uppercase }", "<p>one\n  <b>two </b> three</p><pre>a\n b</pre>").page_text(0), "one TWO three\na\n b\n");
+        assert_eq!(page("q { quotes: '<' '>' }", "<q>x</q>").page_text(0), "<x>\n");
+        let d = page("", "<p dir=rtl>\u{5D0}\u{5D1} 12</p>");
+        assert!(d.page_text(0).contains("12"));
+    }
+
+    #[test]
+    fn addresses() {
+        assert_eq!(resolve("a/b.html", "../c/d%20e.png#x"), "c/d e.png");
+        assert_eq!(resolve("b.html", "c.css?v=1"), "c.css");
+        assert_eq!(rebase("a{background:url(x.png)} b{src:url('data:,') url(\"../y.woff\")}", "css/m.css"), "a{background:url(whole:css/x.png)} b{src:url('data:,') url(\"whole:y.woff\")}");
+        assert_eq!(data_uri("data:text/plain,a%20b").unwrap(), b"a b");
+        assert_eq!(quirks_of("<!-- x --><!doctype html><p>"), 0);
+        assert_eq!(quirks_of("<html>"), 2);
+        assert_eq!(quirks_of("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\">"), 1);
+    }
+}

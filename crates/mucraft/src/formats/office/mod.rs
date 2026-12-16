@@ -2,7 +2,7 @@
 //! presentations, laid out on the pages they are printed on.
 
 pub mod abw;
-mod bidi;
+pub mod bidi;
 mod body;
 mod book;
 mod cfb;
@@ -16,7 +16,7 @@ mod draw;
 mod drawing;
 mod escher;
 mod flow;
-mod fonts;
+pub mod fonts;
 mod formula;
 mod hwp;
 mod legacy;
