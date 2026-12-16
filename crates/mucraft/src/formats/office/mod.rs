@@ -38,6 +38,7 @@ mod star;
 mod table;
 mod tabular;
 mod text;
+mod uof;
 mod vector;
 mod visio;
 mod vsd;
@@ -149,6 +150,20 @@ pub fn is_hwpx(z: &Zip) -> bool {
 
 pub fn open_hwpx(z: Zip) -> Result<Box<dyn PagedDocument>> {
     Ok(Box::new(docx::open_made(hwp::read_hwpx(&z)?, "HWPX")?))
+}
+
+/// Whether a file begins as one of the Unified Office Format.
+pub fn is_uof(head: &str) -> bool {
+    uof::is_uof(head)
+}
+
+pub fn open_uof(d: &[u8]) -> Result<Box<dyn PagedDocument>> {
+    match uof::read(d.to_vec()) {
+        Some(uof::Made::Text(p)) => Ok(Box::new(docx::open_made(p, "UOT")?)),
+        Some(uof::Made::Sheets(p)) => xlsx::open(p, "xl/workbook.xml", "UOS"),
+        Some(uof::Made::Slides(p)) => Ok(Box::new(slides::open(p, "ppt/presentation.xml", "UOP")?)),
+        None => Err(Error::Unsupported("this document of the Unified Office Format".into())),
+    }
 }
 
 /// Whether a zip archive is a document of Apple Pages, Numbers or Keynote.

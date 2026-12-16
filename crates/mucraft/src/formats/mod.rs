@@ -165,6 +165,9 @@ impl AnyDocument {
         }
         let text_head = String::from_utf8_lossy(&head);
         let lower = text_head.to_ascii_lowercase();
+        if office::is_uof(&text_head) {
+            return Ok(AnyDocument::Other(office::open_uof(&shared)?));
+        }
         if office::odf::is_flat(&text_head) || office::odf::is_math(&text_head) {
             return Ok(AnyDocument::Other(office::odf::open_flat(&shared)?));
         }
