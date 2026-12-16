@@ -408,6 +408,7 @@ mod tests {
 
     #[test]
     fn damaged_documents_do_not_panic() {
+        assert_eq!((drawing::hex("\u{FFFD}12345"), drawing::hex("80FF0001")), (None, Some([255, 0, 1])));
         let body = format!("<w:p><w:pPr><w:ind w:left='-99999999'/><w:spacing w:line='1' w:lineRule='exact'/></w:pPr><w:r><w:rPr><w:sz w:val='0'/></w:rPr><w:t>a b c d</w:t><w:tab/><w:t>x</w:t></w:r></w:p><w:tbl><w:tr/><w:tr><w:tc><w:tcPr><w:gridSpan w:val='9'/><w:vMerge/></w:tcPr></w:tc></w:tr></w:tbl>{PAGE}");
         for n in (0..body.len()).step_by(7).chain([body.len()]) {
             let d = docx(&body[..n], &[]);

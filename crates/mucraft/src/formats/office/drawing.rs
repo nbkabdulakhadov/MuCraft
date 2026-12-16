@@ -94,7 +94,7 @@ pub fn rgb(v: u32) -> [u8; 3] {
 
 pub fn hex(s: &str) -> Option<[u8; 3]> {
     let s = s.trim_start_matches('#');
-    let s = if s.len() == 8 { &s[2..] } else { s };
+    let s = if s.len() == 8 { s.get(2..)? } else { s };
     (s.len() == 6).then(|| u32::from_str_radix(s, 16).ok().map(rgb)).flatten()
 }
 
