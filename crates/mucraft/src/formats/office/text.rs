@@ -151,11 +151,14 @@ pub struct LineStyle {
     pub rtl: bool,
     /// No line breaks except those in the text.
     pub nowrap: bool,
+    /// The room fonts ask for between lines is above each line, as in Word,
+    /// not below it.
+    pub gap_above: bool,
 }
 
 impl Default for LineStyle {
     fn default() -> Self {
-        LineStyle { align: Align::Left, left: 0.0, right: 0.0, first: 0.0, line: Spacing::Times(1.0), tabs: Vec::new(), tab: 36.0, rtl: false, nowrap: false }
+        LineStyle { align: Align::Left, left: 0.0, right: 0.0, first: 0.0, line: Spacing::Times(1.0), tabs: Vec::new(), tab: 36.0, rtl: false, nowrap: false, gap_above: false }
     }
 }
 
@@ -181,6 +184,9 @@ pub struct Line {
     pub height: f32,
     /// Baseline below the top.
     pub base: f32,
+    /// How much of the height is only room before the next line, which need
+    /// not fit on the page.
+    pub spare: f32,
     /// Where what is in the line starts, and how wide it is.
     pub left: f32,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -492,8 +498,8 @@ impl Shaped {
             if i >= n {
                 // A break at the very end opens one more line.
                 if n > 0 && self.cells[n - 1].kind == Kind::Break {
-                    let (h, base) = self.line_height(ls, n, n);
-                    out.push(Line { x0, x1, left: x0 + ls.left, height: h, base, hard: true, end: n, ..Line::default() });
+                    let (h, base, spare) = self.line_height(ls, n, n);
+                    out.push(Line { x0, x1, left: x0 + ls.left, height: h, base, spare, hard: true, end: n, ..Line::default() });
                 }
                 return out;
             }
@@ -594,12 +600,14 @@ impl Shaped {
         Some((at - back - x).max(0.0))
     }
 
-    /// Height of a line with these cells and its baseline.
-    fn line_height(&self, ls: &LineStyle, from: usize, to: usize) -> (f32, f32) {
+    /// Height of a line with these cells, its baseline and what of the height
+    /// only keeps the next line away.
+    fn line_height(&self, ls: &LineStyle, from: usize, to: usize) -> (f32, f32, f32) {
         let (mut up, mut down, mut gap) = (0f32, 0f32, 0f32);
         let (mut obj_up, mut obj_down) = (0f32, 0f32);
         let mut seen: Option<(u16, u16, f32)> = None;
         let mut any = false;
+        let mut alone = false;
         let mut take = |f: &Face, st: &CharStyle, size: f32| {
             // Raised text counts, in its full size, with the line it is in.
             up = up.max(f.ascent * size + st.rise.max(0.0));
@@ -627,31 +635,35 @@ impl Shaped {
         if !any && (obj_up == 0.0 || from == to) {
             take(&self.end.face, &self.end, self.end.size);
         } else if !any {
-            // A line of objects only still has the depth of its text.
-            let mut d = 0f32;
-            d = d.max(self.end.face.descent * self.end.size);
-            down = down.max(d);
+            // Objects only: of their text just its share of the spacing counts.
+            alone = true;
+            take(&self.end.face, &self.end, self.end.size);
         }
         let h = up + down + gap;
         match ls.line {
             Spacing::Times(f) => {
                 // More room goes below the text, less is taken from above.
-                // Objects that set the height of the line are not multiplied.
-                let extra = if obj_up > up && f > 1.0 { 0.0 } else { h * (f - 1.0) };
-                let base = (up + extra.min(0.0)).max(obj_up);
-                (base + (down + gap).max(obj_down) + extra.max(0.0), base)
+                let extra = h * (f - 1.0);
+                let room = extra.max(0.0);
+                if alone {
+                    // Objects stand on the line and nothing is below them.
+                    return (obj_up + obj_down + room, obj_up, room);
+                }
+                let (above, below) = if ls.gap_above { (up + gap, down) } else { (up, down + gap) };
+                let base = (above + extra.min(0.0)).max(obj_up);
+                (base + below.max(obj_down) + room, base, room)
             }
             Spacing::AtLeast(v) => {
                 let up = (up + gap).max(obj_up);
                 let h = up + down.max(obj_down);
-                (h.max(v), up + (v - h).max(0.0))
+                (h.max(v), up + (v - h).max(0.0), 0.0)
             }
-            Spacing::Exactly(v) => (v, v * 0.8),
+            Spacing::Exactly(v) => (v, v * 0.8, 0.0),
         }
     }
 
     fn place(&self, ls: &LineStyle, r: std::ops::Range<usize>, tabs: &[f32], x: f32, avail: f32, hard: bool) -> Line {
-        let (height, base) = self.line_height(ls, r.start, r.end);
+        let (height, base, spare) = self.line_height(ls, r.start, r.end);
         let cells = &self.cells[r.clone()];
         // Spaces at the end do not count.
         let used = cells.iter().rposition(|c| !matches!(c.kind, Kind::Space | Kind::Break | Kind::Mark(_))).map_or(0, |i| i + 1);
@@ -690,12 +702,12 @@ impl Shaped {
                 } else if ls.rtl {
                     off = slack;
                 }
-                return self.frags(cells, adv, used, (from, stretch), Line { height, base, left: x + off, width, hard, ..Line::default() }, ls);
+                return self.frags(cells, adv, used, (from, stretch), Line { height, base, spare, left: x + off, width, hard, ..Line::default() }, ls);
             }
             Align::Justify | Align::Distribute if ls.rtl => off = slack,
             _ => {}
         }
-        self.frags(cells, adv, used, (0, 0.0), Line { height, base, left: x + off, width, hard, ..Line::default() }, ls)
+        self.frags(cells, adv, used, (0, 0.0), Line { height, base, spare, left: x + off, width, hard, ..Line::default() }, ls)
     }
 
     fn frags(&self, cells: &[Cell], mut adv: Vec<f32>, used: usize, (from, stretch): (usize, f32), mut line: Line, ls: &LineStyle) -> Line {
@@ -732,7 +744,7 @@ impl Shaped {
                     }
                     let f = line.frags.last_mut().unwrap();
                     if c.gid != 0 {
-                        f.glyphs.push((c.gid, pen - f.x, c.c));
+                        f.glyphs.push((c.gid, pen - f.x + f.face.inset(c.c) * c.size, c.c));
                     }
                     if c.c != '\u{200D}' {
                         f.text.push(c.c);
@@ -821,6 +833,21 @@ mod tests {
         assert!(l.len() > 3 && l.iter().all(|l| l.width <= 50.1));
         assert_eq!(lines("", &LineStyle::default(), 50.0).len(), 1);
         assert_eq!(lines("a\nb\n", &LineStyle::default(), 50.0).len(), 3);
+    }
+
+    #[test]
+    fn room_of_lines_as_in_word() {
+        let wide = LineStyle { line: Spacing::Times(1.5), ..Default::default() };
+        let (one, more) = (&lines("a", &LineStyle::default(), 50.0)[0], &lines("a", &wide, 50.0)[0]);
+        assert!((more.height - 1.5 * one.height).abs() < 0.01 && more.base == one.base && one.spare == 0.0);
+        assert!((more.spare - 0.5 * one.height).abs() < 0.01);
+        // Nothing but a share of the spacing is below a picture.
+        let fonts = Fonts::new();
+        let st = Arc::new(CharStyle::plain(&fonts, "Arial", 10.0));
+        let picture = [Piece::Object { w: 20.0, h: 100.0, depth: 0.0, draws: Arc::default() }];
+        let height = |ls: &LineStyle| Shaped::new(&fonts, &picture, &st, false).lines(ls, &mut |_, _| (0.0, 50.0, 0.0))[0].height;
+        assert_eq!(height(&LineStyle::default()), 100.0);
+        assert!((height(&wide) - 100.0 - more.spare).abs() < 0.01);
     }
 
     #[test]

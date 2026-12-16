@@ -568,7 +568,8 @@ impl<'a> Filler<'a> {
                         h += p.lines.iter().map(|l| l.height).sum::<f32>() + p.after;
                         continue;
                     }
-                    return h + p.lines.iter().take(least(p)).map(|l| l.height).sum::<f32>();
+                    let l = &p.lines[..least(p).min(p.lines.len())];
+                    return h + l.iter().map(|l| l.height).sum::<f32>() - l.last().map_or(0.0, |l| l.spare);
                 }
                 Block::Table(t) => return h + t.rows.first().map_or(0.0, |r| if r.cant_split { r.h } else { r.h.min(30.0) }),
                 Block::SectionEnd(_) => return h,
@@ -591,7 +592,7 @@ impl<'a> Filler<'a> {
 
         let mut gap = self.gap(p);
         let n = p.lines.len();
-        let height = |l: &[Line]| l.iter().map(|l| l.height).sum::<f32>();
+        let height = |l: &[Line]| l.iter().map(|l| l.height).sum::<f32>() - l.last().map_or(0.0, |l| l.spare);
         if self.bottom.is_finite() && !self.empty {
             let all = height(&p.lines);
             let mut need = if p.keep_lines { all } else { height(&p.lines[..least(p).min(n)]) };
@@ -643,7 +644,7 @@ impl<'a> Filler<'a> {
             for l in lines {
                 let more = self.note_height(p, l);
                 let last = if k + 1 == n { edge(end_edge) } else { 0.0 };
-                if y + l.height + last > self.bottom - self.notes_h - notes - more + 0.05 {
+                if y + l.height - l.spare + last > self.bottom - self.notes_h - notes - more + 0.05 {
                     break;
                 }
                 notes += more;

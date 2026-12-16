@@ -1257,7 +1257,8 @@ impl Doc {
                 if let (Some(&a), Some(&b)) = (heads.get(at), heads.get(at + 1)) {
                     if b > a {
                         w.open();
-                        self.story(w, base + a, base + b, shapes, 1);
+                        // The last paragraph mark only guards the end.
+                        self.story(w, base + a, base + b.saturating_sub(1).max(a + 1), shapes, 1);
                         let t = w.close();
                         let id = w.header(&t, footer);
                         *(if footer { &mut set.1[slot] } else { &mut set.0[slot] }) = Some(id);

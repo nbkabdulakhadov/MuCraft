@@ -26,6 +26,10 @@ pub struct Face {
     /// Font units to em, and what glyphs are narrowed by.
     scale: f32,
     pub squeeze: f32,
+    /// The widths of the font it stands in for, and how far its own glyphs
+    /// are moved to be in the middle of them.
+    widths: Option<Widths>,
+    insets: OnceLock<Vec<f32>>,
     /// Line metrics in em: above the baseline, below it, and between lines.
     pub ascent: f32,
     pub descent: f32,
@@ -50,6 +54,8 @@ impl Face {
             scale: program.as_ref().map_or(0.001, |p| p.matrix().a),
             program,
             squeeze: sub.squeeze,
+            widths: sub.widths,
+            insets: OnceLock::new(),
             ascent,
             descent,
             gap,
@@ -90,6 +96,15 @@ impl Face {
         let mut g = self.shaper.shape(f, &glyph, text, rtl, lang, features);
         for g in &mut g {
             g.adv *= self.scale * self.squeeze;
+            // As far apart as in the font it stands in for.
+            if let Some((w, c)) = self.widths.zip(text.get(g.cluster as usize).copied()) {
+                if let (Some(w), Some((gid, own))) = (w.of(c), self.natural(c)) {
+                    if gid == g.gid {
+                        g.adv += w - own;
+                        g.dx += (w - own) / 2.0;
+                    }
+                }
+            }
             g.dx *= self.scale * self.squeeze;
             g.dy *= self.scale;
         }
@@ -97,6 +112,22 @@ impl Face {
     }
 
     fn find(&self, c: char) -> Option<(u32, f32)> {
+        let (g, own) = self.natural(c)?;
+        Some((g, self.widths.and_then(|w| w.of(c)).unwrap_or(own)))
+    }
+
+    /// Where in its advance (em) the glyph of a character starts.
+    pub fn inset(&self, c: char) -> f32 {
+        let Some(w) = self.widths else { return 0.0 };
+        let one = |c: char| w.of(c).zip(self.natural(c)).map_or(0.0, |(w, (_, own))| (w - own) / 2.0);
+        match self.insets.get_or_init(|| (0..DIRECT as u32).map(|c| char::from_u32(c).map_or(0.0, one)).collect()).get(c as usize) {
+            Some(&x) => x,
+            None => one(c),
+        }
+    }
+
+    /// Glyph and its own advance (em).
+    fn natural(&self, c: char) -> Option<(u32, f32)> {
         let p = self.program.as_ref()?;
         let g = p.lookup_unicode(c as u32).filter(|&g| g != 0)?;
         Some((g, p.advance(g).unwrap_or(0.0) * self.scale * self.squeeze))
@@ -150,11 +181,12 @@ struct Found {
     style: (bool, bool),
     squeeze: f32,
     metrics: Option<(f32, f32, f32)>,
+    widths: Option<Widths>,
 }
 
 impl Found {
     fn new(path: PathBuf, style: (bool, bool)) -> Found {
-        Found { path, index: 0, style, squeeze: 1.0, metrics: None }
+        Found { path, index: 0, style, squeeze: 1.0, metrics: None, widths: None }
     }
 }
 
@@ -223,6 +255,44 @@ fn known_metrics(family: &str) -> Option<((f32, f32, f32), f32)> {
         "georgia" => ((0.917, 0.219, 0.0), 1.07),
         _ => return None,
     })
+}
+
+/// The widths of characters in fonts that documents use most, so that lines
+/// and pages end where they should when another font takes their place.
+#[derive(Clone, Copy)]
+struct Widths {
+    list: &'static [u8],
+    em: f32,
+}
+
+impl Widths {
+    /// The characters they are known of.
+    const RANGES: [(u32, u32); 7] = [(0x20, 0x180), (0x218, 0x21C), (0x2B9, 0x2DE), (0x370, 0x500), (0x2010, 0x2045), (0x20A0, 0x20C0), (0x2116, 0x2123)];
+
+    fn new(family: &str, style: Style) -> Option<Widths> {
+        const ALL: &[u8] = include_bytes!("widths.bin");
+        let (at, em) = match family {
+            "calibri" | "calibribody" | "calibrilight" => (0, 2048.0),
+            "cambria" => (4, 1000.0),
+            _ => return None,
+        };
+        let n = ALL.len() / 8;
+        let at = at + style.0 as usize + 2 * style.1 as usize;
+        Some(Widths { list: &ALL[at * n..(at + 1) * n], em })
+    }
+
+    fn of(&self, c: char) -> Option<f32> {
+        let mut at = 0;
+        for (a, b) in Self::RANGES {
+            if (a..b).contains(&(c as u32)) {
+                let i = 2 * (at + c as u32 - a) as usize;
+                let w = u16::from_be_bytes([self.list[i], self.list[i + 1]]);
+                return (w > 0).then_some(w as f32 / self.em);
+            }
+            at += b - a;
+        }
+        None
+    }
 }
 
 /// The name in lower case, letters and digits only.
@@ -495,7 +565,7 @@ impl Fonts {
             };
             let mut f = pick(files, style)?;
             if let Some((m, squeeze)) = known_metrics(&name) {
-                (f.metrics, f.squeeze) = (Some(m), squeeze);
+                (f.metrics, f.squeeze, f.widths) = (Some(m), squeeze, Widths::new(&name, style));
             }
             Some(f)
         });
@@ -728,6 +798,21 @@ mod tests {
         assert_eq!(symbol_char("Wingdings", '\u{F0D8}'), Some('➤'));
         assert_eq!(symbol_char("Wingdings", '\u{F0E8}'), Some('➔'));
         assert_eq!(symbol_char("Arial", 'a'), None);
+    }
+
+    #[test]
+    fn stand_ins_have_the_widths_of_the_font() {
+        let w = |family, style, c| Widths::new(family, style).unwrap().of(c).unwrap();
+        assert_eq!(w("calibri", (false, false), 'a'), 981.0 / 2048.0);
+        assert_eq!(w("calibri", (true, true), 'W'), 1857.0 / 2048.0);
+        assert_eq!(w("cambria", (false, true), 'a'), 0.515);
+        assert!(w("calibri", (false, false), 'Ж') > 0.5 && w("calibri", (false, false), '€') > 0.4);
+        assert!(Widths::new("arial", (false, false)).is_none() && Widths::new("calibri", (false, false)).unwrap().of('漢').is_none());
+        let f = Fonts::new().face("Calibri", false, false);
+        if let Some((_, a)) = f.glyph('a') {
+            assert!((a - 0.479).abs() < 0.001, "{a}");
+            assert!(f.inset('a').abs() < 0.1 && f.inset('漢') == 0.0);
+        }
     }
 
     #[test]

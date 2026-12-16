@@ -1847,6 +1847,9 @@ impl Workbook {
         let mut shaped = Shaped::new(fonts, &pieces(c, st, &text, face.as_ref()), &end, false);
         let mut width = shaped.widths().1;
         let mut k = 1f32;
+        // Excel sees whether numbers fit with digits of whole pixels.
+        let digit = end.face.glyph('0').map_or(0.5, |g| g.1) * end.size;
+        let whole = (digit * 96.0 / 72.0).round().max(1.0) * 72.0 / 96.0 / digit.max(0.1);
         if let (Some((at, ch)), true) = (fill, width < room) {
             // Filled up with a character, as accounting formats are.
             let one = Shaped::new(fonts, &[Piece::Text(end.clone(), ch.to_string())], &end, false).widths().1.max(0.5);
@@ -1856,12 +1859,11 @@ impl Workbook {
             width = shaped.widths().1;
         } else if st.shrink && width > room {
             k = room / width;
-        } else if let (Some(v), true) = (num, width > room + after) {
+        } else if let (Some(v), true) = (num, width * whole > room + after) {
             // Numbers are not cut: fewer digits, or signs that they do not fit.
-            let digit = end.face.glyph('0').map_or(0.5, |g| g.1) * end.size;
             let mut fits = false;
             if &*st.format == "General" {
-                if let Some(t) = numfmt::general_in(v, ((room + after) / digit) as usize) {
+                if let Some(t) = numfmt::general_in(v, ((room + after) / (digit * whole)) as usize) {
                     (text, fits) = (t, true);
                 }
             }

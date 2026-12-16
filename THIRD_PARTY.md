@@ -9,6 +9,7 @@ decoder (below). It embeds these data files:
 | `crates/mucraft/data/zapfdingbats.txt` | ITC Zapf Dingbats Glyph List (agl-aglfn) | BSD-3-Clause, Copyright 2002-2019 Adobe — header preserved in the file |
 | `crates/mucraft/src/filter/brotli.dict` | The dictionary of the Brotli format (RFC 7932, Appendix A), packed | MIT, Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors |
 | `crates/mucraft/src/formats/web/breaks.bin` | Classes of characters from the Unicode Character Database 15.0, packed | Unicode License v3, Copyright 1991-2022 Unicode, Inc. |
+| `crates/mucraft/src/formats/office/widths.bin` | Advance widths (numbers only, no outlines) of Carlito and Caladea, which have those of Calibri and Cambria | SIL OFL 1.1, Copyright 2013 The Carlito Project Authors; Apache-2.0, Copyright 2012 The Caladea Project Authors |
 
 No fonts, ICC profiles or CMap resources are bundled. Substitute fonts for
 non-embedded PDF fonts (e.g. URW base35, Liberation, DejaVu) and predefined

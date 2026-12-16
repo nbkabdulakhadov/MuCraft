@@ -810,7 +810,7 @@ impl<'a> Doc<'a> {
             }
         }
         let end_style = self.char_style(&end, back);
-        let ls = LineStyle { align: p.align, left: p.left, right: p.right, first: p.first + shift, line: p.line, tabs: p.tabs.clone(), tab: self.default_tab, rtl: p.rtl, nowrap: false };
+        let ls = LineStyle { align: p.align, left: p.left, right: p.right, first: p.first + shift, line: p.line, tabs: p.tabs.clone(), tab: self.default_tab, rtl: p.rtl, nowrap: false, gap_above: true };
         let Runs { pieces, anchors, notes, spots, mut done, .. } = runs;
         // Nothing after a page break but the paragraph's end: that stays
         // before the break.
@@ -1154,8 +1154,10 @@ impl<'a> Doc<'a> {
             self.graphic(c, part, (w, h), back, &mut draws);
         }
         if o.name() == "inline" {
-            let up = Draw::group(Matrix::translate(0.0, -h), draws);
-            out.pieces.push(Piece::Object { w, h, depth: 0.0, draws: Arc::new(vec![up]) });
+            // Shadows and the like around it take room in the line, too.
+            let [l, t, r, b] = ["l", "t", "r", "b"].map(|n| o.child("effectExtent").map_or(0.0, |e| emu(e, n)).clamp(0.0, 1000.0));
+            let up = Draw::group(Matrix::translate(l, -h - b), draws);
+            out.pieces.push(Piece::Object { w: l + w + r, h: t + h + b, depth: 0.0, draws: Arc::new(vec![up]) });
             return;
         }
         if o.child("docPr").and_then(|d| d.flag("hidden")) == Some(true) {

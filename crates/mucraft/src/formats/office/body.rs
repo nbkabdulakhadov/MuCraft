@@ -495,6 +495,7 @@ pub fn set<'a>(c: &Context<'a>, body: El<'a>, styles: &[El<'a>], d: Defaults, wi
             tab: pf.tab.max(1.0),
             rtl: pf.rtl,
             nowrap: !f.wrap,
+            gap_above: true,
         };
         let end_style = if empty { end.style(c, scale) } else { lead.style(c, scale) };
         let shaped = Shaped::new(c.fonts, &pieces, &end_style, pf.rtl);
