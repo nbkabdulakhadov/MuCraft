@@ -329,6 +329,19 @@ impl<'a> PdfDevice<'a> {
         }
     }
 
+    /// A form starts with the colours and lines of where it is used: they
+    /// have to be those that its content takes for granted.
+    fn plain(&mut self) {
+        self.end_text();
+        self.fill_color([0; 3]);
+        self.stroke_color([0; 3]);
+        self.pen(&StrokeState::default(), 1.0);
+        if self.cur.g.mode != 0 {
+            self.cur.g.mode = 0;
+            self.op(b"0 Tr\n");
+        }
+    }
+
     fn pen(&mut self, p: &StrokeState, scale: f32) {
         let new = StrokeState { width: p.width * scale, dash: p.dash.iter().map(|d| d * scale).collect(), dash_phase: p.dash_phase * scale, ..p.clone() };
         let old = std::mem::replace(&mut self.cur.g.pen, new.clone());
@@ -737,6 +750,7 @@ impl Device for PdfDevice<'_> {
         let Some((l, form)) = self.pop_layer() else { return };
         let (luminosity, backdrop) = l.mask.unwrap_or((true, [0.0; 3]));
         self.save();
+        self.plain();
         let transfer = transfer.map(|f| (0..=255).map(|i| (f(i as f32 / 255.0) * 255.0).round() as u8).collect());
         self.state(State::Mask { form, luminosity, backdrop, transfer });
         self.push_clip(l.area);
@@ -750,6 +764,7 @@ impl Device for PdfDevice<'_> {
     fn end_group(&mut self) {
         let Some((l, form)) = self.pop_layer() else { return };
         let (_, _, blend, alpha) = l.group;
+        self.plain();
         self.paint(alpha, blend);
         let _ = write!(self.out(), "/X{form} Do\n");
     }
