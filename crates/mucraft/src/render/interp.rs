@@ -221,6 +221,8 @@ pub struct Interp<'a> {
     dev: &'a mut dyn Device,
     gs: GState,
     stack: Vec<GState>,
+    /// The states below this one belong to whoever runs the content stream.
+    floor: usize,
     path: Path,
     clip_pending: Option<bool>,
     tm: Matrix,
@@ -277,6 +279,7 @@ impl<'a> Interp<'a> {
             dev,
             gs: GState::new(ctm),
             stack: Vec::new(),
+            floor: 0,
             path: Path::new(),
             clip_pending: None,
             tm: Matrix::IDENTITY,
@@ -295,14 +298,16 @@ impl<'a> Interp<'a> {
     }
 
     /// Runs a content stream with resources `res`, restoring the graphics
-    /// state afterwards.
+    /// state afterwards. A `Q` without its `q` in the stream does nothing.
     pub fn run(&mut self, content: &[u8], res: Option<&Arc<Dict>>) {
         let level = self.stack.len();
+        let floor = std::mem::replace(&mut self.floor, level);
         let saved = self.gs.clone();
         self.run_inner(content, res);
         while self.stack.len() > level {
             self.restore();
         }
+        self.floor = floor;
         self.pop_clips_to(saved.clip_depth);
         self.gs = saved;
     }
@@ -321,6 +326,9 @@ impl<'a> Interp<'a> {
     }
 
     fn restore(&mut self) {
+        if self.stack.len() <= self.floor {
+            return;
+        }
         if let Some(g) = self.stack.pop() {
             self.pop_clips_to(g.clip_depth);
             self.gs = g;
