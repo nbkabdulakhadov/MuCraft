@@ -3,13 +3,9 @@
 0000000.pdf	2	differs
 0000000.pdf	3	differs
 0000014.pdf	2	differs
-0000024.pdf	2	differs
-0000051.pdf	3	differs
 0000063.pdf	1	differs
 0000316.pdf	1	differs
 0000316.pdf	2	differs
-0000365.pdf	1	differs
-0000365.pdf	2	differs
 0000473.pdf	2	differs
 0000473.pdf	3	differs
 0000527.pdf	1	differs
@@ -23,7 +19,6 @@
 0000750.pdf	3	differs
 0000908.pdf	1	differs
 0000908.pdf	2	differs
-0000912.pdf	1	differs
 0000988.pdf	1	differs
 0000988.pdf	2	differs
 0000988.pdf	3	differs
@@ -34,20 +29,14 @@ bug1050040.pdf	1	differs
 bug2086012.pdf	1	differs
 bug2099520.pdf	1	differs
 bug_1302355.pdf	1	differs
-copy_paste_ligatures.pdf	1	differs
 cropped_no_overlap.pdf	1	other size
-endchar.pdf	1	differs
 fx_text_ch_1.pdf	1	differs
 image_pattern_colorspace.pdf	1	differs
 issue12418_reduced.pdf	1	differs
-issue13916.pdf	1	differs
 issue14200.pdf	1	differs
 issue15443.pdf	1	differs
 issue15594_reduced.pdf	1	differs
-issue16316.pdf	1	differs
 issue19550.pdf	1	differs
-issue2884_reduced.pdf	1	differs
-issue4722.pdf	1	differs
 issue5244.pdf	1	differs
 issue5801.pdf	1	differs
 issue7074_reduced.pdf	1	differs
@@ -55,14 +44,6 @@ issue9418.pdf	1	differs from the only other
 pattern_text_non_embedded_font.pdf	1	differs
 perf_patterns_tiling_images.pdf	1	differs
 perf_structure_colorspace_fills.pdf	1	differs
-perf_structure_content_array.pdf	1	differs
-perf_text_cff_embedded_variants.pdf	1	differs
-perf_text_cid_truetype.pdf	1	differs
-perf_text_cmap_mixed.pdf	1	differs
-perf_text_labels.pdf	1	differs
-perf_text_office_nonembedded.pdf	1	differs
-perf_text_standard14.pdf	1	differs
-perf_text_truetype.pdf	1	differs
 perf_text_type3_bitmap.pdf	1	differs
 pixel_bug_42271010.pdf	1	differs
 pixel_bug_603518.pdf	1	differs

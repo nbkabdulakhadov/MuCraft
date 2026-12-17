@@ -2,15 +2,16 @@
 
 `tools/pixeldiff.py` draws the first three pages of 3348 real files at 72 dpi with MuCraft, MuPDF 1.28.6 and PDFium 159 and compares them: the test files of pdf.js and PDFium, files of US authorities (Govdocs1) and of the web (Common Crawl, spread over the programs that made them). `tools/corpus.py fetch` gets the files.
 
-Mean difference per pixel, out of 255, over the 5000 pages that all three draw:
+Mean difference per pixel, out of 255, over the 5034 pages that all three draw:
 
 | pair | mean |
 |---|---|
-| MuCraft and PDFium | 3.1 |
-| MuCraft and MuPDF | 4.5 |
-| MuPDF and PDFium | 5.1 |
+| MuCraft and PDFium | 2.8 |
+| MuCraft and MuPDF | 3.3 |
+| MuPDF and PDFium | 5.2 |
+| MuCraft and the nearer of the two | 0.9 |
 
-So MuCraft is nearer to each of the two than they are to each other. To the nearer one the median is 1.3. No file crashes or hangs. 70 pages (1.4 %) differ from both by more than 10 or are of another size, most of them where the two differ from each other as well; they are listed in `tools/corpus/known.tsv`, and any other such page fails the check.
+So MuCraft is nearer to each of the two than they are to each other. No file crashes or hangs. 51 pages (1 %) differ from both by more than 10 or are of another size, many of them where the two differ from each other as well; they are listed in `tools/corpus/known.tsv`, and any other such page fails the check.
 
 - Lossless JPEG 2000 decodes bit-exactly against OpenJPEG.
 - JPEG output is within ±3 of libjpeg.

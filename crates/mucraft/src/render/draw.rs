@@ -477,11 +477,15 @@ impl<'a> DrawDevice<'a> {
         }
     }
 
+    /// Where a glyph goes, in quarters of a pixel. Small glyphs of level or
+    /// upright lines stand on whole ones, so that a line is even and sharp.
     fn glyph_key(font_id: usize, gid: u32, trm: &Matrix) -> (GlyphKey, i32, i32) {
-        let ix = trm.e.floor();
-        let iy = trm.f.floor();
-        let fx = ((trm.e - ix) * 4.0) as u8 & 3;
-        let fy = ((trm.f - iy) * 4.0) as u8 & 3;
+        let small = trm.c.hypot(trm.d) < 48.0;
+        let near = |v: f32, whole: bool| if small && whole { (v + 0.5).floor() } else { v + 0.125 };
+        let (e, f) = (near(trm.e, trm.a == 0.0 && trm.d == 0.0), near(trm.f, trm.b == 0.0 && trm.c == 0.0));
+        let (ix, iy) = (e.floor(), f.floor());
+        let fx = ((e - ix) * 4.0) as u8 & 3;
+        let fy = ((f - iy) * 4.0) as u8 & 3;
         let key = GlyphKey {
             font: font_id,
             gid,
