@@ -30,5 +30,5 @@ crates/mucraft/src/
   text/     text extraction device and layout
   output/   writing documents as PDF
 crates/mucraft-cli/   the `mucraft` tool
-tools/    mkpdf.py (feature test PDFs), compare.py (pixel comparison against a reference renderer), bench.py (speed against mutool)
+tools/    mkpdf.py (feature test PDFs), corpus.py (gets the test files), pixeldiff.py (pages against MuPDF and PDFium), fuzz.py, bench.py (speed against mutool)
 ```

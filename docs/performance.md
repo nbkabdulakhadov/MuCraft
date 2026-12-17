@@ -1,8 +1,17 @@
 # Quality and speed
 
-These numbers come from `tools/compare.py`, which compares MuCraft against `mutool draw` on the test corpus at 72–100 dpi:
-- The mean absolute pixel difference is between 0.01 and 3.2 out of 255.
-- Most of the remaining difference comes from anti-aliasing and from fonts that were substituted.
+`tools/pixeldiff.py` draws the first three pages of 3348 real files at 72 dpi with MuCraft, MuPDF 1.28.6 and PDFium 159 and compares them: the test files of pdf.js and PDFium, files of US authorities (Govdocs1) and of the web (Common Crawl, spread over the programs that made them). `tools/corpus.py fetch` gets the files.
+
+Mean difference per pixel, out of 255, over the 5026 pages that all three draw:
+
+| pair | mean |
+|---|---|
+| MuCraft and PDFium | 3.5 |
+| MuCraft and MuPDF | 4.9 |
+| MuPDF and PDFium | 5.2 |
+
+So MuCraft is nearer to each of the two than they are to each other. To the nearer one the median is 1.3. No file crashes or hangs. 80 pages (1.6 %) still differ from both by more than 10, are of another size or are missing; they are listed in `tools/corpus/known.tsv`, and any other such page fails the check.
+
 - Lossless JPEG 2000 decodes bit-exactly against OpenJPEG.
 - JPEG output is within ±3 of libjpeg.
 

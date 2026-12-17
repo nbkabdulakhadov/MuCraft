@@ -1,0 +1,17 @@
+# Testing
+
+```sh
+cargo test --release                                 # unit tests, and the golden test when its files are there
+tools/corpus.py fetch                                # 3348 PDF files and 300 other documents (920 MB) to out/corpus
+cargo test --release --test golden                   # documents of all kinds look and read as before, also as PDF
+tools/pixeldiff.py --known tools/corpus/known.tsv out/corpus/pdfjs out/corpus/pdfium \
+    out/corpus/pdfium-tests out/corpus/govdocs out/corpus/commoncrawl   # pages against MuPDF and PDFium
+tools/fuzz.py -t 60                                  # every fuzz target for a minute (nightly compiler, cargo-fuzz)
+python3 tools/bench.py                                       # speed against mutool
+```
+
+Each of them says in its first lines what it does and which options it has. The files are not in the repository, only where they are and their checksums (`tools/corpus/`).
+
+- **Golden test**: `crates/mucraft/tests/golden.txt` has the number of pages, a sum of the text and a rough picture of the first pages of each document. After a change that is meant to change them, look at the documents (`GOLDEN=part-of-a-name` leaves their pages in `out/golden`), then write the list anew with `GOLDEN=write`.
+- **Pixel comparison**: needs `pip install numpy pillow pymupdf pypdfium2`. A page fails when it differs by more than 10 of 255 from both MuPDF and PDFium, and by more than these differ from each other. Failed pages are left side by side in `out/pixeldiff/pages`. Pages that are known to fail are in `tools/corpus/known.tsv`.
+- **Fuzzing**: `fuzz/` is a workspace of its own, so its dependency (`libfuzzer-sys`) is none of MuCraft's. What ends a target is left in `fuzz/artifacts`.
