@@ -888,7 +888,9 @@ impl<'a> Interp<'a> {
                 if let Some(n) = ops.first().and_then(|o| o.as_name()) {
                     let n = n.to_vec();
                     let o = self.resource(res, b"Shading", &n);
-                    if let Some(sh) = Shading::load(self.doc, &o, res.map(|r| &**r)) {
+                    if let Some(mut sh) = Shading::load(self.doc, &o, res.map(|r| &**r)) {
+                        // Only a pattern has a background (ISO 32000-1, 8.7.4.3).
+                        Arc::make_mut(&mut sh).background = None;
                         let ctm = self.gs.ctm;
                         if let Some(bb) = sh.bbox {
                             let mut p = Path::new();

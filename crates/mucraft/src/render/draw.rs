@@ -549,6 +549,8 @@ impl<'a> DrawDevice<'a> {
         let Some(inv) = ctm.invert() else { return };
         let aw = area.width() as usize;
         let mut row = vec![0u8; aw * 4];
+        // What shows where the shading itself paints nothing.
+        let back = sh.background.map_or([0; 4], |c| [c[0], c[1], c[2], 255]);
         match &sh.kind {
             ShadeKind::Axial { coords, extend } => {
                 let (x0, y0, x1, y1) = (coords[0], coords[1], coords[2], coords[3]);
@@ -559,20 +561,20 @@ impl<'a> DrawDevice<'a> {
                     return;
                 }
                 for y in area.y0..area.y1 {
-                    let mut any = false;
+                    let mut any = back[3] != 0;
                     for i in 0..aw {
                         let (px, py) = inv.transform_xy(area.x0 as f32 + i as f32 + 0.5, y as f32 + 0.5);
                         let mut t = ((px - x0) * dx + (py - y0) * dy) / dd;
                         let o = &mut row[i * 4..i * 4 + 4];
                         if t < 0.0 {
                             if !extend.0 {
-                                o.copy_from_slice(&[0; 4]);
+                                o.copy_from_slice(&back);
                                 continue;
                             }
                             t = 0.0;
                         } else if t > 1.0 {
                             if !extend.1 {
-                                o.copy_from_slice(&[0; 4]);
+                                o.copy_from_slice(&back);
                                 continue;
                             }
                             t = 1.0;
@@ -596,7 +598,7 @@ impl<'a> DrawDevice<'a> {
                 let dr = r1 - r0;
                 let a = cdx * cdx + cdy * cdy - dr * dr;
                 for y in area.y0..area.y1 {
-                    let mut any = false;
+                    let mut any = back[3] != 0;
                     for i in 0..aw {
                         let (px, py) = inv.transform_xy(area.x0 as f32 + i as f32 + 0.5, y as f32 + 0.5);
                         let pdx = px - cx0;
@@ -635,7 +637,7 @@ impl<'a> DrawDevice<'a> {
                                 o.copy_from_slice(&[col[0], col[1], col[2], 255]);
                                 any = true;
                             }
-                            None => o.copy_from_slice(&[0; 4]),
+                            None => o.copy_from_slice(&back),
                         }
                     }
                     if any {
@@ -647,7 +649,7 @@ impl<'a> DrawDevice<'a> {
                 let Some(minv) = matrix.invert() else { return };
                 let full = inv.concat(&minv);
                 for y in area.y0..area.y1 {
-                    let mut any = false;
+                    let mut any = back[3] != 0;
                     for i in 0..aw {
                         let (u, v) = full.transform_xy(area.x0 as f32 + i as f32 + 0.5, y as f32 + 0.5);
                         let o = &mut row[i * 4..i * 4 + 4];
@@ -656,7 +658,7 @@ impl<'a> DrawDevice<'a> {
                             o.copy_from_slice(&[c[0], c[1], c[2], 255]);
                             any = true;
                         } else {
-                            o.copy_from_slice(&[0; 4]);
+                            o.copy_from_slice(&back);
                         }
                     }
                     if any {
@@ -667,7 +669,7 @@ impl<'a> DrawDevice<'a> {
             ShadeKind::Mesh { tris } => {
                 // Rasterize triangles into an RGBA buffer covering `area`.
                 let ah = area.height() as usize;
-                let mut buf = vec![0u8; aw * ah * 4];
+                let mut buf = back.repeat(aw * ah);
                 let lut = sh.uses_function_lut();
                 for t in tris {
                     let p: Vec<(f32, f32)> = t.iter().map(|v| ctm.transform_xy(v.x, v.y)).collect();

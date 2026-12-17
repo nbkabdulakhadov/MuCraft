@@ -31,6 +31,7 @@ pub struct Shading {
     pub func: Option<Arc<Function>>,
     pub domain: (f32, f32),
     pub bbox: Option<Rect>,
+    /// Fills the area around the shading when it is a pattern; `sh` has none.
     pub background: Option<[u8; 3]>,
     /// 256-entry colour table over the parametric domain (axial/radial/mesh+function).
     pub lut: Vec<[u8; 3]>,
@@ -152,6 +153,7 @@ impl Shading {
     /// Bounds in shading space (None = infinite).
     pub fn bounds(&self) -> Option<Rect> {
         let r = match &self.kind {
+            _ if self.background.is_some() => None,
             ShadeKind::Mesh { tris } => {
                 let mut r = Rect::new(f32::MAX, f32::MAX, f32::MIN, f32::MIN);
                 for t in tris {
