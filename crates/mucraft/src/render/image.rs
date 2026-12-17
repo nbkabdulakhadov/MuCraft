@@ -264,7 +264,13 @@ fn decode_raw(doc: &Document, d: &Dict, data: Vec<u8>, codec: Option<ImageCodec>
                     return None;
                 }
             };
-            let (jw, jh, comps, samples) = (img.width as usize, img.height as usize, img.components as usize, img.data);
+            let (jw, mut jh, comps, mut samples) = (img.width as usize, img.height as usize, img.components as usize, img.data);
+            // The greatest height there is stands for one not known when the
+            // file was begun.
+            if denom == 1 && jh == 0xFFFF && h > 0 && h < jh {
+                jh = h;
+                samples.truncate(jw * jh * comps);
+            }
             Some(Raw {
                 w: jw,
                 h: jh,
