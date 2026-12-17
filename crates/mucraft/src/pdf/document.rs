@@ -179,7 +179,23 @@ impl Document {
                 }
             }
         }
-        bad * 4 <= checked
+        bad * 4 <= checked && self.has_first_page()
+    }
+
+    /// True if the way from the catalog to the first page is not broken (an
+    /// encrypted file is not looked into: it cannot be read yet).
+    fn has_first_page(&self) -> bool {
+        if self.inner.trailer.contains(b"Encrypt") {
+            return true;
+        }
+        let mut node = self.dict_get(&self.catalog(), b"Pages");
+        for _ in 0..64 {
+            let Some(d) = node.as_dict() else { return false };
+            let kids = self.dict_get(d, b"Kids");
+            let Some(first) = kids.as_array().and_then(|k| k.first()) else { return true };
+            node = self.resolve(first);
+        }
+        true
     }
 
     fn repair(buf: Arc<[u8]>, version: (u8, u8)) -> Result<Document> {
