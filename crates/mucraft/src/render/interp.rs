@@ -524,6 +524,8 @@ impl<'a> Interp<'a> {
 
     fn paint_path(&mut self, fill: Option<bool>, stroke: bool, res: Option<&Arc<Dict>>) {
         let path = std::mem::take(&mut self.path);
+        // The clip is this path's, not that of a path in a pattern cell.
+        let clip = self.clip_pending.take();
         if self.hidden == 0 && !path.is_empty() {
             let ctm = self.gs.ctm;
             // With transparency both are one object: a knockout group
@@ -563,7 +565,7 @@ impl<'a> Interp<'a> {
                 self.dev.end_group();
             }
         }
-        if let Some(eo) = self.clip_pending.take() {
+        if let Some(eo) = clip {
             self.dev.clip_path(&path, eo, &self.gs.ctm);
             self.gs.clip_depth += 1;
         }
