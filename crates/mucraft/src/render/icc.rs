@@ -477,6 +477,8 @@ pub struct IccTransform {
     /// For profiles of curves and a matrix: the curves of 8-bit values, and
     /// the matrix to linear sRGB. Made when images need them.
     quick: OnceLock<Option<Box<Quick>>>,
+    /// The samples of four inks for images, 1/4096 each.
+    fixed: OnceLock<Vec<[i16; 3]>>,
 }
 
 #[derive(Debug)]
@@ -507,7 +509,7 @@ impl IccTransform {
         let n = profile.n;
         // Curves and a matrix are worked out as they are.
         if matches!(profile.kind, Kind::MatrixTrc { .. }) {
-            return Some(Arc::new(IccTransform { n, grid: 0, samples: Vec::new(), profile, quick: OnceLock::new() }));
+            return Some(Arc::new(IccTransform { n, grid: 0, samples: Vec::new(), profile, quick: OnceLock::new(), fixed: OnceLock::new() }));
         }
         let grid = match n {
             1 => 256usize,
@@ -529,7 +531,7 @@ impl IccTransform {
                 samples.push(profile.eval(&c[..n]));
             }
         }
-        Some(Arc::new(IccTransform { n, grid, samples, profile, quick: OnceLock::new() }))
+        Some(Arc::new(IccTransform { n, grid, samples, profile, quick: OnceLock::new(), fixed: OnceLock::new() }))
     }
 
     /// A calibrated colour space (CalRGB): the exponents of its components,
@@ -600,10 +602,42 @@ impl IccTransform {
             out[1] += w * s[1];
             out[2] += w * s[2];
         }
-        out
+        out.map(|v| v.clamp(0.0, 1.0))
+    }
+
+    /// Four inks between five nodes of the grid: the way to the farthest one
+    /// goes along the ink with the largest share first.
+    fn inks_to_rgb8(&self, c: &[u8; 4]) -> [u8; 3] {
+        let s = self.fixed.get_or_init(|| self.samples.iter().map(|v| v.map(|v| (v * 4096.0).round().clamp(-32768.0, 32767.0) as i16)).collect());
+        let g = self.grid as u32;
+        let (mut at, mut step) = (0, 1);
+        let mut ways = [(0u32, 0u32); 4];
+        for i in (0..4).rev() {
+            let p = c[i] as u32 * (g - 1);
+            let base = (p / 255).min(g - 2);
+            at += base * step;
+            ways[i] = (p - base * 255, step);
+            step *= g;
+        }
+        ways.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut left = 255;
+        let mut sum = [0i32; 3];
+        for (share, step) in ways.into_iter().chain([(0, 0)]) {
+            let v = s[at as usize];
+            for k in 0..3 {
+                sum[k] += v[k] as i32 * (left - share) as i32;
+            }
+            left = share;
+            at += step;
+        }
+        // Of 255 * 4096.
+        sum.map(|v| ((v + 2048) >> 12).clamp(0, 255) as u8)
     }
 
     pub fn to_rgb8(&self, c: &[u8]) -> [u8; 3] {
+        if let (Some(c), false) = (c.first_chunk::<4>().filter(|_| self.n == 4), self.samples.is_empty()) {
+            return self.inks_to_rgb8(c);
+        }
         if let Some(q) = self.quick().filter(|_| c.len() >= 3) {
             let l = [q.linear[0][c[0] as usize], q.linear[1][c[1] as usize], q.linear[2][c[2] as usize]];
             return q.m.map(|r| q.encode[((r[0] * l[0] + r[1] * l[1] + r[2] * l[2]).clamp(0.0, 1.0) * 16383.0 + 0.5) as usize & 16383]);
@@ -617,40 +651,20 @@ impl IccTransform {
     }
 }
 
-/// Default profile for DeviceCMYK: `$MUCRAFT_CMYK_ICC`, else a system
-/// profile (Ghostscript/colord) if installed, else none (approximation).
-pub fn default_cmyk() -> Option<&'static Arc<IccTransform>> {
-    static P: OnceLock<Option<Arc<IccTransform>>> = OnceLock::new();
+/// What DeviceCMYK looks like: the profile that `$MUCRAFT_CMYK_ICC` names,
+/// else the printing of American magazines (SWOP), as other viewers have it.
+/// `tools/mkcmyk.py` made the table from its measurements.
+pub fn default_cmyk() -> &'static IccTransform {
+    static P: OnceLock<Arc<IccTransform>> = OnceLock::new();
     P.get_or_init(|| {
-        let mut paths: Vec<String> = Vec::new();
-        if let Ok(p) = std::env::var("MUCRAFT_CMYK_ICC") {
-            if p.is_empty() || p == "none" {
-                return None;
-            }
-            paths.push(p);
+        let own = std::env::var("MUCRAFT_CMYK_ICC").ok().and_then(|p| std::fs::read(p).ok());
+        if let Some(t) = own.and_then(|d| IccTransform::from_bytes(&d)).filter(|t| t.n == 4) {
+            return t;
         }
-        paths.extend(
-            [
-                "/usr/share/color/icc/ghostscript/default_cmyk.icc",
-                "/usr/share/ghostscript/iccprofiles/default_cmyk.icc",
-                "/usr/share/color/icc/colord/FOGRA39L_coated.icc",
-                "/usr/share/color/icc/colord/FOGRA27L_coated.icc",
-            ]
-            .iter()
-            .map(|s| s.to_string()),
-        );
-        for p in paths {
-            if let Ok(d) = std::fs::read(&p) {
-                if let Some(t) = IccTransform::from_bytes(&d) {
-                    if t.n == 4 {
-                        return Some(t);
-                    }
-                }
-            }
-        }
-        None
+        let samples = include_bytes!("cmyk.bin").as_chunks::<6>().0.iter().map(|v| std::array::from_fn(|i| i16::from_le_bytes([v[2 * i], v[2 * i + 1]]) as f32 / 4096.0)).collect();
+        let profile = IccProfile { n: 4, space: *b"CMYK", kind: Kind::GrayTrc(Curve::Identity), bp: [0.0; 3] };
+        Arc::new(IccTransform { n: 4, grid: 9, samples, profile, quick: OnceLock::new(), fixed: OnceLock::new() })
     })
-    .as_ref()
 }
 
 #[cfg(test)]
@@ -670,14 +684,13 @@ mod tests {
     }
 
     #[test]
-    fn cmyk_profile_basics() {
-        let Ok(d) = std::fs::read("/usr/share/color/icc/ghostscript/default_cmyk.icc") else { return };
-        let t = IccTransform::from_bytes(&d).unwrap();
-        let white = t.to_rgb8(&[0, 0, 0, 0]);
-        let black = t.to_rgb8(&[0, 0, 0, 255]);
-        let cyan = t.to_rgb8(&[255, 0, 0, 0]);
-        assert!(white.iter().all(|&v| v > 240), "{white:?}");
-        assert!(black.iter().all(|&v| v < 60), "{black:?}");
-        assert!(cyan[0] < 60 && cyan[2] > 180, "{cyan:?}");
+    fn inks() {
+        let t = default_cmyk();
+        assert_eq!(t.to_rgb8(&[0; 4]), [255; 3]);
+        for (inks, rgb) in [([0, 0, 0, 255], [33, 31, 32]), ([255, 0, 0, 0], [0, 174, 239]), ([0, 255, 0, 0], [236, 0, 140]), ([0, 0, 255, 0], [255, 242, 0]), ([255, 255, 255, 255], [0; 3]), ([100, 40, 200, 30], [151, 169, 91])] {
+            let (a, b) = (t.to_rgb8(&inks), t.to_rgb(&inks.map(|v| v as f32 / 255.0)));
+            assert!((0..3).all(|k| a[k].abs_diff(rgb[k]) <= 3), "{inks:?}: {a:?}");
+            assert!((0..3).all(|k| (a[k] as f32 - b[k] * 255.0).abs() < 6.0), "{inks:?}: {a:?} {b:?}");
+        }
     }
 }

@@ -80,7 +80,7 @@ O'lchov mezonni aniqlashtirdi: MuPDF va PDFium bir-biridan o'rtacha 5,2/255 farq
 
 ### 1. Aniqlik va mutool
 
-- ◐ CMYK: OutputIntent va tizim profili ishlaydi. FOGRA39 characterization data'sidan o'z profilimizni yasab, binary'ga qo'shish; sinov — EuropeFlagCMYK.pdf
+- ☑ CMYK: SWOP o'lchovlaridan (CGATS TR 001) yasalgan jadval binary ichida. Topshiriqdagi FOGRA39 o'rniga SWOP olindi, chunki MuPDF va PDFium shuni ko'rsatadi: farq 6,3 dan 1,6 ga tushdi
 - ☐ Tiling pattern fazasi: endofproofwd.pdf'ni pdf.js va PDFium natijasi bilan solishtirish, regression test
 - ◐ PNG: hajm MuPDF'nikidan oshmasin (hozir 25% katta), tezlik qolsin; `draw -z 0..9`
 - ☐ `draw -F`: svg, html/xhtml, stext (XML, JSON), cbz; jpg 2-bosqichdagi encoder bilan

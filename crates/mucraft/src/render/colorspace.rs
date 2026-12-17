@@ -322,59 +322,14 @@ impl ColorSpace {
     }
 }
 
-/// Approximate press-CMYK (SWOP-like) to sRGB conversion: trilinear
-/// interpolation between measured-style process colour corners for C, M, Y,
-/// then darkening by K. Much closer to ICC-managed output than the naive
-/// complement formula, without shipping ICC profiles.
-const CMY_CORNERS: [[f32; 3]; 8] = [
-    [255.0, 255.0, 255.0], // 000 paper
-    [255.0, 242.0, 0.0],   // 001 Y
-    [236.0, 0.0, 140.0],   // 010 M
-    [237.0, 28.0, 36.0],   // 011 M+Y
-    [0.0, 174.0, 239.0],   // 100 C
-    [0.0, 166.0, 81.0],    // 101 C+Y
-    [46.0, 49.0, 146.0],   // 110 C+M
-    [44.0, 42.0, 44.0],    // 111 C+M+Y
-];
-
-#[inline]
-fn cmyk_core(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
-    let (c, m, y, k) = (c.clamp(0.0, 1.0), m.clamp(0.0, 1.0), y.clamp(0.0, 1.0), k.clamp(0.0, 1.0));
-    let mut out = [0f32; 3];
-    let w = [
-        (1.0 - c) * (1.0 - m) * (1.0 - y),
-        (1.0 - c) * (1.0 - m) * y,
-        (1.0 - c) * m * (1.0 - y),
-        (1.0 - c) * m * y,
-        c * (1.0 - m) * (1.0 - y),
-        c * (1.0 - m) * y,
-        c * m * (1.0 - y),
-        c * m * y,
-    ];
-    for i in 0..8 {
-        for ch in 0..3 {
-            out[ch] += w[i] * CMY_CORNERS[i][ch];
-        }
-    }
-    let kf = 1.0 - 0.86 * k;
-    [out[0] * kf / 255.0, out[1] * kf / 255.0, out[2] * kf / 255.0]
-}
-
 #[inline]
 pub fn cmyk_to_rgb(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
-    match default_cmyk() {
-        Some(t) => t.to_rgb(&[c, m, y, k]),
-        None => cmyk_core(c, m, y, k),
-    }
+    default_cmyk().to_rgb(&[c, m, y, k])
 }
 
 #[inline]
 pub fn cmyk8_to_rgb8(c: u8, m: u8, y: u8, k: u8) -> [u8; 3] {
-    if let Some(t) = default_cmyk() {
-        return t.to_rgb8(&[c, m, y, k]);
-    }
-    let v = cmyk_core(c as f32 / 255.0, m as f32 / 255.0, y as f32 / 255.0, k as f32 / 255.0);
-    [(v[0] * 255.0 + 0.5) as u8, (v[1] * 255.0 + 0.5) as u8, (v[2] * 255.0 + 0.5) as u8]
+    default_cmyk().to_rgb8(&[c, m, y, k])
 }
 
 fn lab_to_rgb(l: f32, a: f32, b: f32) -> [f32; 3] {
