@@ -4,8 +4,7 @@
 usage: tools/pixeldiff.py [-r DPI] [-n PAGES] [-j JOBS] [-o DIR] [-a] [--known FILE] [--learn] FILE|DIR...
 
 Two programs that were written apart rarely make the same mistake, so a page passes when it is as
-MuPDF or as PDFium draws it: a mean difference of at most 10 of 255. Where the two differ from each
-other, a page need not be nearer to one than they are to each other. The run passes when every page
+MuPDF or as PDFium draws it: a mean difference of at most 10 of 255. The run passes when every page
 does, no file crashes, hangs (60 s) or takes more than 4 GB, and MuCraft is on average nearer to each
 of the two than they are to each other.
 
@@ -155,7 +154,7 @@ class Check:
             near = [x for x in (a, b) if x is not None]
             if not near:
                 status = 'other size' if i in mu or i in pd else 'only we draw it'
-            elif min(near) <= LIMIT or c is not None and min(near) <= c:
+            elif min(near) <= LIMIT:
                 status = 'ok'
             else:
                 status = 'differs' if i in mu and i in pd else 'differs from the only other'

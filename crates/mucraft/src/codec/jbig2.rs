@@ -332,11 +332,11 @@ fn decode_mmr(data: &[u8], w: u32, h: u32) -> R<(Bitmap, usize)> {
         black_is_1: true,
         damaged_rows_before_error: 0,
     };
-    let (rows, _e) = super::ccitt::decode(data, &p);
+    let (rows, used) = super::ccitt::decode_used(data, &p);
     let mut bm = Bitmap::new(w, h)?;
     let n = bm.data.len().min(rows.len());
     bm.data[..n].copy_from_slice(&rows[..n]);
-    Ok((bm, data.len()))
+    Ok((bm, used))
 }
 
 fn gb_context_size(template: u8) -> usize {
@@ -365,7 +365,7 @@ fn decode_refine(mq: &mut Mq<'_>, cx: &mut [Cx], p: &RefineParams<'_>) -> R<Bitm
     let mut bm = Bitmap::new(p.w, p.h)?;
     let r = p.reference;
     let mut ltp = 0u32;
-    let sltp_ctx = if p.template == 0 { 0x0010 } else { 0x0008 };
+    let sltp_ctx = if p.template == 0 { 0x0020 } else { 0x0008 };
     for y in 0..p.h as i32 {
         if p.tpgron {
             ltp ^= mq.decode(&mut cx[sltp_ctx]);
@@ -756,6 +756,9 @@ struct State {
     tables: HashMap<u32, HuffTable>,
     regions: HashMap<u32, (Bitmap, u32, u32)>,
     page_done: bool,
+    /// What the decoders of symbol dictionaries had learnt at their ends,
+    /// for those that go on from there: of symbols and of refinements.
+    learnt: HashMap<u32, (Vec<Cx>, Vec<Cx>)>,
 }
 
 /// Shared arithmetic contexts for text region decoding.
@@ -822,7 +825,8 @@ struct TextParams<'a> {
 
 enum Src<'a, 'b> {
     Arith(&'b mut Mq<'a>, &'b mut TextCtx),
-    Huff(&'b mut BitReader<'a>),
+    /// With the contexts of refinements, which are coded like the others.
+    Huff(&'b mut BitReader<'a>, &'b mut Vec<Cx>),
 }
 
 fn hval(t: &Option<HuffTable>, br: &mut BitReader<'_>) -> Option<Option<i32>> {
@@ -839,7 +843,7 @@ fn decode_text_region(src: &mut Src<'_, '_>, p: &TextParams<'_>) -> R<Bitmap> {
     // STRIPT
     let first_strip = match src {
         Src::Arith(mq, cx) => cx.iadt.decode(mq).ok_or_else(bad)?,
-        Src::Huff(br) => hval(&p.tdt, br).ok_or_else(bad)?.ok_or_else(bad)?,
+        Src::Huff(br, _) => hval(&p.tdt, br).ok_or_else(bad)?.ok_or_else(bad)?,
     };
     let mut stript = first_strip.wrapping_mul(strips).wrapping_neg();
     let mut firsts = 0i32;
@@ -852,7 +856,7 @@ fn decode_text_region(src: &mut Src<'_, '_>, p: &TextParams<'_>) -> R<Bitmap> {
         }
         let dt = match src {
             Src::Arith(mq, cx) => cx.iadt.decode(mq).ok_or_else(bad)?,
-            Src::Huff(br) => hval(&p.tdt, br).ok_or_else(bad)?.ok_or_else(bad)?,
+            Src::Huff(br, _) => hval(&p.tdt, br).ok_or_else(bad)?.ok_or_else(bad)?,
         } * strips;
         stript += dt;
         let mut first = true;
@@ -861,7 +865,7 @@ fn decode_text_region(src: &mut Src<'_, '_>, p: &TextParams<'_>) -> R<Bitmap> {
             if first {
                 let dfs = match src {
                     Src::Arith(mq, cx) => cx.iafs.decode(mq).ok_or_else(bad)?,
-                    Src::Huff(br) => hval(&p.tfs, br).ok_or_else(bad)?.ok_or_else(bad)?,
+                    Src::Huff(br, _) => hval(&p.tfs, br).ok_or_else(bad)?.ok_or_else(bad)?,
                 };
                 firsts += dfs;
                 curs = firsts;
@@ -869,7 +873,7 @@ fn decode_text_region(src: &mut Src<'_, '_>, p: &TextParams<'_>) -> R<Bitmap> {
             } else {
                 let ids = match src {
                     Src::Arith(mq, cx) => cx.iads.decode(mq),
-                    Src::Huff(br) => hval(&p.tds, br).ok_or_else(bad)?,
+                    Src::Huff(br, _) => hval(&p.tds, br).ok_or_else(bad)?,
                 };
                 match ids {
                     None => break,
@@ -884,13 +888,13 @@ fn decode_text_region(src: &mut Src<'_, '_>, p: &TextParams<'_>) -> R<Bitmap> {
             } else {
                 match src {
                     Src::Arith(mq, cx) => cx.iait.decode(mq).ok_or_else(bad)?,
-                    Src::Huff(br) => br.bits(p.strips.trailing_zeros()).ok_or_else(bad)? as i32,
+                    Src::Huff(br, _) => br.bits(p.strips.trailing_zeros()).ok_or_else(bad)? as i32,
                 }
             };
             let t = stript + curt;
             let id = match src {
                 Src::Arith(mq, cx) => cx.iaid.decode(mq),
-                Src::Huff(br) => match &p.tsymid {
+                Src::Huff(br, _) => match &p.tsymid {
                     Some(tab) => tab.decode(br).ok_or_else(bad)?.ok_or_else(bad)? as u32,
                     None => br.bits(p.symcodelen).ok_or_else(bad)?,
                 },
@@ -898,7 +902,7 @@ fn decode_text_region(src: &mut Src<'_, '_>, p: &TextParams<'_>) -> R<Bitmap> {
             let ri = if p.refine {
                 match src {
                     Src::Arith(mq, cx) => cx.iari.decode(mq).unwrap_or(0),
-                    Src::Huff(br) => br.bit().ok_or_else(bad)? as i32,
+                    Src::Huff(br, _) => br.bit().ok_or_else(bad)? as i32,
                 }
             } else {
                 0
@@ -914,7 +918,7 @@ fn decode_text_region(src: &mut Src<'_, '_>, p: &TextParams<'_>) -> R<Bitmap> {
                         cx.iardx.decode(mq).ok_or_else(bad)?,
                         cx.iardy.decode(mq).ok_or_else(bad)?,
                     ),
-                    Src::Huff(br) => {
+                    Src::Huff(br, _) => {
                         let a = hval(&p.trdw, br).ok_or_else(bad)?.ok_or_else(bad)?;
                         let b = hval(&p.trdh, br).ok_or_else(bad)?.ok_or_else(bad)?;
                         let c = hval(&p.trdx, br).ok_or_else(bad)?.ok_or_else(bad)?;
@@ -938,13 +942,12 @@ fn decode_text_region(src: &mut Src<'_, '_>, p: &TextParams<'_>) -> R<Bitmap> {
                 };
                 refined = match src {
                     Src::Arith(mq, cx) => decode_refine(mq, &mut cx.gr, &rp)?,
-                    Src::Huff(br) => {
+                    Src::Huff(br, gr) => {
                         // 6.4.11: the refinement bitmap is arithmetic coded in BMSIZE bytes.
                         let start = br.byte_pos();
                         let end = (start + bmsize).min(br.d.len());
                         let mut mq = Mq::new(&br.d[start.min(end)..end]);
-                        let mut gr = vec![Cx::default(); 1 << 13];
-                        let r = decode_refine(&mut mq, &mut gr, &rp)?;
+                        let r = decode_refine(&mut mq, gr, &rp)?;
                         br.pos = (start + bmsize) * 8;
                         r
                     }
@@ -1050,14 +1053,24 @@ impl State {
         }
         let data = &d[p.min(d.len())..];
         let mut new_syms: Vec<Bitmap> = Vec::with_capacity(num_new as usize);
+        let mut gb = vec![Cx::default(); gb_context_size(template)];
+        let mut gr = vec![Cx::default(); 1 << 13];
+        if flags & 0x100 != 0 {
+            if let Some(l) = seg.referred.iter().rev().find_map(|r| self.learnt.get(r)) {
+                if l.0.len() == gb.len() {
+                    gb.clone_from(&l.0);
+                }
+                gr.clone_from(&l.1);
+            }
+        }
         if !huff {
             let mut mq = Mq::new(data);
-            let mut gb = vec![Cx::default(); gb_context_size(template)];
             let mut iadh = IntCtx::new();
             let mut iadw = IntCtx::new();
             let mut iaex = IntCtx::new();
             let mut iaai = IntCtx::new();
             let mut tctx = TextCtx::new(symcodelen);
+            std::mem::swap(&mut tctx.gr, &mut gr);
             let mut hcheight = 0i32;
             let mut guard = 0;
             while (new_syms.len() as u32) < num_new {
@@ -1141,6 +1154,7 @@ impl State {
             }
             // Export flags.
             let exported = export_flags(total, &mut |_| iaex.decode(&mut mq));
+            std::mem::swap(&mut tctx.gr, &mut gr);
             self.finish_dict(seg.number, &in_syms, new_syms, exported, num_ex);
         } else {
             let custom = self.custom_tables(seg);
@@ -1150,6 +1164,8 @@ impl State {
             let tbm = table_for(((flags >> 6) & 1) as u32, &[1], &mut cit)?;
             let tagg = table_for(((flags >> 7) & 1) as u32, &[1], &mut cit)?;
             let mut br = BitReader::new(data);
+            // Here a symbol has one bit, even when there is no other.
+            let symcodelen = symcodelen.max(1);
             let bad = || Jbig2Error("sd huffman".into());
             let mut hcheight = 0i32;
             let mut guard = 0;
@@ -1185,7 +1201,6 @@ impl State {
                             let start = br.byte_pos();
                             let end = (start + bmsize).min(data.len());
                             let mut mq = Mq::new(&data[start.min(end)..end]);
-                            let mut gr = vec![Cx::default(); 1 << 13];
                             let b = decode_refine(
                                 &mut mq,
                                 &mut gr,
@@ -1229,7 +1244,7 @@ impl State {
                                 trsize: Some(std_table(1)),
                                 tsymid: None,
                             };
-                            decode_text_region(&mut Src::Huff(&mut br), &tp)?
+                            decode_text_region(&mut Src::Huff(&mut br, &mut gr), &tp)?
                         };
                         new_syms.push(bm);
                         continue;
@@ -1277,6 +1292,9 @@ impl State {
             let t1 = std_table(1);
             let exported = export_flags(total, &mut |_| t1.decode(&mut br).flatten());
             self.finish_dict(seg.number, &in_syms, new_syms, exported, num_ex);
+        }
+        if flags & 0x200 != 0 {
+            self.learnt.insert(seg.number, (gb, gr));
         }
         Ok(())
     }
@@ -1414,7 +1432,7 @@ impl State {
             lens.truncate(nsyms as usize);
             let lines: Vec<Line> = lens.iter().enumerate().map(|(i, &l)| Line { preflen: l, rangelen: 0, low: i as i32, kind: 0 }).collect();
             tp.tsymid = Some(build_table(&lines));
-            decode_text_region(&mut Src::Huff(&mut br), &tp)?
+            decode_text_region(&mut Src::Huff(&mut br, &mut vec![Cx::default(); 1 << 13]), &tp)?
         };
         Ok((ri, bm))
     }
@@ -1554,6 +1572,26 @@ impl State {
         }
         let bpp = 32 - (pats.len() as u32 - 1).leading_zeros();
         let data = &d[38.min(d.len())..];
+        let place = |ng: i32, mg: i32| {
+            let x = gx.wrapping_add(mg.wrapping_mul(ry)).wrapping_add(ng.wrapping_mul(rx)) >> 8;
+            let y = gy.wrapping_add(mg.wrapping_mul(rx)).wrapping_sub(ng.wrapping_mul(ry)) >> 8;
+            (x, y)
+        };
+        // Cells outside of the region may have no values (6.6.5.1).
+        let mut skip = None;
+        if flags & 8 != 0 {
+            let mut s = Bitmap::new(gw, gh)?;
+            let (pw, ph) = (pats[0].w as i64, pats[0].h as i64);
+            for mg in 0..gh {
+                for ng in 0..gw {
+                    let (x, y) = place(ng as i32, mg as i32);
+                    if x as i64 + pw <= 0 || x as i64 >= ri.w as i64 || y as i64 + ph <= 0 || y as i64 >= ri.h as i64 {
+                        s.set(ng, mg, 1);
+                    }
+                }
+            }
+            skip = Some(s);
+        }
         // Gray-scale image decoding (Annex C.5).
         let mut planes: Vec<Bitmap> = Vec::with_capacity(bpp as usize);
         if mmr {
@@ -1568,7 +1606,7 @@ impl State {
             let mut cx = vec![Cx::default(); gb_context_size(template)];
             let at = [(if template <= 1 { 3 } else { 2 }, -1), (-3, -1), (2, -2), (-2, -2)];
             for _ in 0..bpp {
-                planes.push(decode_generic_arith(&mut mq, &mut cx, &GenericParams { w: gw, h: gh, template, tpgdon: false, at, skip: None })?);
+                planes.push(decode_generic_arith(&mut mq, &mut cx, &GenericParams { w: gw, h: gh, template, tpgdon: false, at, skip: skip.as_ref() })?);
             }
         }
         planes.reverse(); // planes[0] = LSB after reversal? decode order is MSB first
@@ -1593,8 +1631,7 @@ impl State {
                     v |= (pl.get(ng, mg) as usize) << j;
                 }
                 let v = v.min(pats.len() - 1);
-                let x = (gx + mg * ry + ng * rx) >> 8;
-                let y = (gy + mg * rx - ng * ry) >> 8;
+                let (x, y) = place(ng, mg);
                 bm.compose(&pats[v], x, y, op);
             }
         }

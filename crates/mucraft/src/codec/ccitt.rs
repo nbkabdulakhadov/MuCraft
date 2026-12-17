@@ -70,7 +70,7 @@ impl Default for CcittParams {
 }
 
 /// Largest accepted `Columns` value.
-const MAX_COLUMNS: u32 = 1 << 20;
+const MAX_COLUMNS: u32 = 1 << 24;
 /// Upper bound on the decoded output size (decompression-bomb guard).
 const MAX_OUTPUT_BYTES: usize = 1 << 30;
 
@@ -86,8 +86,23 @@ const MAX_OUTPUT_BYTES: usize = 1 << 30;
 /// white) together with `Some(error)`. It never panics.
 pub fn decode(data: &[u8], p: &CcittParams) -> (Vec<u8>, Option<CcittError>) {
     let mut out = Vec::new();
-    let err = decode_into(data, p, &mut out).err();
+    let err = decode_into(&mut Decoder::new(data, p), p, &mut out).err();
     (out, err)
+}
+
+/// Like [`decode`] for Group 4 data that something else follows: also says
+/// how many bytes the rows took, with the end of the block if it is there.
+pub fn decode_used(data: &[u8], p: &CcittParams) -> (Vec<u8>, usize) {
+    let mut out = Vec::new();
+    let mut d = Decoder::new(data, p);
+    if decode_into(&mut d, p, &mut out).is_err() {
+        return (out, data.len());
+    }
+    d.br.refill();
+    if d.br.peek(24) == 0x00_1001 {
+        d.br.consume(24);
+    }
+    (out, (d.br.pos - d.br.nbits as usize / 8).min(data.len()))
 }
 
 // ---------------------------------------------------------------------------
@@ -913,21 +928,20 @@ fn apply(b: &mut u8, mask: u8, set: bool) {
     }
 }
 
-fn decode_into(data: &[u8], p: &CcittParams, out: &mut Vec<u8>) -> Result<(), CcittError> {
+fn decode_into(d: &mut Decoder<'_>, p: &CcittParams, out: &mut Vec<u8>) -> Result<(), CcittError> {
     if p.columns == 0 || p.columns > MAX_COLUMNS {
         return Err(CcittError(format!("unsupported Columns value {}", p.columns)));
     }
     let stride = (p.columns as usize + 7) / 8;
     // Every row takes at least one bit, which bounds the useful reservation.
-    let max_rows_from_data = data.len().saturating_mul(8).saturating_add(8);
+    let max_rows_from_data = d.br.data.len().saturating_mul(8).saturating_add(8);
     let reserve_rows = if p.rows > 0 {
         (p.rows as usize).min(max_rows_from_data)
     } else {
-        (data.len().saturating_mul(16) / stride).min(max_rows_from_data)
+        (d.br.data.len().saturating_mul(16) / stride).min(max_rows_from_data)
     };
     out.reserve(reserve_rows.saturating_mul(stride).min(MAX_OUTPUT_BYTES));
 
-    let mut d = Decoder::new(data, p);
     let mut first = true;
     let mut damaged = 0u32;
     let mut rows_done: u64 = 0;

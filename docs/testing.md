@@ -13,5 +13,5 @@ python3 tools/bench.py                                       # speed against mut
 Each of them says in its first lines what it does and which options it has. The files are not in the repository, only where they are and their checksums (`tools/corpus/`).
 
 - **Golden test**: `crates/mucraft/tests/golden.txt` has the number of pages, a sum of the text and a rough picture of the first pages of each document. After a change that is meant to change them, look at the documents (`GOLDEN=part-of-a-name` leaves their pages in `out/golden`), then write the list anew with `GOLDEN=write`.
-- **Pixel comparison**: needs `pip install numpy pillow pymupdf pypdfium2`. A page fails when it differs by more than 10 of 255 from both MuPDF and PDFium, and by more than these differ from each other. Failed pages are left side by side in `out/pixeldiff/pages`. Pages that are known to fail are in `tools/corpus/known.tsv`.
+- **Pixel comparison**: needs `pip install numpy pillow pymupdf pypdfium2`. A page fails when it differs by more than 10 of 255 from both MuPDF and PDFium. Failed pages are left side by side in `out/pixeldiff/pages`. Pages that are known to fail are in `tools/corpus/known.tsv`.
 - **Fuzzing**: `fuzz/` is a workspace of its own, so its dependency (`libfuzzer-sys`) is none of MuCraft's. What ends a target is left in `fuzz/artifacts`.
