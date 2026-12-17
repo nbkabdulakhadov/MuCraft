@@ -557,7 +557,7 @@ fn level(d: &[u8], p: usize) -> Option<(Level, usize)> {
     let text: Vec<u16> = (0..n.min(256)).map(|i| u16_at(d, t + 2 + 2 * i)).collect();
     // Placeholders are told from characters by a list of their places.
     let marks = &h[6..15];
-    let text = text.into_iter().enumerate().map(|(i, c)| if c < 9 && marks.contains(&(i as u8 + 1)) { 0xE000 + c } else { c }).collect();
+    let text = text.into_iter().enumerate().map(|(i, c)| if c < 9 && marks.iter().any(|m| *m as usize == i + 1) { 0xE000 + c } else { c }).collect();
     Some((Level { start: i32_at(h, 0), format: h[4], follow: h[15], legal: h[5] & 4 != 0, no_restart: h[5] & 8 != 0, para, chars, text }, t + 2 + 2 * n))
 }
 

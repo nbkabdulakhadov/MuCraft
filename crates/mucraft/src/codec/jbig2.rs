@@ -837,11 +837,11 @@ fn decode_text_region(src: &mut Src<'_, '_>, p: &TextParams<'_>) -> R<Bitmap> {
     let strips = p.strips.max(1) as i32;
     let bad = || Jbig2Error("text region data".into());
     // STRIPT
-    let mut stript: i32 = match src {
+    let first_strip = match src {
         Src::Arith(mq, cx) => cx.iadt.decode(mq).ok_or_else(bad)?,
         Src::Huff(br) => hval(&p.tdt, br).ok_or_else(bad)?.ok_or_else(bad)?,
-    } * strips;
-    stript = -stript;
+    };
+    let mut stript = first_strip.wrapping_mul(strips).wrapping_neg();
     let mut firsts = 0i32;
     let mut ninst = 0u32;
     let mut guard = 0u32;
@@ -1243,7 +1243,7 @@ impl State {
                     continue;
                 }
                 // Collective bitmap.
-                let bmsize = tbm.decode(&mut br).ok_or_else(bad)?.ok_or_else(bad)? as usize;
+                let bmsize = usize::try_from(tbm.decode(&mut br).ok_or_else(bad)?.ok_or_else(bad)?).map_err(|_| bad())?;
                 br.align();
                 let totw: u32 = widths.iter().sum();
                 let start = br.byte_pos();

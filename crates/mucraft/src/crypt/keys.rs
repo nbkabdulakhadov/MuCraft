@@ -309,7 +309,7 @@ fn legacy_pem_decrypt(text: &str, label: &str, password: &str) -> Result<Vec<u8>
     let block = &text[text.find(&begin).ok_or("no PEM block")?..];
     let dek = block.lines().find_map(|l| l.strip_prefix("DEK-Info:")).ok_or("missing DEK-Info")?;
     let (alg, iv_hex) = dek.trim().split_once(',').ok_or("bad DEK-Info")?;
-    let iv: Vec<u8> = (0..iv_hex.trim().len() / 2).filter_map(|i| u8::from_str_radix(&iv_hex.trim()[2 * i..2 * i + 2], 16).ok()).collect();
+    let iv: Vec<u8> = iv_hex.trim().as_bytes().chunks_exact(2).filter_map(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()).collect();
     let (cipher, key_len) = match alg.trim() {
         "DES-EDE3-CBC" => (Cipher::Des, 24),
         "DES-CBC" => (Cipher::Des, 8),

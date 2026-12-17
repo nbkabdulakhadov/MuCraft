@@ -1201,7 +1201,7 @@ pub fn read_info(data: &[u8]) -> Result<JpegInfo, JpegError> {
             break;
         }
         let len = be16(data, p);
-        let seg = &data[(p + 2).min(data.len())..(p + len).min(data.len())];
+        let seg = data.get(p + 2..(p + len).min(data.len())).unwrap_or(&[]);
         match m {
             0xEE if seg.len() >= 12 && &seg[..5] == b"Adobe" => adobe = Some(seg[11]),
             0xE0 if seg.len() >= 4 && &seg[..4] == b"JFIF" => jfif = true,

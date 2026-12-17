@@ -915,8 +915,8 @@ impl Ps {
         let t = String::from_utf8_lossy(name).into_owned();
         let key = fontsub::classify(&t, 0, None, 0.0);
         let program = fontsub::load(key).ok_or(Stop::Error("invalidfont"))?;
-        let d: Dict = Rc::new(Held { v: Default::default(), level: std::cell::Cell::new(0) });
         let keep = std::mem::replace(&mut self.level, 0);
+        let d = self.dict();
         let i = self.fonts.given.len();
         self.fonts.given.push(program.clone());
         let n = self.n;

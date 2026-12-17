@@ -29,7 +29,7 @@ use ast::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 // ---------------------------------------------------------------------------
 // Values
@@ -258,8 +258,65 @@ impl Obj {
     }
 }
 
+/// The objects of this thread's interpreters. They refer to each other in
+/// circles (a function and its prototype, say), which counting references
+/// never frees; so the last interpreter to go empties them all.
+struct Made {
+    interps: usize,
+    objs: Vec<Weak<RefCell<Obj>>>,
+    /// How many there are when those that are gone are next left out.
+    sweep: usize,
+}
+
+thread_local! {
+    static MADE: RefCell<Made> = const { RefCell::new(Made { interps: 0, objs: Vec::new(), sweep: 0 }) };
+}
+
+/// Says that there is an interpreter.
+struct Alive;
+
+impl Alive {
+    fn new() -> Alive {
+        MADE.with_borrow_mut(|m| m.interps += 1);
+        Alive
+    }
+}
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        let objs = MADE.with_borrow_mut(|m| {
+            m.interps -= 1;
+            if m.interps == 0 { std::mem::take(&mut m.objs) } else { Vec::new() }
+        });
+        // All are emptied before anything in them goes: long chains of
+        // objects are no deep recursion then.
+        let held: Vec<Obj> = objs.iter().filter_map(Weak::upgrade).map(|o| o.replace(Obj::of("Object", Kind::Plain))).collect();
+        drop(held);
+    }
+}
+
+impl Obj {
+    fn of(class: &'static str, kind: Kind) -> Obj {
+        Obj { props: Vec::new(), kind, class, proto: None, accessors: Vec::new(), frozen: false, attrs: Vec::new() }
+    }
+}
+
+fn keep(o: Obj) -> ObjRc {
+    let o = Rc::new(RefCell::new(o));
+    MADE.with_borrow_mut(|m| {
+        if m.interps > 0 {
+            if m.objs.len() >= m.sweep {
+                m.objs.retain(|w| w.strong_count() > 0);
+                m.sweep = (m.objs.len() * 2).max(4096);
+            }
+            m.objs.push(Rc::downgrade(&o));
+        }
+    });
+    o
+}
+
 pub fn new_obj(class: &'static str, kind: Kind) -> Value {
-    Value::Obj(Rc::new(RefCell::new(Obj { props: Vec::new(), kind, class, proto: None, accessors: Vec::new(), frozen: false, attrs: Vec::new() })))
+    Value::Obj(keep(Obj::of(class, kind)))
 }
 
 pub fn new_array(v: Vec<Value>) -> Value {
@@ -589,6 +646,8 @@ pub struct Interp {
     /// Tagged template strings arrays by call site (keyed by the site's
     /// first raw string, which the entry keeps alive).
     template_cache: HashMap<usize, (Rc<str>, Value)>,
+    /// The last field: what the others hold is let go before.
+    _alive: Alive,
 }
 
 const MAX_STEPS: u64 = 5_000_000;
@@ -604,7 +663,7 @@ impl Default for Interp {
 }
 
 fn mk_proto() -> ObjRc {
-    Rc::new(RefCell::new(Obj { props: Vec::new(), kind: Kind::Plain, class: "Object", proto: None, accessors: Vec::new(), frozen: false, attrs: Vec::new() }))
+    keep(Obj::of("Object", Kind::Plain))
 }
 
 #[derive(Clone, Copy)]
@@ -615,6 +674,7 @@ enum Bind {
 
 impl Interp {
     pub fn new() -> Interp {
+        let alive = Alive::new();
         let mut it = Interp {
             global: Scope::new_func(None),
             steps: 0,
@@ -640,6 +700,7 @@ impl Interp {
             timer_seq: 0,
             clock: 0.0,
             template_cache: HashMap::new(),
+            _alive: alive,
         };
         it.install_builtins();
         it.install_es6();
@@ -2711,6 +2772,21 @@ mod tests {
     fn run(src: &str) -> String {
         let mut it = Interp::new();
         it.eval(src, Value::Undef).map(|v| v.to_str()).unwrap_or_else(|e| format!("ERR {e}"))
+    }
+
+    #[test]
+    fn objects_go_with_their_interpreter() {
+        let mut it = Interp::new();
+        it.eval("var a = {}; a.self = a; function F() { this.f = () => this } var b = new F(); (function () { var c = []; c.push(c) })();", Value::Undef).unwrap();
+        let refs: Vec<_> = MADE.with_borrow(|m| m.objs.clone());
+        let a = it.global_get("a");
+        assert!(a.as_obj().is_some());
+        drop(a);
+        drop(it);
+        assert_eq!(refs.iter().filter(|w| w.strong_count() > 0).count(), 0);
+        // A chain that is long does not end the stack.
+        let mut it = Interp::new();
+        it.eval("var l = null; for (var i = 0; i < 200000; i++) l = { n: l };", Value::Undef).unwrap();
     }
 
     #[test]

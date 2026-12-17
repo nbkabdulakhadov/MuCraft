@@ -8,7 +8,7 @@ use super::pdf::Pdf;
 use super::text::Fonts;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Stop {
@@ -93,6 +93,32 @@ pub struct Ps {
     pub main: Option<FileRef>,
     /// Numbers of names that are asked for again and again.
     pub n: Known,
+    made: Made,
+}
+
+/// The dictionaries of a program, which may be in themselves: they are
+/// emptied at its end, or they would stay for good.
+#[derive(Default)]
+struct Made(RefCell<Vec<Weak<Held<Map>>>>, Cell<usize>);
+
+impl Made {
+    fn dict(&self, level: u32) -> Dict {
+        let d = Rc::new(Held { v: RefCell::new(Map::default()), level: Cell::new(level) });
+        let mut all = self.0.borrow_mut();
+        if all.len() >= self.1.get() {
+            all.retain(|w| w.strong_count() > 0);
+            self.1.set((all.len() * 2).max(1024));
+        }
+        all.push(Rc::downgrade(&d));
+        d
+    }
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        let held: Vec<Map> = self.0.take().iter().filter_map(Weak::upgrade).map(|d| d.v.take()).collect();
+        drop(held);
+    }
 }
 
 macro_rules! known {
@@ -123,7 +149,9 @@ impl Ps {
     pub fn new(ops: Vec<(&'static str, Action)>) -> Ps {
         let mut names = Names::default();
         let n = Known::new(&mut names);
-        let dict = || Rc::new(Held { v: RefCell::new(Map::default()), level: Cell::new(0) });
+        let made = Made::default();
+        let dict = || made.dict(0);
+        let (status, internal) = (dict(), dict());
         let system = dict();
         for (i, o) in ops.iter().enumerate() {
             let k = names.get(o.0.as_bytes());
@@ -161,18 +189,19 @@ impl Ps {
             ops,
             main: None,
             n,
+            made,
         };
         let values = [
             ("systemdict", Val::Dict(s.system.clone())),
             ("userdict", Val::Dict(s.user.clone())),
             ("globaldict", Val::Dict(s.dicts[1].clone())),
             ("shareddict", Val::Dict(s.dicts[1].clone())),
-            ("statusdict", Val::Dict(dict())),
+            ("statusdict", Val::Dict(status)),
             ("errordict", Val::Dict(s.error_dict.clone())),
             ("$error", Val::Dict(s.error.clone())),
             ("FontDirectory", Val::Dict(s.fonts_dict.clone())),
             ("SharedFontDirectory", Val::Dict(s.fonts_dict.clone())),
-            ("internaldict ", Val::Dict(dict())),
+            ("internaldict ", Val::Dict(internal)),
             ("true", Val::Bool(true)),
             ("false", Val::Bool(false)),
             ("null", Val::Null),
@@ -236,7 +265,7 @@ impl Ps {
         self.array(v.iter().map(|v| Obj::real(*v)).collect())
     }
     pub fn dict(&self) -> Dict {
-        Rc::new(Held { v: RefCell::new(Map::default()), level: Cell::new(self.level) })
+        self.made.dict(self.level)
     }
     pub fn name(&mut self, n: &str) -> Name {
         self.names.get(n.as_bytes())
@@ -2134,7 +2163,7 @@ impl Ps {
         if let Some(d) = self.resources.get(&kind) {
             return d.clone();
         }
-        let d = Rc::new(Held { v: RefCell::new(Map::default()), level: Cell::new(0) });
+        let d = self.made.dict(0);
         self.resources.insert(kind, d.clone());
         d
     }
