@@ -264,12 +264,13 @@ fn decode_raw(doc: &Document, d: &Dict, data: Vec<u8>, codec: Option<ImageCodec>
                     return None;
                 }
             };
+            let (jw, jh, comps, samples) = (img.width as usize, img.height as usize, img.components as usize, img.data);
             Some(Raw {
-                w: img.width as usize,
-                h: img.height as usize,
-                comps: img.components as usize,
+                w: jw,
+                h: jh,
+                comps,
                 bpc: 8,
-                samples: img.data,
+                samples,
                 packed: false,
                 jpx_cs: None,
                 jpx_alpha: None,
@@ -364,8 +365,20 @@ impl Image {
         // Colour space.
         let cs_obj = get_any(doc, d, &[b"ColorSpace", b"CS"]);
         let mut cs: Option<Arc<ColorSpace>> = if cs_obj.is_null() { None } else { ColorSpace::load(doc, &cs_obj, res) };
-        if cs.is_none() || raw.comps > 0 && cs.as_ref().map(|c| c.n()) != Some(raw.comps) && !cs.as_ref().unwrap().is_indexed() {
-            // Derive from the codec's component count.
+        if raw.jpx_cs.is_some() {
+            let n = cs.as_ref().map_or(0, |c| c.n());
+            if raw.comps == 2 && n != 2 || n > 0 && raw.comps == n + 1 {
+                // A component more than there are colours is the opacity.
+                let k = raw.comps;
+                let alpha: Vec<u8> = raw.samples.chunks_exact(k).map(|p| p[k - 1]).collect();
+                raw.samples = raw.samples.chunks_exact(k).flat_map(|p| &p[..k - 1]).copied().collect();
+                raw.comps = k - 1;
+                raw.jpx_alpha.get_or_insert(alpha);
+            }
+        }
+        if cs.is_none() || raw.comps > 0 && cs.as_ref().map(|c| c.n()) != Some(raw.comps) {
+            // Derive from the codec's component count, also where its own
+            // palette has been applied to an Indexed image.
             if raw.comps > 0 {
                 cs = Some(Arc::new(match (raw.comps, raw.jpx_cs) {
                     (_, Some(jpx::JpxColorSpace::Gray)) | (1, _) => ColorSpace::Gray,
