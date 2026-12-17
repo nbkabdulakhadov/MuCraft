@@ -85,7 +85,8 @@ impl Shading {
             }
             3 => {
                 let c = farr(b"Coords");
-                if c.len() < 6 {
+                // A circle of negative radius is an error: nothing is painted.
+                if c.len() < 6 || c[2] < 0.0 || c[5] < 0.0 {
                     return None;
                 }
                 ShadeKind::Radial { coords: [c[0], c[1], c[2], c[3], c[4], c[5]], extend }
