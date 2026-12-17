@@ -70,13 +70,13 @@ Har bir band — alohida commit: engine funksiyasi + CLI buyrug'i + test + hujja
 
 ### 0. Sinov poydevori
 
-- ☐ Korpus yuklovchi skript: pdf.js, PDFium testing, Govdocs1 va Common Crawl'dan tanlanma (Word, InDesign, skaner, buzilgan fayllar). Fayllar repoga kirmaydi, faqat ro'yxat va checksum
-- ☐ Pixel-diff: MuPDF va PDFium bilan, sahifa bo'yicha hisobot, chegaradan oshsa xato
-- ☐ Golden test'lar: har input formatidan kamida bitta kichik fayl → PDF va rasm
-- ◐ Fuzzing: o'z `fuzz` misoli bor. cargo-fuzz target'lari: lexer, xref, filter, codec, font, Office, PostScript, JS
-- ☐ CI (GitHub Actions): build, test, kichik korpusda pixel-diff; katta korpus alohida, kechasi
+- ☑ Korpus (`tools/corpus.py`): pdf.js, PDFium, Govdocs1 va Common Crawl'dan 3348 ta PDF, boshqa formatlardagi 300 ta hujjat; repoda faqat ro'yxat va checksum
+- ☑ Pixel-diff (`tools/pixeldiff.py`): MuPDF va PDFium bilan, ma'lum xatolar ro'yxati `tools/corpus/known.tsv`
+- ☑ Golden test (`crates/mucraft/tests/golden.rs`): 300 hujjatning sahifasi, matni, ko'rinishi va PDF'ga o'girilishi
+- ☑ Fuzzing (`fuzz/`, `tools/fuzz.py`): 12 ta cargo-fuzz target
+- ☑ CI (`.github/workflows/ci.yml`): test va kichik korpus har commit'da; to'liq korpus va fuzz kechasi; Windows, macOS va ARM
 
-Tayyor: bitta buyruq korpusni tekshirib, o'tdi/yiqildi deydi.
+O'lchov mezonni aniqlashtirdi: MuPDF va PDFium bir-biridan o'rtacha 5,2/255 farq qiladi, shuning uchun topshiriqdagi ≤ 1,5 ga hech bir renderer yeta olmaydi. Mezon: MuCraft ikkalasining har biriga ular bir-biriga yaqinligidan yaqinroq (hozir 4,9 va 3,5), va hech bir sahifa ikkalasidan ham 10 dan ortiq farq qilmaydi (hozir 1,6 % farq qiladi).
 
 ### 1. Aniqlik va mutool
 

@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 1 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  MUCRAFT_CORPUS: ${{ github.workspace }}/corpus
+  # What the fonts of a page are: the expected results were made with these.
+  PACKAGES: ca-certificates curl gcc git libc6-dev python3 python3-venv fonts-noto-core fonts-noto-cjk fonts-noto-mono fonts-urw-base35 fonts-dejavu fonts-liberation fonts-liberation-sans-narrow fonts-droid-fallback fonts-lato fonts-ubuntu
+
+jobs:
+  # Unit tests, documents of all kinds, and 204 PDF files against MuPDF and
+  # PDFium; at night all 3348 of them.
+  test:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    timeout-minutes: 90
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends $PACKAGES
+      - uses: actions/checkout@v4
+      - run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: corpus
+          key: corpus-${{ github.event_name == 'schedule' && 'all' || 'small' }}-${{ hashFiles('tools/corpus/*.txt') }}
+      - run: python3 tools/corpus.py fetch small formats
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked --workspace
+      - run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet numpy pillow pymupdf==1.28.6 pypdfium2
+          /tmp/venv/bin/python tools/pixeldiff.py --known tools/corpus/known.tsv corpus/small
+      - if: github.event_name == 'schedule'
+        run: |
+          python3 tools/corpus.py fetch
+          /tmp/venv/bin/python tools/pixeldiff.py --known tools/corpus/known.tsv corpus/pdfjs corpus/pdfium corpus/pdfium-tests corpus/govdocs corpus/commoncrawl
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pixeldiff
+          path: |
+            out/pixeldiff/report.tsv
+            out/pixeldiff/pages/*.png
+          if-no-files-found: ignore
+
+  # The library has no other dependency than std: it is to build and work
+  # everywhere that has.
+  systems:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --release --locked --workspace --lib
+
+  fuzz:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal && cargo install cargo-fuzz --locked
+      - uses: actions/cache@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-${{ github.run_id }}
+          restore-keys: fuzz-
+      - run: python3 tools/corpus.py fetch small formats
+      - run: python3 tools/fuzz.py -t 900 -j 4
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz
+          path: fuzz/artifacts
