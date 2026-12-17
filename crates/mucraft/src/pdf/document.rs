@@ -115,7 +115,9 @@ impl Document {
             None => None,
         };
         let mut doc = match doc {
-            Some(d) => d,
+            Some(d) if d.has_first_page() => d,
+            // Read all of the file only to get a page out of it.
+            Some(d) => Document::repair(buf, version, root).ok().filter(|r| r.page_count() > 0).unwrap_or(d),
             None => Document::repair(buf, version, root)?,
         };
         if let Some((d, filters)) = doc.read_security() {
@@ -180,7 +182,7 @@ impl Document {
                 }
             }
         }
-        bad * 4 <= checked && self.has_first_page()
+        bad * 4 <= checked
     }
 
     /// True if the way from the catalog to the first page is not broken (an
