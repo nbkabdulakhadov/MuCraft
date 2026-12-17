@@ -38,6 +38,7 @@ const DIRS: &[&str] = &[
     "/usr/share/fonts/truetype/freefont",
     "/Library/Fonts",
     "/System/Library/Fonts",
+    "/System/Library/Fonts/Supplemental",
     "C:\\Windows\\Fonts",
 ];
 
@@ -52,22 +53,22 @@ fn candidates(k: SubstKey) -> Vec<&'static str> {
         Family::Sans => match style {
             0 => vec!["NimbusSans-Regular.t1", "NimbusSans-Regular.otf", "n019003l.pfb", "LiberationSans-Regular.ttf", "DejaVuSans.ttf", "Arial.ttf", "arial.ttf"],
             1 => vec!["NimbusSans-Bold.t1", "NimbusSans-Bold.otf", "n019004l.pfb", "LiberationSans-Bold.ttf", "DejaVuSans-Bold.ttf", "Arial Bold.ttf", "arialbd.ttf"],
-            2 => vec!["NimbusSans-Italic.t1", "NimbusSans-Italic.otf", "n019023l.pfb", "LiberationSans-Italic.ttf", "DejaVuSans-Oblique.ttf", "ariali.ttf"],
-            _ => vec!["NimbusSans-BoldItalic.t1", "NimbusSans-BoldItalic.otf", "n019024l.pfb", "LiberationSans-BoldItalic.ttf", "DejaVuSans-BoldOblique.ttf", "arialbi.ttf"],
+            2 => vec!["NimbusSans-Italic.t1", "NimbusSans-Italic.otf", "n019023l.pfb", "LiberationSans-Italic.ttf", "DejaVuSans-Oblique.ttf", "Arial Italic.ttf", "ariali.ttf"],
+            _ => vec!["NimbusSans-BoldItalic.t1", "NimbusSans-BoldItalic.otf", "n019024l.pfb", "LiberationSans-BoldItalic.ttf", "DejaVuSans-BoldOblique.ttf", "Arial Bold Italic.ttf", "arialbi.ttf"],
         },
         Family::Serif => match style {
-            0 => vec!["NimbusRoman-Regular.t1", "NimbusRoman-Regular.otf", "n021003l.pfb", "LiberationSerif-Regular.ttf", "DejaVuSerif.ttf", "times.ttf"],
-            1 => vec!["NimbusRoman-Bold.t1", "NimbusRoman-Bold.otf", "n021004l.pfb", "LiberationSerif-Bold.ttf", "DejaVuSerif-Bold.ttf", "timesbd.ttf"],
-            2 => vec!["NimbusRoman-Italic.t1", "NimbusRoman-Italic.otf", "n021023l.pfb", "LiberationSerif-Italic.ttf", "DejaVuSerif-Italic.ttf", "timesi.ttf"],
-            _ => vec!["NimbusRoman-BoldItalic.t1", "NimbusRoman-BoldItalic.otf", "n021024l.pfb", "LiberationSerif-BoldItalic.ttf", "DejaVuSerif-BoldItalic.ttf", "timesbi.ttf"],
+            0 => vec!["NimbusRoman-Regular.t1", "NimbusRoman-Regular.otf", "n021003l.pfb", "LiberationSerif-Regular.ttf", "DejaVuSerif.ttf", "Times New Roman.ttf", "times.ttf"],
+            1 => vec!["NimbusRoman-Bold.t1", "NimbusRoman-Bold.otf", "n021004l.pfb", "LiberationSerif-Bold.ttf", "DejaVuSerif-Bold.ttf", "Times New Roman Bold.ttf", "timesbd.ttf"],
+            2 => vec!["NimbusRoman-Italic.t1", "NimbusRoman-Italic.otf", "n021023l.pfb", "LiberationSerif-Italic.ttf", "DejaVuSerif-Italic.ttf", "Times New Roman Italic.ttf", "timesi.ttf"],
+            _ => vec!["NimbusRoman-BoldItalic.t1", "NimbusRoman-BoldItalic.otf", "n021024l.pfb", "LiberationSerif-BoldItalic.ttf", "DejaVuSerif-BoldItalic.ttf", "Times New Roman Bold Italic.ttf", "timesbi.ttf"],
         },
         Family::Mono => match style {
-            0 => vec!["NimbusMonoPS-Regular.t1", "NimbusMonoPS-Regular.otf", "n022003l.pfb", "LiberationMono-Regular.ttf", "DejaVuSansMono.ttf", "cour.ttf"],
-            1 => vec!["NimbusMonoPS-Bold.t1", "NimbusMonoPS-Bold.otf", "n022004l.pfb", "LiberationMono-Bold.ttf", "DejaVuSansMono-Bold.ttf", "courbd.ttf"],
-            2 => vec!["NimbusMonoPS-Italic.t1", "NimbusMonoPS-Italic.otf", "n022023l.pfb", "LiberationMono-Italic.ttf", "DejaVuSansMono-Oblique.ttf", "couri.ttf"],
-            _ => vec!["NimbusMonoPS-BoldItalic.t1", "NimbusMonoPS-BoldItalic.otf", "n022024l.pfb", "LiberationMono-BoldItalic.ttf", "DejaVuSansMono-BoldOblique.ttf", "courbi.ttf"],
+            0 => vec!["NimbusMonoPS-Regular.t1", "NimbusMonoPS-Regular.otf", "n022003l.pfb", "LiberationMono-Regular.ttf", "DejaVuSansMono.ttf", "Courier New.ttf", "cour.ttf"],
+            1 => vec!["NimbusMonoPS-Bold.t1", "NimbusMonoPS-Bold.otf", "n022004l.pfb", "LiberationMono-Bold.ttf", "DejaVuSansMono-Bold.ttf", "Courier New Bold.ttf", "courbd.ttf"],
+            2 => vec!["NimbusMonoPS-Italic.t1", "NimbusMonoPS-Italic.otf", "n022023l.pfb", "LiberationMono-Italic.ttf", "DejaVuSansMono-Oblique.ttf", "Courier New Italic.ttf", "couri.ttf"],
+            _ => vec!["NimbusMonoPS-BoldItalic.t1", "NimbusMonoPS-BoldItalic.otf", "n022024l.pfb", "LiberationMono-BoldItalic.ttf", "DejaVuSansMono-BoldOblique.ttf", "Courier New Bold Italic.ttf", "courbi.ttf"],
         },
-        Family::Symbol => vec!["StandardSymbolsPS.t1", "StandardSymbolsPS.otf", "s050000l.pfb", "symbol.ttf"],
+        Family::Symbol => vec!["StandardSymbolsPS.t1", "StandardSymbolsPS.otf", "s050000l.pfb", "Symbol.ttf", "symbol.ttf"],
         Family::Dingbats => vec!["D050000L.t1", "D050000L.otf", "d050000l.pfb"],
     }
 }
@@ -161,7 +162,7 @@ pub fn load(key: SubstKey) -> Option<Arc<FontProgram>> {
 pub fn load_unicode_fallback() -> Option<Arc<FontProgram>> {
     static F: OnceLock<Option<Arc<FontProgram>>> = OnceLock::new();
     F.get_or_init(|| {
-        for cand in ["DejaVuSans.ttf", "LiberationSans-Regular.ttf", "NotoSans-Regular.ttf", "FreeSans.ttf", "arial.ttf"] {
+        for cand in ["DejaVuSans.ttf", "LiberationSans-Regular.ttf", "NotoSans-Regular.ttf", "FreeSans.ttf", "Arial Unicode.ttf", "Arial.ttf", "arial.ttf"] {
             if let Some(path) = find_file(cand) {
                 if let Ok(data) = FontData::open(&path) {
                     if let Some(p) = FontProgram::from_file_bytes(data) {

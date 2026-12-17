@@ -752,6 +752,99 @@ impl CMap {
 }
 
 // ---------------------------------------------------------------------------
+// The maps for Chinese, Japanese and Korean fonts
+
+/// Adobe's maps, packed by `tools/mkcmaps.py`, which says how.
+static PACKED: &[u8] = include_bytes!("cmaps.bin");
+
+fn packed(name: &str) -> Option<Vec<u8>> {
+    let mut d = PACKED;
+    loop {
+        let (n, rest) = d.split_first()?;
+        let (found, rest) = rest.split_at_checked(*n as usize)?;
+        let (size, rest) = rest.split_first_chunk::<4>()?;
+        let (data, rest) = rest.split_at_checked(u32::from_le_bytes(*size) as usize)?;
+        if found == name.as_bytes() {
+            return Some(crate::filter::inflate::inflate_raw(data, data.len() * 3).0);
+        }
+        d = rest;
+    }
+}
+
+/// Numbers in groups of 7 bits.
+struct Numbers<'a>(std::slice::Iter<'a, u8>);
+
+impl Numbers<'_> {
+    fn next(&mut self) -> Option<u32> {
+        let mut v = 0;
+        for i in 0..5 {
+            let b = *self.0.next()?;
+            v |= ((b & 127) as u32) << (7 * i);
+            if b < 128 {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn signed(&mut self) -> Option<i32> {
+        self.next().map(|v| if v & 1 == 0 { (v >> 1) as i32 } else { -((v >> 1) as i32) - 1 })
+    }
+
+    fn ranges<V>(&mut self, of: impl Fn(u32) -> V) -> Option<[Vec<Range<V>>; 4]> {
+        let mut out: [Vec<Range<V>>; 4] = Default::default();
+        for rs in &mut out {
+            let (mut code, mut cid) = (0u32, 0u32);
+            for _ in 0..self.next()? {
+                let lo = code.wrapping_add(self.next()?);
+                let more = self.next()?;
+                let val = cid.wrapping_add_signed(self.signed()?);
+                rs.push(Range { lo, hi: lo + more, val: of(val) });
+                (code, cid) = ((lo + more).wrapping_add(1), val.wrapping_add(more + 1));
+            }
+        }
+        Some(out)
+    }
+}
+
+impl CMap {
+    fn unpack(name: &str, data: &[u8]) -> Option<CMap> {
+        let mut d = Numbers(data.iter());
+        let base: Vec<u8> = (0..d.next()?).map_while(|_| d.0.next().copied()).collect();
+        let mut m = CMap { name: name.into(), wmode: d.next()? as u8, codespace: Vec::new(), fallback_len: 2, cid: Default::default(), notdef: Default::default(), uni: Default::default() };
+        for _ in 0..d.next()? {
+            let (len, lo, hi) = (d.next()?, d.next()?, d.next()?);
+            let bytes = |v: u32| (v << (32 - 8 * len.clamp(1, 4))).to_be_bytes();
+            m.codespace.push(Codespace { len: len as u8, lo: bytes(lo), hi: bytes(hi) });
+        }
+        m.codespace.sort();
+        (m.cid, m.notdef) = (d.ranges(|v| v)?, d.ranges(Fixed)?);
+        if base.is_empty() {
+            return Some(m);
+        }
+        let mut b = Builder::new();
+        b.merge(&*load_system_cmap(std::str::from_utf8(&base).ok()?)?);
+        for i in 0..4 {
+            m.cid[i].iter().for_each(|r| b.cid[i].insert(r.lo, r.hi, r.val));
+            m.notdef[i].iter().for_each(|r| b.notdef[i].insert(r.lo, r.hi, r.val));
+        }
+        Some(CMap { name: m.name, wmode: m.wmode, ..b.finish() })
+    }
+}
+
+/// The characters of the CIDs of a collection.
+fn packed_characters(collection: &str) -> Option<Vec<u32>> {
+    let data = packed(collection)?;
+    let (mut d, mut last) = (Numbers(data.iter()), 0u32);
+    Some(std::iter::from_fn(|| {
+        let u = last.wrapping_add_signed(d.signed()?);
+        last = u + 1;
+        Some(u)
+    })
+    .collect())
+}
+
+// ---------------------------------------------------------------------------
 // System CMap resources
 
 const CMAP_ROOTS: &[&str] = &[
@@ -786,6 +879,9 @@ fn search_dirs() -> &'static [PathBuf] {
     })
 }
 
+/// Their entries among the packed maps are lists of characters.
+const COLLECTIONS: [&str; 6] = ["Adobe-Japan1", "Adobe-GB1", "Adobe-CNS1", "Adobe-Korea1", "Adobe-KR", "Adobe-Japan2"];
+
 fn valid_resource_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
@@ -793,8 +889,8 @@ fn valid_resource_name(name: &str) -> bool {
         && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'+'))
 }
 
-/// Load a predefined CMap by name from system resource dirs (e.g.
-/// /usr/share/fonts/cmap/<registry-ordering>/<name>,
+/// Load a predefined CMap by name: one of Adobe's, else from system resource
+/// dirs (e.g. /usr/share/fonts/cmap/<registry-ordering>/<name>,
 /// /usr/share/poppler/cMap/*/<name>), resolving `usecmap` chains the same
 /// way. Results, including failures, are cached for the process.
 /// Identity-H and Identity-V are built in.
@@ -811,20 +907,20 @@ pub fn load_system_cmap(name: &str) -> Option<Arc<CMap>> {
     let loaded = match name {
         "Identity-H" => Some(Arc::new(CMap::identity(true, false))),
         "Identity-V" => Some(Arc::new(CMap::identity(true, true))),
-        _ => search_dirs()
+        _ => packed(name).filter(|_| !COLLECTIONS.contains(&name)).and_then(|d| CMap::unpack(name, &d)).or_else(|| search_dirs()
             .iter()
             .map(|d| d.join(name))
             .find(|p| p.is_file())
             .and_then(|p| std::fs::read(p).ok())
-            .and_then(|data| CMap::parse(&data, &load_system_cmap).ok())
+            .and_then(|data| CMap::parse(&data, &load_system_cmap).ok()))
             .map(Arc::new),
     };
     cache.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), loaded.clone());
     loaded
 }
 
-/// CID to Unicode for a character collection (`Adobe-Japan1`, …): from a
-/// poppler-data style `cidToUnicode/<Registry>-<Ordering>` file (one hex
+/// CID to Unicode for a character collection (`Adobe-Japan1`, …): for one
+/// that is not packed from a poppler-data style `cidToUnicode/<Registry>-<Ordering>` file (one hex
 /// code point per CID), else the `<Registry>-<Ordering>-UCS2` CMap.
 pub fn cid_to_unicode(collection: &str) -> Option<Arc<Vec<u32>>> {
     if !valid_resource_name(collection) {
@@ -836,8 +932,11 @@ pub fn cid_to_unicode(collection: &str) -> Option<Arc<Vec<u32>>> {
         return hit.clone();
     }
     let roots = ["/usr/share/poppler/cidToUnicode", "/usr/local/share/poppler/cidToUnicode", "/opt/homebrew/share/poppler/cidToUnicode", "/usr/share/fonts/cidToUnicode"];
-    let mut table: Option<Vec<u32>> = None;
+    let mut table: Option<Vec<u32>> = packed_characters(collection).filter(|_| COLLECTIONS.contains(&collection));
     for r in roots {
+        if table.is_some() {
+            break;
+        }
         if let Ok(text) = std::fs::read_to_string(Path::new(r).join(collection)) {
             table = Some(text.lines().map(|l| u32::from_str_radix(l.split_whitespace().next().unwrap_or("0"), 16).unwrap_or(0)).collect());
             break;
@@ -1094,8 +1193,9 @@ end
     }
 
     #[test]
-    fn system_cmaps() {
-        if let Some(cm) = load_system_cmap("90ms-RKSJ-H") {
+    fn predefined_cmaps() {
+        {
+            let cm = load_system_cmap("90ms-RKSJ-H").unwrap();
             assert_eq!(cm.wmode(), 0);
             assert_eq!(cm.name(), "90ms-RKSJ-H");
             let c = codes(&cm, &[0x41, 0x81, 0x40, 0x81, 0x41]);
@@ -1112,7 +1212,8 @@ end
             assert_eq!(v.code_to_cid(0x41, 1), Some(264));
             assert!(Arc::ptr_eq(&cm, &load_system_cmap("90ms-RKSJ-H").unwrap()));
         }
-        if let Some(cm) = load_system_cmap("UniJIS-UCS2-H") {
+        {
+            let cm = load_system_cmap("UniJIS-UCS2-H").unwrap();
             assert_eq!(cm.next_code(&[0x30, 0x00]), (0x3000, 2));
             assert_eq!(cm.code_to_cid(0x0041, 2), Some(34));
             assert_eq!(cm.code_to_cid(0x005C, 2), Some(97));
@@ -1124,7 +1225,8 @@ end
             assert_eq!(v.code_to_cid(0x3000, 2), Some(633));
             assert_eq!(v.code_to_cid(0x3001, 2), Some(7887));
         }
-        if let Some(cm) = load_system_cmap("GBK-EUC-H") {
+        {
+            let cm = load_system_cmap("GBK-EUC-H").unwrap();
             assert_eq!(codes(&cm, &[0x41, 0x81, 0x40]), vec![(0x41, 1), (0x8140, 2)]);
             assert_eq!(cm.code_to_cid(0x21, 1), Some(814));
             assert_eq!(cm.code_to_cid(0x41, 1), Some(846));
@@ -1135,7 +1237,8 @@ end
             assert_eq!(v.wmode(), 1);
             assert_eq!(v.code_to_cid(0x8140, 2), Some(10072));
         }
-        if let Some(cm) = load_system_cmap("UniJIS-UTF16-H") {
+        {
+            let cm = load_system_cmap("UniJIS-UTF16-H").unwrap();
             assert_eq!(cm.next_code(&[0xD8, 0x40, 0xDC, 0x0B]), (0xD840DC0B, 4));
             assert_eq!(cm.next_code(&[0x00, 0x41]), (0x41, 2));
             assert_eq!(cm.code_to_cid(0x41, 2), Some(34));
@@ -1161,11 +1264,31 @@ end
                 }
                 let name = e.file_name().to_string_lossy().into_owned();
                 let cm = load_system_cmap(&name).unwrap_or_else(|| panic!("{}", path.display()));
+                // The packed ones are what they were made from, or newer.
+                if packed(&name).is_some() {
+                    let there = CMap::parse(&std::fs::read(&path).unwrap(), &load_system_cmap).unwrap();
+                    assert_eq!((cm.wmode(), &cm.codespace), (there.wmode(), &there.codespace), "{name}");
+                    let (mut same, mut all) = (0, 0);
+                    for (len, rs) in there.cid.iter().enumerate() {
+                        for c in rs.iter().flat_map(|r| [r.lo, r.hi]) {
+                            all += 1;
+                            same += usize::from(cm.code_to_cid(c, len + 1) == there.code_to_cid(c, len + 1));
+                        }
+                    }
+                    assert!(same * 100 >= all * 97, "{name}: {same} of {all}");
+                }
                 if !name.starts_with("Identity") {
                     assert!(!cm.codespace.is_empty(), "{name}");
                 }
                 let _ = codes(&cm, b"\x00\x41\x81\x40\xFF\xFF\xD8\x00\xDC\x00");
             }
+        }
+    }
+
+    #[test]
+    fn characters_of_collections() {
+        for (c, cid, u) in [("Adobe-Japan1", 34, 'A'), ("Adobe-Japan1", 264, 'A'), ("Adobe-Japan1", 843, 'あ'), ("Adobe-GB1", 4559, '中'), ("Adobe-Korea1", 1086, '가'), ("Adobe-CNS1", 595, '一')] {
+            assert_eq!(cid_to_unicode(c).unwrap().get(cid).copied().and_then(char::from_u32), Some(u), "{c} {cid}");
         }
     }
 

@@ -180,7 +180,6 @@ fn sfnt(tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::font::cff::CffFont;
-    use std::sync::Arc;
 
     fn shapes() -> Vec<(f32, Path)> {
         let mut a = Path::new();
