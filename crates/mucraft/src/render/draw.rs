@@ -272,7 +272,9 @@ impl<'a> DrawDevice<'a> {
         true
     }
 
-    /// Merges a knockout element into its group by the element's shape.
+    /// Merges a knockout element into its group by the element's shape f:
+    /// group * (1 - f) + element - initial backdrop * (1 - f), since the
+    /// element holds the initial backdrop where its shape does not cover.
     fn ko_end(&mut self) {
         if !matches!(self.layers.last().map(|l| &l.kind), Some(LayerKind::KoElement)) || self.layers.len() < 2 {
             return;
@@ -281,34 +283,40 @@ impl<'a> DrawDevice<'a> {
         let g = self.layers.last_mut().unwrap();
         let r = e.pix.rect().intersect(&g.pix.rect());
         let Some(shape) = &e.shape else { return };
-        let lerp = |d: &mut u8, s: u8, w: u32| *d = ((s as u32 * w + *d as u32 * (255 - w) + 127) / 255) as u8;
+        let LayerKind::Group { initial, .. } = &g.kind else { return };
+        let (ipix, iink) = initial.as_ref().map_or((None, None), |i| (i.0.as_ref(), i.1.as_ref()));
+        let merge = |d: &mut u8, s: u8, init: u8, f: u32| {
+            *d = (s as i32 + ((*d as i32 - init as i32) * (255 - f as i32) + 127).div_euclid(255)).clamp(0, 255) as u8;
+        };
         for y in r.y0..r.y1 {
             let w = r.width() as usize;
             let sh = &shape.row(y, r.x0)[..w];
             let ep = &e.pix.row(y, r.x0)[..w * 4];
+            let ip = ipix.map(|p| p.row(y, r.x0));
             let gp = g.pix.row_mut(y, r.x0);
             for i in 0..w {
                 let k = sh[i] as u32;
                 if k == 0 {
                     continue;
                 }
-                for c in 0..4 {
-                    lerp(&mut gp[i * 4 + c], ep[i * 4 + c], k);
+                for c in i * 4..i * 4 + 4 {
+                    merge(&mut gp[c], ep[c], ip.map_or(0, |p| p[c]), k);
                 }
             }
             if let (Some(eg), Some(gg)) = (&e.galpha, g.galpha.as_mut()) {
                 let er = &eg.row(y, r.x0)[..w];
                 let grw = gg.row_mut(y, r.x0);
                 for i in 0..w {
-                    lerp(&mut grw[i], er[i], sh[i] as u32);
+                    merge(&mut grw[i], er[i], 0, sh[i] as u32);
                 }
             }
             if let (Some(ei), Some(gi)) = (&e.ink, g.ink.as_mut()) {
                 let er = &ei.row(y, r.x0)[..w * 4];
+                let ir = iink.map(|p| p.row(y, r.x0));
                 let grw = gi.row_mut(y, r.x0);
-                for i in 0..w {
-                    for c in 0..4 {
-                        lerp(&mut grw[i * 4 + c], er[i * 4 + c], sh[i] as u32);
+                for i in (0..w).filter(|&i| sh[i] != 0) {
+                    for c in i * 4..i * 4 + 4 {
+                        merge(&mut grw[c], er[c], ir.map_or(0, |p| p[c]), sh[i] as u32);
                     }
                 }
             }
