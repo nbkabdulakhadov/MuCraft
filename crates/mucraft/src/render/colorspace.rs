@@ -78,7 +78,7 @@ impl ColorSpace {
             }
             ColorSpace::Rgb => [g(0).clamp(0.0, 1.0), g(1).clamp(0.0, 1.0), g(2).clamp(0.0, 1.0)],
             ColorSpace::Cmyk => cmyk_to_rgb(g(0), g(1), g(2), g(3)),
-            ColorSpace::Lab { wp, .. } => lab_to_rgb(g(0), g(1), g(2), wp),
+            ColorSpace::Lab { .. } => lab_to_rgb(g(0), g(1), g(2)),
             ColorSpace::Indexed { base, hival, lookup } => {
                 let i = (g(0).round().max(0.0) as usize).min(*hival);
                 let n = base.n();
@@ -377,18 +377,19 @@ pub fn cmyk8_to_rgb8(c: u8, m: u8, y: u8, k: u8) -> [u8; 3] {
     [(v[0] * 255.0 + 0.5) as u8, (v[1] * 255.0 + 0.5) as u8, (v[2] * 255.0 + 0.5) as u8]
 }
 
-fn lab_to_rgb(l: f32, a: f32, b: f32, wp: &[f32; 3]) -> [f32; 3] {
+fn lab_to_rgb(l: f32, a: f32, b: f32) -> [f32; 3] {
     let fy = (l + 16.0) / 116.0;
     let fx = fy + a / 500.0;
     let fz = fy - b / 200.0;
     let g = |t: f32| if t > 6.0 / 29.0 { t * t * t } else { 108.0 / 841.0 * (t - 4.0 / 29.0) };
-    let x = wp[0] * g(fx);
-    let y = wp[1] * g(fy);
-    let z = wp[2] * g(fz);
-    // XYZ (D65-ish) -> linear sRGB
-    let r = 3.2406 * x - 1.5372 * y - 0.4986 * z;
-    let gg = -0.9689 * x + 1.8758 * y + 0.0415 * z;
-    let bb = 0.0557 * x - 0.2040 * y + 1.0570 * z;
+    // Relative to the white point, which is the paper: taken as D50, the one
+    // of the profile connection space, then to linear sRGB.
+    let x = 0.9642 * g(fx);
+    let y = g(fy);
+    let z = 0.8249 * g(fz);
+    let r = 3.1339 * x - 1.6169 * y - 0.4906 * z;
+    let gg = -0.9788 * x + 1.9161 * y + 0.0335 * z;
+    let bb = 0.0719 * x - 0.2290 * y + 1.4052 * z;
     let gamma = |v: f32| {
         let v = v.clamp(0.0, 1.0);
         if v <= 0.0031308 {
