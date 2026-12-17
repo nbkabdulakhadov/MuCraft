@@ -158,6 +158,9 @@ fn read_table(data: &[u8], lex: &mut Lexer<'_>, table: &mut XrefTable) -> Result
         while p < data.len() && (data[p] == b'\r' || data[p] == b'\n') {
             p += 1;
         }
+        // The head of the free list is object 0, also in a table that is
+        // said to begin with object 1.
+        let start = if start == 1 && data[p..].starts_with(b"0000000000 65535 f") { 0 } else { start };
         // Fast path: fixed 20-byte entries.
         for i in 0..count as usize {
             let num = start as usize + i;
