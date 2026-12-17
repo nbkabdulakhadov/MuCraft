@@ -102,6 +102,7 @@ impl Document {
                 table = Some(t);
             }
         }
+        let root = table.as_ref().and_then(|t| t.trailer.get(b"Root")?.as_ref());
         let doc = match table {
             Some(t) => {
                 let d = Document::build(buf.clone(), t, version, false);
@@ -115,7 +116,7 @@ impl Document {
         };
         let mut doc = match doc {
             Some(d) => d,
-            None => Document::repair(buf, version)?,
+            None => Document::repair(buf, version, root)?,
         };
         if let Some((d, filters)) = doc.read_security() {
             let inner = Arc::get_mut(&mut doc.inner).expect("document not yet shared");
@@ -198,7 +199,9 @@ impl Document {
         true
     }
 
-    fn repair(buf: Arc<[u8]>, version: (u8, u8)) -> Result<Document> {
+    /// Finds the objects of a damaged file by reading all of it. `root` is the
+    /// catalog the file's own trailer names: it goes before other trailers.
+    fn repair(buf: Arc<[u8]>, version: (u8, u8), root: Option<ObjRef>) -> Result<Document> {
         let (mut table, objstms) = xref::repair_scan(&buf);
         // Register objects in object streams (only where no direct definition exists).
         let tmp = Document::build(buf.clone(), XrefTable { entries: table.entries.clone(), trailer: Dict::new(), repaired: true }, version, true);
@@ -219,6 +222,9 @@ impl Document {
             }
         }
         let mut doc = Document::build(buf, table, version, true);
+        if let Some(r) = root.filter(|r| doc.get(*r).as_dict().is_some_and(|d| d.contains(b"Pages"))) {
+            Arc::get_mut(&mut doc.inner).expect("unique").trailer.set(b"Root", Object::Ref(r));
+        }
         // Find a catalog if the trailer lacks /Root.
         let root_ok = doc.inner.trailer.get(b"Root").and_then(|o| o.as_ref()).map(|r| doc.get(r)).map(|o| o.as_dict().is_some()).unwrap_or(false);
         if !root_ok {
