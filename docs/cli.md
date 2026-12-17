@@ -3,7 +3,12 @@
 ```sh
 mucraft info  file.pdf                      # version, metadata, encryption, page sizes
 mucraft draw  -r 150 -o page%d.png file.pdf 1-3,N
+mucraft draw  -w 800 -h 600 -R 90 file.pdf     # as large as fits, turned clockwise; -c gray|mono, -I inverted, -z 0..9 (PNG)
+mucraft draw  -o book.cbz file.pdf           # pages as a comic book; also ppm, pgm, pbm, pam
+mucraft draw  -o page%d.svg file.pdf         # vectors: text, paths, gradients, masks and groups as they are
 mucraft draw  -F txt file.pdf               # text to stdout
+mucraft draw  -F stext file.pdf              # every character with its place, font and colour, as XML; stext.json: lines
+mucraft draw  -o file.html file.pdf          # pages that look like the original; xhtml: paragraphs and headings
 mucraft draw  -T 8 -r 300 -o p%d.png big.pdf   # on 8 threads (default: all cores)
 mucraft convert -o out.pdf letter.docx       # any document as PDF (default: letter.pdf)
 mucraft text  -p secret encrypted.pdf

@@ -81,9 +81,11 @@ O'lchov mezonni aniqlashtirdi: MuPDF va PDFium bir-biridan o'rtacha 5,2/255 farq
 ### 1. Aniqlik va mutool
 
 - ☑ CMYK: SWOP o'lchovlaridan (CGATS TR 001) yasalgan jadval binary ichida. Topshiriqdagi FOGRA39 o'rniga SWOP olindi, chunki MuPDF va PDFium shuni ko'rsatadi: farq 6,3 dan 1,6 ga tushdi
-- ☐ Tiling pattern fazasi: endofproofwd.pdf'ni pdf.js va PDFium natijasi bilan solishtirish, regression test
-- ◐ PNG: hajm MuPDF'nikidan oshmasin (hozir 25% katta), tezlik qolsin; `draw -z 0..9`
-- ☐ `draw -F`: svg, html/xhtml, stext (XML, JSON), cbz; jpg 2-bosqichdagi encoder bilan
+- ☑ Tiling pattern fazasi: endofproofwd.pdf hozir MuPDF va PDFium bilan bir xil; korpusdagi naqshli fayllar tekshirildi
+- ☑ PNG: o'rtacha MuPDF'nikidan 22 % kichik, 1 thread'da 2 barobar tez; `draw -z 0..9`
+- ☑ Korpusdagi xatolar: eng yaqin renderer'gacha o'rtacha farq 2,5 dan 0,9/255 ga tushdi (topshiriq mezoni ≤ 1,5), 10 dan ortiq farqli sahifalar 80 dan 51 ga
+- ☑ CJK kodlash jadvallari (Adobe CMap) binary ichida
+- ☑ `draw -F`: svg, html, xhtml, stext, stext.json, cbz, pgm, pbm; `-w`, `-h`, `-R`, `-c`, `-I`; jpg 2-bosqichdagi encoder bilan
 - ☐ `show` (obyekt, xref, stream), `pages`, `trace`, `poster`
 - ◐ `run`: interpretator va PDF API bor; umumiy skript uchun fayl ochish/saqlash API'si kerak
 - ☐ Reflow: EPUB va HTML uchun sahifa o'lchami va shrift kattaligi (hozir EPUB doim 420×595)

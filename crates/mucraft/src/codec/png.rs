@@ -27,10 +27,10 @@ pub fn encode_png(width: u32, height: u32, channels: u8, pixels: &[u8], level: u
 
 /// Samples as a PNG file holds them: `bits` for each, the colour type (0
 /// gray, 2 RGB, 3 with a palette), and rows that start at whole bytes.
-pub fn encode_rows(width: u32, height: u32, bits: u8, kind: u8, palette: Option<&[u8]>, rows: &[u8]) -> Vec<u8> {
+pub fn encode_rows(width: u32, height: u32, bits: u8, kind: u8, palette: Option<&[u8]>, rows: &[u8], level: u8) -> Vec<u8> {
     let n = if kind == 2 { 3 } else { 1 };
     let len = (width as usize * n * bits as usize).div_ceil(8);
-    encode(width, height, bits, kind, palette, rows, len, (n * bits as usize).div_ceil(8), 3)
+    encode(width, height, bits, kind, palette, rows, len, (n * bits as usize).div_ceil(8), level)
 }
 
 /// A PNG file around data that is compressed already.
@@ -99,19 +99,65 @@ fn compress(row_len: usize, rows: usize, bpp: usize, pixels: &[u8], level: u8, w
     let starts: Vec<usize> = (0..rows.max(1)).step_by(per).collect();
     let parts = par_map(&starts, |&y0| {
         let y1 = (y0 + per).min(rows);
-        let mut filtered = Vec::with_capacity((row_len + 1) * (y1 - y0));
-        filter_rows(pixels, row_len, bpp, y0, y1, &mut filtered);
-        let mut out = Vec::with_capacity(filtered.len() / 4 + 1024);
-        wrap(&mut out, true);
-        if y0 == 0 {
-            out.extend_from_slice(&zlib_header(level));
+        let one = |flat: bool| {
+            let mut filtered = Vec::with_capacity((row_len + 1) * (y1 - y0));
+            if flat { plain_rows(pixels, row_len, y0, y1, &mut filtered) } else { filter_rows(pixels, row_len, bpp, y0, y1, &mut filtered) }
+            let mut out = Vec::with_capacity(filtered.len() / 4 + 1024);
+            wrap(&mut out, true);
+            if y0 == 0 {
+                out.extend_from_slice(&zlib_header(level));
+            }
+            // What is flat takes less time, and gains more.
+            let mut out = deflate_part(&filtered, if flat && (2..5).contains(&level) { level + 2 } else { level }, out, y1 == rows);
+            wrap(&mut out, false);
+            (out, adler32(&filtered), filtered.len())
+        };
+        match busy(pixels.get(y0 * row_len..(y1 * row_len).min(pixels.len())).unwrap_or(&[]), row_len, bpp) {
+            0..=20 => one(true),
+            21..=60 => {
+                let (a, b) = (one(true), one(false));
+                if a.0.len() <= b.0.len() { a } else { b }
+            }
+            _ => one(false),
         }
-        let mut out = deflate_part(&filtered, level, out, y1 == rows);
-        wrap(&mut out, false);
-        (out, adler32(&filtered), filtered.len())
     });
     let sum = parts.iter().fold(1, |s, p| adler32_combine(s, p.1, p.2));
     (parts.into_iter().map(|p| p.0).collect(), sum)
+}
+
+/// Of the bytes that are not as those of the pixel before, how many of 100
+/// are only a little different: few in drawn pages, whose glyphs come again
+/// and again, most in photographs.
+fn busy(pixels: &[u8], row_len: usize, bpp: usize) -> usize {
+    let (mut other, mut near) = (0usize, 0usize);
+    for r in pixels.chunks_exact(row_len.max(1)).step_by(2) {
+        for (a, b) in r.chunks(255).zip(r.get(bpp..).unwrap_or(&[]).chunks(255)) {
+            let (mut o, mut n) = (0u8, 0u8);
+            for (a, b) in a.iter().zip(b) {
+                let d = a.wrapping_sub(*b);
+                o += (d != 0) as u8;
+                n += (d != 0 && d.wrapping_add(7) < 15) as u8;
+            }
+            other += o as usize;
+            near += n as usize;
+        }
+    }
+    near * 100 / other.max(1)
+}
+
+/// Rows as they are; those that are as the one above say so.
+fn plain_rows(pixels: &[u8], row_len: usize, y0: usize, y1: usize, out: &mut Vec<u8>) {
+    let zero = vec![0u8; row_len];
+    let row = |y: usize| pixels.get(y * row_len..(y + 1) * row_len).unwrap_or(&zero);
+    for y in y0..y1 {
+        if y > 0 && row(y) == row(y - 1) {
+            out.push(2);
+            out.resize(out.len() + row_len, 0);
+        } else {
+            out.push(0);
+            out.extend_from_slice(row(y));
+        }
+    }
 }
 
 /// Filters rows `y0..y1`, each with the filter whose output has the

@@ -546,6 +546,32 @@ impl<'a> PdfDevice<'a> {
     }
 }
 
+/// The entries of a table between which straight pieces follow it, as few as
+/// do.
+pub fn pieces(lut: &[[u8; 3]]) -> Vec<usize> {
+    let last = lut.len().saturating_sub(1);
+    let fits = |a: usize, b: usize| {
+        (a..=b).all(|i| (0..3).all(|k| {
+            let t = (i - a) as f32 / (b - a) as f32;
+            (lut[a][k] as f32 + (lut[b][k] as f32 - lut[a][k] as f32) * t - lut[i][k] as f32).abs() <= 1.0
+        }))
+    };
+    let mut at = vec![0];
+    while let Some(&a) = at.last().filter(|&&a| a < last) {
+        let (mut lo, mut hi) = (a + 1, last);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if fits(a, mid) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        at.push(lo);
+    }
+    at
+}
+
 /// A function from 0..1 to the colours of a table.
 fn function(lut: &[[u8; 3]]) -> Object {
     let mut d = Dict::new();
@@ -566,26 +592,7 @@ fn function(lut: &[[u8; 3]]) -> Object {
         one.truncate(2);
         return function(&one);
     }
-    // As few straight pieces as follow the table.
-    let fits = |a: usize, b: usize| {
-        (a..=b).all(|i| (0..3).all(|k| {
-            let t = (i - a) as f32 / (b - a) as f32;
-            (lut[a][k] as f32 + (lut[b][k] as f32 - lut[a][k] as f32) * t - lut[i][k] as f32).abs() <= 1.0
-        }))
-    };
-    let mut at = vec![0];
-    while let Some(&a) = at.last().filter(|&&a| a < last) {
-        let (mut lo, mut hi) = (a + 1, last);
-        while lo < hi {
-            let mid = (lo + hi).div_ceil(2);
-            if fits(a, mid) {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        at.push(lo);
-    }
+    let at = pieces(lut);
     if at.len() == 2 {
         return segment(0, last);
     }

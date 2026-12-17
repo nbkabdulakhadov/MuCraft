@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! mucraft info  FILE [-p PASSWORD]
-//! mucraft draw  [-r DPI] [-o OUT] [-F png|ppm|pam|txt|pdf] [-A] [--[no-]overprint] [-T THREADS] [-p PASSWORD] FILE [PAGES]
+//! mucraft draw  [-r DPI] [-o OUT] [-F FORMAT] [-A] [--[no-]overprint] [-T THREADS] [-p PASSWORD] FILE [PAGES]
 //! mucraft text  [-p PASSWORD] FILE [PAGES]
 //! mucraft extract [-o DIR] FILE [PAGES]
 //! mucraft overlay -o OUT.pdf [-u] [-z] FILE STAMP.pdf [PAGES]
@@ -10,14 +10,14 @@
 //! ```
 //! PAGES: comma separated list of numbers or ranges ("1,3-5,N" where N = last).
 
-use mucraft::codec::png::encode_png;
-use mucraft::{Document, Pixmap, RenderOptions};
-use std::borrow::Cow;
+use draw::{cmd_draw, render_pages};
+use mucraft::{Document, RenderOptions};
 use std::io::{Read, Write};
 use std::process::exit;
 use std::time::Instant;
 
 mod alloc;
+mod draw;
 
 #[global_allocator]
 static ALLOC: alloc::Alloc = alloc::Alloc;
@@ -25,7 +25,7 @@ static ALLOC: alloc::Alloc = alloc::Alloc;
 fn usage() -> ! {
     eprintln!(
         "MuCraft {} — fast MIT-licensed PDF/XPS/EPUB/SVG/CBZ toolkit\n\n\
-usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft draw  [-r DPI] [-o OUT] [-F png|ppm|pam|txt|pdf] [-A] [--[no-]overprint] [-T THREADS] [-p PASSWORD] FILE [PAGES]\n  \
+usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft draw  [-r DPI] [-o OUT] [-F FORMAT] [-w WIDTH] [-h HEIGHT] [-R DEGREES] [-c gray|mono] [-I] [-z LEVEL]\n                [-A] [-a] [--[no-]overprint] [-T THREADS] [-p PASSWORD] FILE [PAGES]\n                (FORMAT: png, ppm, pgm, pbm, pam, cbz; svg, pdf; txt, html, xhtml, stext, stext.json)\n  \
 mucraft convert [-o OUT.pdf] [-T THREADS] [-p PASSWORD] FILE [PAGES]   (a document of any kind as a PDF file)\n  mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft extract [-o DIR] FILE [PAGES]   (images and fonts)\n  mucraft overlay -o OUT.pdf [-u] [-z] FILE STAMP.pdf [PAGES]   (STAMP over the pages; -u: under them)\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n  \
 mucraft clean [-s] [-O] [-d] [-z] [-L] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -s the smallest file, -O small and quick, -d decompress, -z compress,\n                -L linearize; drops encryption)\n  \
 mucraft merge [-z] [-O] [-L] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft form  FILE                 (list form fields)\n  \
@@ -51,6 +51,12 @@ struct Args {
     rounds: usize,
     annots: bool,
     alpha: bool,
+    /// The most pixels that a page may have each way.
+    fit: (Option<f32>, Option<f32>),
+    rotate: i32,
+    colors: mucraft::output::raster::Colors,
+    invert: bool,
+    level: u8,
 }
 
 fn parse_args(v: &[String]) -> Args {
@@ -65,6 +71,11 @@ fn parse_args(v: &[String]) -> Args {
         rounds: 1,
         annots: true,
         alpha: false,
+        fit: (None, None),
+        rotate: 0,
+        colors: Default::default(),
+        invert: false,
+        level: draw::LEVEL,
     };
     let mut pos = Vec::new();
     let mut i = 0;
@@ -84,7 +95,20 @@ fn parse_args(v: &[String]) -> Args {
             "-A" => a.annots = false,
             "-a" => a.alpha = true,
             "--overprint" | "--no-overprint" => {}
-            "-h" | "--help" => usage(),
+            "-w" => a.fit.0 = Some(val().parse().unwrap_or_else(|_| usage())),
+            "-h" => a.fit.1 = Some(val().parse().unwrap_or_else(|_| usage())),
+            "-R" => a.rotate = val().parse().unwrap_or_else(|_| usage()),
+            "-I" => a.invert = true,
+            "-z" => a.level = val().parse().ok().filter(|l| *l < 10).unwrap_or_else(|| usage()),
+            "-c" => {
+                a.colors = match val().as_str() {
+                    "gray" | "grey" => mucraft::output::raster::Colors::Gray,
+                    "mono" => mucraft::output::raster::Colors::Mono,
+                    "rgb" => Default::default(),
+                    _ => usage(),
+                }
+            }
+            "--help" => usage(),
             _ => pos.push(s.to_string()),
         }
         i += 1;
@@ -183,24 +207,6 @@ fn other_info(file: &str, d: &mucraft::AnyDocument) {
     }
 }
 
-fn other_draw(a: &Args, d: &mucraft::AnyDocument, fmt: &str) {
-    let pages = parse_pages(a.pages.as_deref(), d.page_count());
-    if fmt == "txt" || fmt == "text" {
-        write_texts(&pages, a, &|p| Some(d.text(p)));
-        return;
-    }
-    let pattern = a.out.clone().unwrap_or_else(|| format!("out%d.{fmt}"));
-    let opts = RenderOptions { zoom: a.dpi / 72.0, alpha: a.alpha, ..Default::default() };
-    let t = Instant::now();
-    render_pages(&pages, a.threads, &|p, buf| d.render_in(p, &opts, buf), &|p, pix| {
-        let name = out_name(&pattern, p + 1, pages.len() > 1);
-        if let Err(e) = write_pixmap(&name, fmt, pix) {
-            eprintln!("error: writing {name}: {e}");
-        }
-    });
-    eprintln!("rendered {} page(s) in {:.1} ms", pages.len(), t.elapsed().as_secs_f64() * 1000.0);
-}
-
 fn cmd_info(a: &Args) {
     if let Some(d) = open_other(&a.file) {
         return other_info(&a.file, &d);
@@ -238,121 +244,10 @@ fn cmd_info(a: &Args) {
     }
 }
 
-/// The pixels as RGB, borrowed when they are stored that way.
-fn rgb(pix: &Pixmap) -> Cow<'_, [u8]> {
-    if pix.n == 3 {
-        Cow::Borrowed(&pix.data)
-    } else {
-        Cow::Owned(pix.to_rgb())
-    }
-}
-
-fn write_pixmap(path: &str, fmt: &str, pix: &Pixmap) -> std::io::Result<()> {
-    let raw = |header: String, data: &[u8]| {
-        let mut f = std::fs::File::create(path)?;
-        f.write_all(header.as_bytes())?;
-        f.write_all(data)
-    };
-    match fmt {
-        "ppm" => raw(format!("P6\n{} {}\n255\n", pix.w, pix.h), &rgb(pix)),
-        "pam" => raw(format!("P7\nWIDTH {}\nHEIGHT {}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", pix.w, pix.h), &pix.to_rgba()),
-        _ => {
-            let png = if pix.alpha {
-                encode_png(pix.w as u32, pix.h as u32, 4, &pix.to_rgba(), 3)
-            } else {
-                encode_png(pix.w as u32, pix.h as u32, 3, &rgb(pix), 3)
-            };
-            std::fs::write(path, png)
-        }
-    }
-}
-
-fn out_name(pattern: &str, page: usize, multi: bool) -> String {
-    if pattern.contains("%d") {
-        pattern.replace("%d", &page.to_string())
-    } else if multi {
-        match pattern.rsplit_once('.') {
-            Some((a, b)) => format!("{a}{page}.{b}"),
-            None => format!("{pattern}{page}"),
-        }
-    } else {
-        pattern.to_string()
-    }
-}
-
-/// Renders pages on `threads` threads (0: all cores). `render` draws a page
-/// into the memory of one rendered earlier.
-fn render_pages(pages: &[usize], threads: usize, render: &(dyn Fn(usize, Vec<u8>) -> mucraft::Result<Pixmap> + Sync), f: &(dyn Fn(usize, &Pixmap) + Sync)) {
-    let total = if threads > 0 { threads } else { std::thread::available_parallelism().map_or(1, |n| n.get()) };
-    let workers = total.min(pages.len().max(1));
-    // What is left over speeds up the single pages.
-    mucraft::codec::set_threads(total.div_ceil(workers));
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let work = || {
-        let mut buf = Vec::new();
-        while let Some(&p) = pages.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-            match render(p, std::mem::take(&mut buf)) {
-                Ok(pix) => {
-                    f(p, &pix);
-                    buf = pix.data;
-                }
-                Err(e) => eprintln!("warning: page {}: {e}", p + 1),
-            }
-        }
-    };
-    std::thread::scope(|s| {
-        for _ in 1..workers {
-            s.spawn(work);
-        }
-        work();
-    });
-}
-
 /// Says what of a document could not be read.
 fn tell(doc: &Document) {
     for w in doc.warnings() {
         eprintln!("warning: {w}");
-    }
-}
-
-/// Writes the text of pages, each followed by a form feed, to the output
-/// file or the standard output. Pages are read on all cores.
-fn write_texts(pages: &[usize], a: &Args, text: &(dyn Fn(usize) -> Option<String> + Sync)) {
-    let total = if a.threads > 0 { a.threads } else { std::thread::available_parallelism().map_or(1, |n| n.get()) };
-    let workers = total.min(pages.len().div_ceil(2).max(1));
-    // A few pages at a time, so that threads seldom meet.
-    let step = (pages.len() / (workers * 16)).clamp(1, 32);
-    let parts: Vec<std::sync::OnceLock<String>> = pages.chunks(step).map(|_| Default::default()).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let work = || loop {
-        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(cell) = parts.get(i) else { break };
-        let mut out = String::new();
-        for &p in pages[i * step..].iter().take(step) {
-            if let Some(t) = text(p) {
-                out.push_str(&t);
-                out.push('\u{c}');
-            }
-        }
-        let _ = cell.set(out);
-    };
-    std::thread::scope(|s| {
-        for _ in 1..workers {
-            s.spawn(work);
-        }
-        work();
-    });
-    let parts: Vec<&[u8]> = parts.iter().filter_map(|p| p.get()).map(|p| p.as_bytes()).collect();
-    let r = match a.out.as_ref().filter(|o| *o != "-") {
-        Some(o) => mucraft::util::file::write(std::path::Path::new(o), &parts),
-        None => {
-            let mut o = std::io::stdout().lock();
-            parts.iter().try_for_each(|p| o.write_all(p)).and_then(|_| o.flush())
-        }
-    };
-    if let Err(e) = r {
-        eprintln!("error: writing the text: {e}");
-        exit(1)
     }
 }
 
@@ -377,59 +272,6 @@ fn cmd_convert(a: &Args) {
         exit(1)
     }
     eprintln!("{name}: {} page(s) in {:.1} ms", pages.len(), t.elapsed().as_secs_f64() * 1000.0);
-}
-
-fn cmd_draw(a: &Args) {
-    let fmt = a.format.clone().unwrap_or_else(|| a.out.as_deref().and_then(|o| o.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase())).unwrap_or_else(|| "png".into()));
-    match fmt.as_str() {
-        "pdf" => return cmd_convert(a),
-        "png" | "ppm" | "pam" | "txt" | "text" => {}
-        _ => {
-            eprintln!("error: unknown output format '{fmt}' (png, ppm, pam, txt or pdf)");
-            exit(1)
-        }
-    }
-    if let Some(d) = open_other(&a.file) {
-        return other_draw(a, &d, &fmt);
-    }
-    let doc = open_pages(a);
-    let pages = parse_pages(a.pages.as_deref(), doc.page_count());
-    if fmt == "txt" || fmt == "text" {
-        write_texts(&pages, a, &|p| doc.page(p).ok().map(|p| mucraft::text::extract_text(&p)));
-        tell(&doc);
-        // Giving back the memory of a large document takes longer than leaving.
-        exit(0)
-    }
-    let pattern = a.out.clone().unwrap_or_else(|| format!("out%d.{fmt}"));
-    let overprint = if std::env::args().any(|x| x == "--overprint") {
-        Some(true)
-    } else if std::env::args().any(|x| x == "--no-overprint") {
-        Some(false)
-    } else {
-        None
-    };
-    let opts = RenderOptions { zoom: a.dpi / 72.0, annotations: a.annots, alpha: a.alpha, overprint, ..Default::default() };
-    let multi = pages.len() > 1;
-    let t = Instant::now();
-    render_pages(&pages, a.threads, &|p, buf| mucraft::render::render_page_in(&doc.page(p)?, &opts, buf), &|p, pix| {
-        let name = out_name(&pattern, p + 1, multi);
-        if let Err(e) = write_pixmap(&name, &fmt, pix) {
-            eprintln!("error: writing {name}: {e}");
-        }
-    });
-    tell(&doc);
-    eprintln!("rendered {} page(s) in {:.1} ms", pages.len(), t.elapsed().as_secs_f64() * 1000.0);
-}
-
-fn cmd_text(a: &Args) {
-    if let Some(d) = open_other(&a.file) {
-        return other_draw(a, &d, "txt");
-    }
-    let doc = open_pages(a);
-    let pages = parse_pages(a.pages.as_deref(), doc.page_count());
-    write_texts(&pages, a, &|p| doc.page(p).ok().map(|p| mucraft::text::extract_text(&p)));
-    tell(&doc);
-    exit(0)
 }
 
 /// Writes the images and fonts of a document into files.
@@ -1023,7 +865,7 @@ fn main() {
         "info" => cmd_info(&a),
         "draw" => cmd_draw(&a),
         "convert" => cmd_convert(&a),
-        "text" => cmd_text(&a),
+        "text" => cmd_draw(&Args { format: Some("txt".into()), ..a }),
         "bench" => cmd_bench(&a),
         _ => usage(),
     }

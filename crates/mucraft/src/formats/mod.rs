@@ -238,13 +238,34 @@ impl AnyDocument {
                 }
                 let (w, h) = d.page_size(i);
                 let z = opts.zoom;
+                // Turned clockwise, the page's corner is elsewhere.
+                let (m, w, h) = match opts.rotate.rem_euclid(360) / 90 {
+                    1 => (Matrix::new(0.0, z, -z, 0.0, h * z, 0.0), h, w),
+                    2 => (Matrix::new(-z, 0.0, 0.0, -z, w * z, h * z), w, h),
+                    3 => (Matrix::new(0.0, -z, z, 0.0, 0.0, w * z), h, w),
+                    _ => (Matrix::scale(z, z), w, h),
+                };
                 let ir = IRect::new(0, 0, (w * z).ceil().max(1.0) as i32, (h * z).ceil().max(1.0) as i32);
                 let pix = if opts.alpha { Pixmap::filled_in(buf, ir, 4, true, 0) } else { Pixmap::filled_in(buf, ir, 3, false, 255) };
                 let mut dev = DrawDevice::new(pix, d.caches());
-                d.run_page(i, &mut dev, &Matrix::scale(z, z));
+                d.run_page(i, &mut dev, &m);
                 Ok(dev.finish())
             }
         }
+    }
+
+    /// Draws a page on a device, in points with y down.
+    pub fn run_page(&self, i: usize, dev: &mut dyn Device) -> Result<()> {
+        match self {
+            AnyDocument::Pdf(d) => {
+                let page = d.page(i)?;
+                let (ctm, _) = crate::render::page_transform(&page, 1.0, 0);
+                crate::render::run_page(&page, dev, ctm, true);
+            }
+            AnyDocument::Other(d) if i < d.page_count() => d.run_page(i, dev, &Matrix::IDENTITY),
+            AnyDocument::Other(_) => return Err(Error::PageRange(i)),
+        }
+        Ok(())
     }
 
     pub fn text(&self, i: usize) -> String {

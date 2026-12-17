@@ -1,6 +1,8 @@
 //! Text extraction: a device that collects positioned characters and a
 //! simple layout analysis into lines and blocks (like MuPDF's stext).
 
+pub mod page;
+
 use crate::geom::{Matrix, Rect};
 use crate::pdf::page::Page;
 use crate::raster::path::Path;
@@ -95,60 +97,95 @@ pub struct TextBlock {
     pub bbox: Rect,
 }
 
+/// What comes next when characters are put into lines and blocks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Step {
+    Char(usize),
+    /// A space that is only seen, by the distance.
+    Space,
+    /// The line so far ends.
+    Line,
+    /// The block so far ends, after its last line.
+    Block,
+}
+
+/// Puts characters (in content order) into lines and blocks.
+pub fn arrange(chars: &[TextChar], step: &mut dyn FnMut(Step)) {
+    // The line so far: where it is, whether anything in it shows, and
+    // whether it ends with a space.
+    let (mut line, mut shows, mut spaced) = (Rect::EMPTY, false, false);
+    let mut last: Option<Rect> = None;
+    let mut prev: Option<&TextChar> = None;
+    for (i, c) in chars.iter().enumerate() {
+        if let Some(p) = prev {
+            let size = p.size.max(c.size).max(0.1);
+            // Baseline direction of the previous char.
+            let (dx, dy) = (p.x1 - p.x, p.y1 - p.y);
+            let len = (dx * dx + dy * dy).sqrt().max(1e-3);
+            let (ux, uy) = if len < 1e-2 { (1.0, 0.0) } else { (dx / len, dy / len) };
+            // Offset of this char's origin from the previous char's end.
+            let (ox, oy) = (c.x - p.x1, c.y - p.y1);
+            let along = ox * ux + oy * uy;
+            let across = -ox * uy + oy * ux;
+            if across.abs() > size * 0.5 || along < -size * 1.5 {
+                step(Step::Line);
+                if shows {
+                    last = Some(line);
+                }
+                (line, shows, spaced) = (Rect::EMPTY, false, false);
+                // Block break on a large vertical gap.
+                if let Some(l) = last {
+                    let gap = c.bbox().y0 - l.y1;
+                    if gap > size * 1.2 || gap < -size * 6.0 {
+                        step(Step::Block);
+                        last = None;
+                    }
+                }
+            } else if along > size * 0.15 && !spaced && !c.text.starts_with(' ') {
+                step(Step::Space);
+                spaced = true;
+            }
+        }
+        step(Step::Char(i));
+        if !c.text.is_empty() {
+            shows |= !c.text.trim_end().is_empty();
+            spaced = c.text.ends_with(' ');
+        }
+        line = line.union(&c.bbox());
+        prev = Some(c);
+    }
+    if prev.is_some() {
+        step(Step::Line);
+        step(Step::Block);
+    }
+}
+
 /// Groups characters (in content order) into lines and blocks.
 pub fn layout(chars: &[TextChar]) -> Vec<TextBlock> {
     let mut blocks: Vec<TextBlock> = Vec::new();
     let mut lines: Vec<TextLine> = Vec::new();
-    let mut cur = String::new();
-    let mut cur_bbox = Rect::EMPTY;
-    let mut prev: Option<&TextChar> = None;
-    let flush_line = |cur: &mut String, bb: &mut Rect, lines: &mut Vec<TextLine>| {
-        let t = cur.trim_end().to_string();
-        if !t.is_empty() {
-            lines.push(TextLine { text: t, bbox: *bb });
+    let (mut cur, mut bbox) = (String::new(), Rect::EMPTY);
+    arrange(chars, &mut |s| match s {
+        Step::Char(i) => {
+            cur.push_str(&chars[i].text);
+            bbox = bbox.union(&chars[i].bbox());
         }
-        cur.clear();
-        *bb = Rect::EMPTY;
-    };
-    for c in chars {
-        if let Some(p) = prev {
-            let size = p.size.max(c.size).max(0.1);
-            // Baseline direction of the previous char.
-            let dx = p.x1 - p.x;
-            let dy = p.y1 - p.y;
-            let len = (dx * dx + dy * dy).sqrt().max(1e-3);
-            let (ux, uy) = (dx / len, dy / len);
-            let ux = if len < 1e-2 { 1.0 } else { ux };
-            let uy = if len < 1e-2 { 0.0 } else { uy };
-            // Offset of this char's origin from the previous char's end.
-            let ox = c.x - p.x1;
-            let oy = c.y - p.y1;
-            let along = ox * ux + oy * uy;
-            let across = -ox * uy + oy * ux;
-            let new_line = across.abs() > size * 0.5 || along < -size * 1.5;
-            if new_line {
-                flush_line(&mut cur, &mut cur_bbox, &mut lines);
-                // Block break on a large vertical gap.
-                if let Some(last) = lines.last() {
-                    let gap = c.bbox().y0 - last.bbox.y1;
-                    if gap > size * 1.2 || gap < -size * 6.0 {
-                        let lb = lines.iter().fold(Rect::EMPTY, |a, l| a.union(&l.bbox));
-                        blocks.push(TextBlock { lines: std::mem::take(&mut lines), bbox: lb });
-                    }
-                }
-            } else if along > size * 0.15 && !cur.ends_with(' ') && !c.text.starts_with(' ') {
-                cur.push(' ');
+        Step::Space => cur.push(' '),
+        Step::Line => {
+            let t = cur.trim_end();
+            if !t.is_empty() {
+                lines.push(TextLine { text: t.to_string(), bbox });
+            }
+            cur.clear();
+            bbox = Rect::EMPTY;
+        }
+        Step::Block => {
+            if !lines.is_empty() {
+                let bbox = lines.iter().fold(Rect::EMPTY, |a, l| a.union(&l.bbox));
+                blocks.push(TextBlock { lines: std::mem::take(&mut lines), bbox });
             }
         }
-        cur.push_str(&c.text);
-        cur_bbox = cur_bbox.union(&c.bbox());
-        prev = Some(c);
-    }
-    flush_line(&mut cur, &mut cur_bbox, &mut lines);
-    if !lines.is_empty() {
-        let lb = lines.iter().fold(Rect::EMPTY, |a, l| a.union(&l.bbox));
-        blocks.push(TextBlock { lines, bbox: lb });
-    }
+    });
     blocks
 }
 

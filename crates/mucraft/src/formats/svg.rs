@@ -535,6 +535,8 @@ struct Style {
     italic: bool,
     anchor: u8,
     visible: bool,
+    /// Images are enlarged smoothly.
+    smooth: bool,
     markers: [Option<String>; 3],
 }
 
@@ -554,6 +556,7 @@ impl Default for Style {
             italic: false,
             anchor: 0,
             visible: true,
+            smooth: true,
             markers: [None, None, None],
         }
     }
@@ -591,6 +594,12 @@ struct Run {
 }
 
 /// The id in a `url(#id)` reference.
+/// A blend mode by its name in CSS, which is that of PDF in other letters.
+fn blend_mode(v: &str) -> BlendMode {
+    let name: String = v.trim().split('-').flat_map(|w| w.chars().enumerate().map(|(i, c)| if i == 0 { c.to_ascii_uppercase() } else { c })).collect();
+    BlendMode::from_name(name.as_bytes())
+}
+
 fn url_id(v: &str) -> Option<String> {
     let v = v.trim();
     let inner = v.strip_prefix("url(")?.trim_end_matches(')').trim().trim_matches(|c| c == '\'' || c == '"');
@@ -796,6 +805,7 @@ impl SvgDocument {
                 "marker-end" => s.markers[2] = url_id(v),
                 "display" if v == "none" => s.visible = false,
                 "visibility" => s.visible = v != "hidden" && v != "collapse",
+                "image-rendering" => s.smooth = !matches!(v, "pixelated" | "crisp-edges" | "optimizeSpeed"),
                 _ => {}
             }
         }
@@ -1121,23 +1131,24 @@ impl SvgDocument {
             return;
         }
         let mut m = e.attr("transform").map(parse_transform).unwrap_or_default().concat(ctm);
-        // Clip path.
-        let mut clipped = false;
-        if let Some(cp) = e.attr("clip-path").or_else(|| e.attr("style").and_then(|st| parse_decls(st).into_iter().find(|(k, _)| k == "clip-path").map(|_| ""))) {
-            let id = cp.trim_start_matches("url(").trim_end_matches(')').trim_start_matches('#');
-            if let Some(cpe) = self.ids.get(id) {
-                let mut clip = Path::new();
-                for ch in cpe.elements() {
-                    let (cs, _) = self.style(ch, &s);
-                    if let Some(p) = self.shape(ch, &cs, ctx.vp) {
-                        let t = ch.attr("transform").map(parse_transform).unwrap_or_default();
-                        clip.append(&p.transformed(&t));
-                    }
+        // Clip path, and those that clip it.
+        let mut clips = 0;
+        let mut next = self.prop(e, "clip-path").and_then(|v| url_id(&v));
+        while let Some(cpe) = next.and_then(|id| self.ids.get(&id)).filter(|c| c.tag() == "clipPath" && clips < 64) {
+            let mut clip = Path::new();
+            let mut even_odd = true;
+            for ch in cpe.elements() {
+                let (cs, _) = self.style(ch, &s);
+                if let Some(p) = self.shape(ch, &cs, ctx.vp) {
+                    let t = ch.attr("transform").map(parse_transform).unwrap_or_default();
+                    clip.append(&p.transformed(&t));
+                    even_odd &= self.prop(ch, "clip-rule").as_deref() == Some("evenodd");
                 }
-                let cm = cpe.attr("transform").map(parse_transform).unwrap_or_default().concat(&m);
-                ctx.dev.clip_path(&clip, false, &cm);
-                clipped = true;
             }
+            let cm = cpe.attr("transform").map(parse_transform).unwrap_or_default().concat(&m);
+            ctx.dev.clip_path(&clip, even_odd, &cm);
+            clips += 1;
+            next = self.prop(cpe, "clip-path").and_then(|v| url_id(&v));
         }
         // Mask: its luminance (or alpha) becomes a soft clip.
         let mut masked = false;
@@ -1166,9 +1177,10 @@ impl SvgDocument {
             ctx.dev.end_softmask(None);
             masked = true;
         }
-        let group = opacity < 0.999 && matches!(tag, "g" | "svg" | "use") && !e.children.is_empty();
+        let blend = self.prop(e, "mix-blend-mode").map_or(BlendMode::Normal, |v| blend_mode(&v));
+        let group = blend != BlendMode::Normal || opacity < 0.999 && matches!(tag, "g" | "svg" | "use") && !e.children.is_empty();
         if group {
-            ctx.dev.begin_group(ctx.dev.clip_bounds(), true, false, BlendMode::Normal, opacity);
+            ctx.dev.begin_group(ctx.dev.clip_bounds(), true, false, blend, opacity);
         }
         let child_opacity = if group { 1.0 } else { opacity };
         ctx.depth += 1;
@@ -1209,7 +1221,8 @@ impl SvgDocument {
             "image" => {
                 let href = e.attr("href").unwrap_or("");
                 let bytes = self.files.get(href).cloned().or_else(|| super::web::data_uri(href));
-                if let Some(img) = bytes.and_then(|b| super::image_doc::decode_image_file(&b)) {
+                if let Some(mut img) = bytes.and_then(|b| super::image_doc::decode_image_file(&b)) {
+                    img.interpolate &= s.smooth;
                     let (x, y) = (self.len(e, "x", &s, ctx.vp.0), self.len(e, "y", &s, ctx.vp.1));
                     let (iw, ih) = (img.w.max(1) as f32, img.h.max(1) as f32);
                     let size = |n: &str, full: f32| e.attr(n).and_then(|v| parse_len(v, s.font_size, full));
@@ -1251,7 +1264,7 @@ impl SvgDocument {
         if masked {
             ctx.dev.pop_clip();
         }
-        if clipped {
+        for _ in 0..clips {
             ctx.dev.pop_clip();
         }
     }

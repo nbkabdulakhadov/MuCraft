@@ -6,6 +6,8 @@
 
 mod device;
 mod image;
+pub mod raster;
+pub mod svg;
 
 use crate::codec::par_map;
 use crate::error::{Error, Result};

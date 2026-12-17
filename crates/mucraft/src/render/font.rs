@@ -810,6 +810,22 @@ impl PdfFont {
     // -----------------------------------------------------------------
     // Queries
 
+    /// How wide a glyph is by itself, in ems.
+    pub fn natural(&self, gid: u32) -> f32 {
+        natural_width(&self.program, &self.fallback, gid).unwrap_or(0.0) / 1000.0
+    }
+
+    /// What kind of font it is: by its name and what the file says of it,
+    /// or by what the font itself says.
+    pub fn kind(&self) -> fontsub::SubstKey {
+        let mut k = fontsub::classify(&self.name, self.flags, None, 0.0);
+        if let (Some(FontProgram::Sfnt(s) | FontProgram::OpenTypeCff(s, _)), None, 0) = (self.program.as_deref(), &self.cid, self.flags) {
+            let style = s.table(b"head").and_then(|h| h.get(45)).copied().unwrap_or(0);
+            (k.bold, k.italic) = (k.bold || style & 1 != 0, k.italic || style & 2 != 0);
+        }
+        k
+    }
+
     pub fn is_type3(&self) -> bool {
         self.kind == FontKind::Type3
     }

@@ -182,7 +182,7 @@ pub fn image_file(doc: &Document, s: &Stream, res: Option<&Dict>) -> Option<(&'s
             if inverted {
                 data.iter_mut().for_each(|b| *b = !*b);
             }
-            return Some(("png", png::encode_rows(w as u32, h as u32, bpc as u8, *kind, palette.as_deref(), &data)));
+            return Some(("png", png::encode_rows(w as u32, h as u32, bpc as u8, *kind, palette.as_deref(), &data, 3)));
         }
     }
     // Anything else as it looks, without its mask.

@@ -1,4 +1,5 @@
-//! ZIP archive reader (stored and deflated entries, ZIP64 sizes).
+//! ZIP archives: a reader (stored and deflated entries, ZIP64 sizes) and a
+//! writer.
 
 use crate::filter::inflate::inflate_raw;
 use std::sync::Arc;
@@ -161,4 +162,106 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Writes an archive: entries one after the other, then their directory.
+#[derive(Default)]
+pub struct ZipWriter {
+    out: Vec<u8>,
+    directory: Vec<u8>,
+    count: u64,
+}
+
+impl ZipWriter {
+    pub fn new() -> ZipWriter {
+        ZipWriter::default()
+    }
+
+    /// Adds a file; `pack` says whether to compress it, which is no use for
+    /// images and PDF files.
+    pub fn add(&mut self, name: &str, data: &[u8], pack: bool) {
+        let packed = if pack { crate::filter::deflate::deflate_raw(data, 6, Vec::new()) } else { Vec::new() };
+        let (method, body) = if pack && packed.len() < data.len() { (8u16, &packed[..]) } else { (0, data) };
+        let at = self.out.len() as u64;
+        let large = data.len() as u64 >= u32::MAX as u64 || at >= u32::MAX as u64;
+        let short = |v: u64| if large { u32::MAX } else { v as u32 };
+        let mut head = Vec::with_capacity(26);
+        // Names are UTF-8; the time is the first of 1980.
+        for v in [if large { 45u16 } else { 20 }, 0x800, method, 0, 0x21] {
+            head.extend(v.to_le_bytes());
+        }
+        for v in [crate::filter::checksum::crc32(data), short(body.len() as u64), short(data.len() as u64)] {
+            head.extend(v.to_le_bytes());
+        }
+        head.extend((name.len() as u16).to_le_bytes());
+        let sizes = [data.len() as u64, body.len() as u64];
+        let extra = |v: &[u64]| {
+            let mut e = Vec::new();
+            if large {
+                e.extend(1u16.to_le_bytes());
+                e.extend((v.len() as u16 * 8).to_le_bytes());
+                v.iter().for_each(|v| e.extend(v.to_le_bytes()));
+            }
+            e
+        };
+        let (here, there) = (extra(&sizes), extra(&[sizes[0], sizes[1], at]));
+        self.out.extend(b"PK\x03\x04");
+        self.out.extend(&head);
+        self.out.extend((here.len() as u16).to_le_bytes());
+        self.out.extend(name.bytes());
+        self.out.extend(here);
+        self.out.extend(body);
+        self.directory.extend(b"PK\x01\x02");
+        self.directory.extend([45, 0]);
+        self.directory.extend(&head);
+        self.directory.extend((there.len() as u16).to_le_bytes());
+        self.directory.extend([0; 10]);
+        self.directory.extend(short(at).to_le_bytes());
+        self.directory.extend(name.bytes());
+        self.directory.extend(there);
+        self.count += 1;
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        let (at, size) = (self.out.len() as u64, self.directory.len() as u64);
+        self.out.append(&mut self.directory);
+        let large = at >= u32::MAX as u64 || self.count >= 0xFFFF;
+        if large {
+            let end = self.out.len() as u64;
+            self.out.extend(b"PK\x06\x06");
+            self.out.extend(44u64.to_le_bytes());
+            self.out.extend([45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            for v in [self.count, self.count, size, at] {
+                self.out.extend(v.to_le_bytes());
+            }
+            self.out.extend(b"PK\x06\x07\0\0\0\0");
+            self.out.extend(end.to_le_bytes());
+            self.out.extend(1u32.to_le_bytes());
+        }
+        self.out.extend(b"PK\x05\x06\0\0\0\0");
+        self.out.extend([self.count.min(0xFFFF) as u16; 2].iter().flat_map(|v| v.to_le_bytes()));
+        self.out.extend((size.min(u32::MAX as u64) as u32).to_le_bytes());
+        self.out.extend((if large { u32::MAX } else { at as u32 }).to_le_bytes());
+        self.out.extend([0, 0]);
+        self.out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn written_and_read() {
+        let mut w = ZipWriter::new();
+        let text = "line\n".repeat(500);
+        w.add("a/ü.txt", text.as_bytes(), true);
+        w.add("b.bin", &[1, 2, 3], true);
+        w.add("c.bin", &[], false);
+        let d = w.finish();
+        assert!(d.len() < 600);
+        let z = Zip::open(d.into()).unwrap();
+        assert_eq!(z.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a/ü.txt", "b.bin", "c.bin"]);
+        assert_eq!((z.read_name("a/ü.txt").unwrap(), z.read_name("b.bin").unwrap(), z.read_name("c.bin").unwrap()), (text.into_bytes(), vec![1, 2, 3], vec![]));
+    }
 }

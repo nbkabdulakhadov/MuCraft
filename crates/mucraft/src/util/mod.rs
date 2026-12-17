@@ -95,6 +95,18 @@ pub fn local_time() -> f64 {
     t + crate::js::tz::local().offset_at(t as i64).0 as f64
 }
 
+pub fn base64_encode(d: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(d.len().div_ceil(3) * 4);
+    for c in d.chunks(3) {
+        let v = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() { DIGITS[(v >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
+        }
+    }
+    out
+}
+
 /// Decodes base64 (standard or URL-safe alphabet), skipping whitespace,
 /// padding and other characters.
 pub fn base64_decode(s: &str) -> Vec<u8> {
