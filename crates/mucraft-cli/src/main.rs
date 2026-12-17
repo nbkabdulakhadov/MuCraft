@@ -129,7 +129,17 @@ fn parse_pages(spec: Option<&str>, count: usize) -> Vec<usize> {
     out
 }
 
+/// Opens a document and all that is in it.
 fn open(a: &Args) -> Document {
+    open_with(a, Document::needs_password)
+}
+
+/// Opens a document to look at its pages.
+fn open_pages(a: &Args) -> Document {
+    open_with(a, |d| d.pages_need_password())
+}
+
+fn open_with(a: &Args, locked: fn(&Document) -> bool) -> Document {
     let doc = match Document::open(&a.file) {
         Ok(d) => d,
         Err(e) => {
@@ -137,7 +147,7 @@ fn open(a: &Args) -> Document {
             exit(1)
         }
     };
-    if doc.needs_password() {
+    if locked(&doc) {
         let pw = a.password.clone().unwrap_or_default();
         if !doc.authenticate(&pw) {
             eprintln!("error: document is encrypted; wrong or missing password (-p)");
@@ -195,7 +205,7 @@ fn cmd_info(a: &Args) {
     if let Some(d) = open_other(&a.file) {
         return other_info(&a.file, &d);
     }
-    let doc = open(a);
+    let doc = open_pages(a);
     let (maj, min) = doc.version();
     println!("{}:", a.file);
     println!("PDF-{maj}.{min}");
@@ -382,7 +392,7 @@ fn cmd_draw(a: &Args) {
     if let Some(d) = open_other(&a.file) {
         return other_draw(a, &d, &fmt);
     }
-    let doc = open(a);
+    let doc = open_pages(a);
     let pages = parse_pages(a.pages.as_deref(), doc.page_count());
     if fmt == "txt" || fmt == "text" {
         write_texts(&pages, a, &|p| doc.page(p).ok().map(|p| mucraft::text::extract_text(&p)));
@@ -415,7 +425,7 @@ fn cmd_text(a: &Args) {
     if let Some(d) = open_other(&a.file) {
         return other_draw(a, &d, "txt");
     }
-    let doc = open(a);
+    let doc = open_pages(a);
     let pages = parse_pages(a.pages.as_deref(), doc.page_count());
     write_texts(&pages, a, &|p| doc.page(p).ok().map(|p| mucraft::text::extract_text(&p)));
     tell(&doc);
@@ -457,7 +467,7 @@ fn cmd_bench(a: &Args) {
         return;
     }
     let t0 = Instant::now();
-    let doc = open(a);
+    let doc = open_pages(a);
     let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let pages = parse_pages(a.pages.as_deref(), doc.page_count());
     let opts = RenderOptions { zoom: a.dpi / 72.0, annotations: a.annots, ..Default::default() };

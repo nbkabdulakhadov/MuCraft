@@ -348,6 +348,14 @@ impl Document {
         self.inner.encrypt.is_some() && self.inner.crypt.read().unwrap().is_none()
     }
 
+    /// True if the pages cannot be read without a password. A file that only
+    /// encrypts its attachments (/StmF and /StrF are Identity) shows its pages
+    /// to anyone.
+    pub fn pages_need_password(&self) -> bool {
+        let plain = |e: &EncryptDict| e.stream_method == CryptMethod::None && e.string_method == CryptMethod::None;
+        self.needs_password() && !self.inner.encrypt.as_ref().is_some_and(plain)
+    }
+
     pub fn is_encrypted(&self) -> bool {
         self.inner.encrypt.is_some()
     }
