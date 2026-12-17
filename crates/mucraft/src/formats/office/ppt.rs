@@ -553,8 +553,8 @@ fn numbers<'a>(doc: &Record<'a>) -> HashMap<(u32, u32), &'a [u8]> {
 
 /// Today, as a date of one of PowerPoint's formats.
 pub fn today(format: u16) -> String {
-    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let days = (s / 86_400) as i64;
+    let s = crate::util::local_time() as i64;
+    let days = s.div_euclid(86_400);
     // From the first of March of the year 0.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);

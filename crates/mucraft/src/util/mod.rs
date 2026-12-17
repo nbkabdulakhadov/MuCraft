@@ -84,6 +84,17 @@ impl Hasher for FxHasher {
 pub type FxBuild = BuildHasherDefault<FxHasher>;
 pub type FxHashMap<K, V> = std::collections::HashMap<K, V, FxBuild>;
 
+/// What documents show as today and now: the seconds that a clock on the wall
+/// has had since the start of 1970. `$SOURCE_DATE_EPOCH` sets it, for output
+/// that stays the same.
+pub fn local_time() -> f64 {
+    if let Some(t) = std::env::var("SOURCE_DATE_EPOCH").ok().and_then(|t| t.parse().ok()) {
+        return t;
+    }
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    t + crate::js::tz::local().offset_at(t as i64).0 as f64
+}
+
 /// Decodes base64 (standard or URL-safe alphabet), skipping whitespace,
 /// padding and other characters.
 pub fn base64_decode(s: &str) -> Vec<u8> {

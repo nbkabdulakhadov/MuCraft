@@ -2059,7 +2059,7 @@ impl Workbook {
                 'N' => text.push_str(&self.pages.len().to_string()),
                 'A' => text.push_str(&s.name),
                 'D' | 'T' => {
-                    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+                    let t = crate::util::local_time();
                     text.push_str(&numfmt::format(if n == 'D' { "yyyy-mm-dd" } else { "hh:mm" }, t / 86_400.0 + 25_569.0, false).text);
                 }
                 '&' => text.push('&'),

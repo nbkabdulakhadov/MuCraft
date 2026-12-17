@@ -133,7 +133,7 @@ fn find_setting(e: El, name: &str, depth: u8) -> Option<String> {
 
 /// Today in the format that a date asks for.
 pub fn today(o: &Odf, d: El) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let now = crate::util::local_time();
     let code = d.attr("data-style-name").map(|n| formats::code(o, n, 0)).filter(|c| !c.is_empty()).unwrap_or_else(|| "yyyy-mm-dd".into());
     numfmt::format(&code, now / 86_400.0 + 25_569.0, false).text
 }

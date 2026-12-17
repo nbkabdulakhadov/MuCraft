@@ -67,7 +67,7 @@ pub fn font_name(f: &mut Flow, name: &str) {
 /// Today, in the format that a code for the date has: digits stand for its
 /// parts, other characters for themselves.
 pub fn date(format: &[u8]) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let now = crate::util::local_time() as i64;
     moment(format, now)
 }
 

@@ -1076,7 +1076,7 @@ impl<'a> Calc<'a> {
             "HYPERLINK" => Ok(if given(1) { one(1) } else { one(0) }),
             // Dates.
             "TODAY" | "NOW" => {
-                let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+                let s = crate::util::local_time();
                 let v = s / 86_400.0 + if base { 24_107.0 } else { 25_569.0 };
                 ok(if f == "TODAY" { v.floor() } else { v })
             }
