@@ -705,11 +705,6 @@ impl Document {
         }
         let mut stack: Vec<(Object, Arc<Inh>)> = vec![(root, Arc::new(Inh { res: None, mb: None, cb: None, rot: None }))];
         while let Some((node_ref, inh)) = stack.pop() {
-            if let Some(r) = node_ref.as_ref() {
-                if !visited.insert(r) {
-                    continue;
-                }
-            }
             let node = self.resolve(&node_ref);
             let Some(d) = node.as_dict() else { continue };
             let d = Arc::new(d.clone());
@@ -732,6 +727,10 @@ impl Document {
                     break;
                 }
             } else if let Some(kids) = kids.as_array() {
+                // A page may be in the tree more than once; a branch only once, so that a loop ends.
+                if node_ref.as_ref().is_some_and(|r| !visited.insert(r)) {
+                    continue;
+                }
                 let inh = Arc::new(Inh { res, mb, cb, rot });
                 for k in kids.iter().rev() {
                     stack.push((k.clone(), inh.clone()));
