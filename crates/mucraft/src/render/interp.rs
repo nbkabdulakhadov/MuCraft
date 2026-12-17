@@ -43,6 +43,8 @@ struct GState {
     rise: f32,
     mode: u8,
     clip_depth: u32,
+    /// The clip depth the soft mask was put at (0: no soft mask).
+    smask_depth: u32,
     /// Overprint for strokes (/OP) and fills (/op), and /OPM.
     op_stroke: bool,
     op_fill: bool,
@@ -76,6 +78,7 @@ impl GState {
             rise: 0.0,
             mode: 0,
             clip_depth: 0,
+            smask_depth: 0,
             op_stroke: false,
             op_fill: false,
             opm: 0,
@@ -973,6 +976,7 @@ impl<'a> Interp<'a> {
                     }
                 }
                 b"SMask" => {
+                    self.drop_soft_mask();
                     if let Some(sd) = v.as_dict() {
                         let sd = sd.clone();
                         self.soft_mask(&sd);
@@ -980,6 +984,17 @@ impl<'a> Interp<'a> {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Takes the current soft mask away, for another one or none. One set
+    /// outside the innermost `q`, or clipped since, stays.
+    fn drop_soft_mask(&mut self) {
+        let m = self.gs.smask_depth;
+        let outer = self.stack.last().map_or(0, |g| g.clip_depth);
+        if m > outer && m == self.gs.clip_depth {
+            self.pop_clips_to(m - 1);
+            self.gs.smask_depth = 0;
         }
     }
 
@@ -1052,6 +1067,7 @@ impl<'a> Interp<'a> {
             None => self.dev.end_softmask(None),
         }
         self.gs.clip_depth += 1;
+        self.gs.smask_depth = self.gs.clip_depth;
     }
 
     // ------------------------------------------------------------------
