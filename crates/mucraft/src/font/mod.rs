@@ -6,6 +6,7 @@ pub mod cmap;
 mod compose;
 pub mod data;
 pub mod encodings;
+pub mod glyph_order;
 pub mod glyphlist;
 mod indic;
 pub mod otl;

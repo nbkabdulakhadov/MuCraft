@@ -381,6 +381,9 @@ impl<'a> PdfDevice<'a> {
         if run.font.program.is_none() {
             return;
         }
+        if let Some(runs) = run.font.parts(run) {
+            return runs.iter().for_each(|r| self.show(r, mode));
+        }
         let font = index(&mut self.page.fonts, |f| f.id == run.font.id, || run.font.clone()) as u16;
         for g in &run.glyphs {
             let t = &g.trm;

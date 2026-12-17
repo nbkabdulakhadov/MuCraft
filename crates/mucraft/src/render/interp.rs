@@ -1228,7 +1228,7 @@ impl<'a> Interp<'a> {
                 let (vx, vy) = font.vertical_origin(code, n);
                 gm = Matrix::translate(-vx, -vy).concat(&trm);
             } else {
-                let hs = font.hscale(code);
+                let hs = font.hscale(code, gid, w);
                 if hs != 1.0 {
                     gm = Matrix::scale(hs, 1.0).concat(&trm);
                     wide = hs;

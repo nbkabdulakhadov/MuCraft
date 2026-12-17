@@ -2,11 +2,13 @@
 //! Type 3), composite fonts (Type 0 / CID), encodings, widths, ToUnicode and
 //! font substitution.
 
+use super::device::{GlyphPos, TextRun};
 use super::fontsub;
 use crate::font::cff::CffFont;
 use crate::font::cmap::{load_system_cmap, CMap};
 use crate::font::data::FontData;
 use crate::font::encodings;
+use crate::font::glyph_order::Order;
 use crate::font::glyphlist;
 use crate::font::outline::OutlineSink;
 use crate::font::sfnt::SfntFont;
@@ -147,6 +149,15 @@ impl FontProgram {
         }
     }
 
+    /// What a character is shown with that the font lacks: its glyph for
+    /// that, which is the first only in fonts where glyphs have numbers.
+    fn missing(&self) -> u32 {
+        match self {
+            FontProgram::Type1(_) => self.gid_for_name(".notdef").unwrap_or(NOTHING),
+            _ => 0,
+        }
+    }
+
     /// Built-in encoding: code -> gid.
     fn builtin(&self) -> Option<[Option<u32>; 256]> {
         match self {
@@ -225,7 +236,17 @@ struct CidInfo {
     /// CID to Unicode of the font's character collection (text without a
     /// ToUnicode map, and substituted fonts).
     cid_unicode: Option<Arc<Vec<u32>>>,
+    /// A font that is not there and has no collection: its CIDs are glyphs
+    /// of the real font.
+    order: Option<Order>,
+    /// Codes are said to be Unicode (a /ToUnicode of /Identity-H).
+    is_unicode: bool,
 }
+
+/// Glyphs from here on are of the [`PdfFont::fallback`].
+pub const FALLBACK: u32 = 1 << 24;
+/// No glyph at all.
+const NOTHING: u32 = u32::MAX;
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -234,6 +255,10 @@ pub struct PdfFont {
     pub name: String,
     pub kind: FontKind,
     pub program: Option<Arc<FontProgram>>,
+    /// For the characters that a substitute lacks.
+    fallback: Option<Arc<FontProgram>>,
+    /// It as a font of its own.
+    spare: std::sync::OnceLock<Arc<PdfFont>>,
     pub embedded: bool,
     /// Glyph units -> em.
     pub matrix: Matrix,
@@ -303,6 +328,8 @@ impl PdfFont {
             kind: FontKind::TrueType,
             matrix: program.as_ref().map_or(Matrix::scale(0.001, 0.001), |p| p.matrix()),
             program,
+            fallback: None,
+            spare: Default::default(),
             embedded: false,
             wmode: 0,
             flags: 0,
@@ -373,6 +400,7 @@ impl PdfFont {
                 kind = FontKind::TrueType;
             }
         }
+        let fallback = if embedded { None } else { fontsub::load_unicode_fallback() };
         let stripped = match base.find('+') {
             Some(6) => base[7..].to_string(),
             _ => base.clone(),
@@ -516,7 +544,10 @@ impl PdfFont {
                                 gid = b[code];
                             }
                         }
-                        code_to_gid[code] = gid.unwrap_or(0);
+                        if let (None, false, Some(u)) = (gid, embedded, names[code].as_deref().and_then(glyphlist::name_to_unicode)) {
+                            gid = u.chars().next().and_then(|c| from_fallback(&fallback, c));
+                        }
+                        code_to_gid[code] = gid.unwrap_or_else(|| p.missing());
                     }
                 }
             }
@@ -532,13 +563,14 @@ impl PdfFont {
                 }
             }
         }
+        let has_widths = doc.dict_get(d, b"Widths").as_array().is_some_and(|w| !w.is_empty());
         let pm = program.as_ref().map(|p| p.matrix()).unwrap_or(Matrix::scale(0.001, 0.001));
         let mut hscale = vec![1.0f32; 256];
         for code in 0..256 {
-            let prog_w = program.as_ref().and_then(|p| p.advance(code_to_gid[code])).map(|w| w * pm.a * 1000.0);
+            let prog_w = natural_width(&program, &fallback, code_to_gid[code]);
             if widths[code].is_nan() {
-                widths[code] = if !missing.is_nan() && first <= code && doc.dict_get(d, b"Widths").as_array().is_some() {
-                    missing
+                widths[code] = if fd.is_some() && has_widths {
+                    if missing.is_nan() { 0.0 } else { missing }
                 } else {
                     prog_w.unwrap_or(if missing.is_nan() { 0.0 } else { missing })
                 };
@@ -557,6 +589,8 @@ impl PdfFont {
             kind,
             matrix: pm,
             program,
+            fallback,
+            spare: Default::default(),
             embedded,
             wmode: 0,
             flags,
@@ -611,6 +645,8 @@ impl PdfFont {
             name: name_of(doc, d, b"Name").unwrap_or_else(|| "Type3".into()),
             kind: FontKind::Type3,
             program: None,
+            fallback: None,
+            spare: Default::default(),
             embedded: true,
             matrix,
             wmode: 0,
@@ -658,8 +694,9 @@ impl PdfFont {
         let csi_str = |k: &[u8]| csi.as_dict().and_then(|c| doc.dict_get(c, k).as_string().map(|b| String::from_utf8_lossy(b).to_string())).unwrap_or_default();
         let (registry, ordering) = (csi_str(b"Registry"), csi_str(b"Ordering"));
         let cid_unicode = if !registry.is_empty() && !ordering.is_empty() && ordering != "Identity" { crate::font::cmap::cid_to_unicode(&format!("{registry}-{ordering}")) } else { None };
-        let (program, via_unicode) = match embedded_prog {
-            Some(p) => (Some(Arc::new(p)), false),
+        let mut order = None;
+        let (program, fallback, via_unicode) = match embedded_prog {
+            Some(p) => (Some(Arc::new(p)), None, false),
             None => {
                 // CJK collections get a system CJK font; others a broad
                 // Unicode font.
@@ -668,8 +705,18 @@ impl PdfFont {
                 let serif_name = ["mincho", "song", "ming", "batang", "serif", "myeongjo", "kai"].iter().any(|k| lower.contains(k));
                 let sans_name = ["gothic", "hei", "gulim", "dotum", "sans"].iter().any(|k| lower.contains(k));
                 let serif = serif_name || (!sans_name && flags & 2 != 0);
-                let prog = cjk.and_then(|c| fontsub::load_cjk(c, serif)).or_else(fontsub::load_unicode_fallback);
-                (prog, true)
+                let weight = fd.as_ref().and_then(|f| doc.dict_get_f32(f, b"FontWeight"));
+                let slant = fd.as_ref().and_then(|f| doc.dict_get_f32(f, b"ItalicAngle")).unwrap_or(0.0);
+                let like = fontsub::classify(&base, flags, weight, slant);
+                let prog = match cjk {
+                    Some(c) => Some(c).filter(|_| like.bold).and_then(|c| fontsub::load_cjk_style(c, serif, true)).or_else(|| fontsub::load_cjk(c, serif)),
+                    None => {
+                        order = Some(Order::of(&base));
+                        fontsub::load(like)
+                    }
+                };
+                let fallback = fontsub::load_unicode_fallback();
+                (prog.or_else(|| fallback.clone()), fallback, true)
             }
         };
         let cid_to_gid = match doc.dict_get(&df, b"CIDToGIDMap") {
@@ -731,6 +778,7 @@ impl PdfFont {
         }
         vranges.sort_by_key(|r| r.0);
         let to_unicode = load_to_unicode(doc, d);
+        let is_unicode = ordering == "UCS" || doc.dict_get(d, b"ToUnicode").as_name().is_some_and(|n| n.starts_with(b"Identity"));
         let matrix = program.as_ref().map(|p| p.matrix()).unwrap_or(Matrix::scale(0.001, 0.001));
         let stripped = match base.find('+') {
             Some(6) => base[7..].to_string(),
@@ -741,6 +789,8 @@ impl PdfFont {
             name: stripped,
             kind: FontKind::Type0,
             program,
+            fallback,
+            spare: Default::default(),
             embedded,
             matrix,
             wmode,
@@ -748,7 +798,7 @@ impl PdfFont {
             code_to_gid: Vec::new(),
             widths: Vec::new(),
             names: Vec::new(),
-            cid: Some(CidInfo { cmap, cid_to_gid, widths: CidWidths { dw, ranges, dw2, vranges }, via_unicode, cid_unicode }),
+            cid: Some(CidInfo { cmap, cid_to_gid, widths: CidWidths { dw, ranges, dw2, vranges }, via_unicode, cid_unicode, order, is_unicode }),
             to_unicode,
             type3: None,
             outlines: Mutex::new(Default::default()),
@@ -790,18 +840,15 @@ impl PdfFont {
             Some(c) => {
                 let cid = self.cid_of(code, len);
                 if c.via_unicode {
-                    if let (Some(p), Some(u)) = (&self.program, self.unicode(code, len)) {
-                        if let Some(ch) = u.chars().next() {
-                            // Vertical writing uses the vertical forms of punctuation.
-                            if self.wmode == 1 {
-                                if let Some(g) = fontsub::vertical_form(ch).and_then(|v| p.lookup_unicode(v as u32)) {
-                                    return g;
-                                }
-                            }
-                            return p.lookup_unicode(ch as u32).unwrap_or(0);
+                    let Some(ch) = self.unicode(code, len).and_then(|u| u.chars().next()) else { return NOTHING };
+                    let find = |ch: char| self.program.as_ref()?.lookup_unicode(ch as u32);
+                    // Vertical writing uses the vertical forms of punctuation.
+                    if self.wmode == 1 {
+                        if let Some(g) = fontsub::vertical_form(ch).and_then(find) {
+                            return g;
                         }
                     }
-                    return 0;
+                    return find(ch).or_else(|| from_fallback(&self.fallback, ch)).unwrap_or(NOTHING);
                 }
                 if let Some(map) = &c.cid_to_gid {
                     return *map.get(cid as usize).unwrap_or(&0) as u32;
@@ -854,8 +901,35 @@ impl PdfFont {
         }
     }
 
-    pub fn hscale(&self, code: u32) -> f32 {
-        self.hscale.get(code as usize).copied().unwrap_or(1.0)
+    /// How much wider than it is a glyph is drawn: one of a substitute font
+    /// is as wide as the one it stands for.
+    pub fn hscale(&self, code: u32, gid: u32, advance: f32) -> f32 {
+        match &self.cid {
+            None => self.hscale.get(code as usize).copied().unwrap_or(1.0),
+            Some(c) if c.order.is_some() && advance > 0.0 => match natural_width(&self.program, &self.fallback, gid) {
+                Some(w) if w > 0.0 => (advance * 1000.0 / w).clamp(0.5, 2.0),
+                _ => 1.0,
+            },
+            _ => 1.0,
+        }
+    }
+
+    /// What is shown with the second substitute, and what is not, as runs of
+    /// fonts that have one program; `None` when only the first is used.
+    pub fn parts(&self, run: &TextRun) -> Option<Vec<TextRun>> {
+        let other = |g: &GlyphPos| g.gid >= FALLBACK;
+        if !run.glyphs.iter().any(other) {
+            return None;
+        }
+        let spare = self.spare.get_or_init(|| Arc::new(PdfFont::from_program(self.fallback.clone())));
+        let runs = run.glyphs.chunk_by(|a, b| other(a) == other(b)).map(|g| {
+            if !other(&g[0]) {
+                return TextRun { font: run.font.clone(), glyphs: g.to_vec(), wmode: run.wmode };
+            }
+            let glyphs = g.iter().filter(|g| g.gid != NOTHING).map(|g| GlyphPos { code: self.character(g.code, g.len as usize), gid: g.gid - FALLBACK, ..g.clone() }).collect();
+            TextRun { font: spare.clone(), glyphs, wmode: run.wmode }
+        });
+        Some(runs.filter(|r| !r.glyphs.is_empty()).collect())
     }
 
     /// True if word spacing applies (single-byte code 32).
@@ -903,9 +977,17 @@ impl PdfFont {
                 if n.contains("UCS2") || n.contains("UTF16") {
                     return char::from_u32(code).map(|c| c.to_string());
                 }
+                let cid = c.cmap.code_to_cid(code, len)?;
+                if let (Some(o), None) = (&c.order, &c.cid_unicode) {
+                    // Codes that are mapped to glyphs and said to be Unicode
+                    // are Unicode; without the one or the other, the glyph
+                    // tells.
+                    let gid = c.cid_to_gid.as_ref().map_or(cid, |m| m.get(cid as usize).map_or(0, |g| *g as u32));
+                    let known = if c.is_unicode && c.cid_to_gid.is_some() { None } else { o.character(gid) };
+                    return known.or_else(|| char::from_u32(code).filter(|_| c.is_unicode)).map(|c| c.to_string());
+                }
                 // The collection's CID to Unicode table.
                 let t = c.cid_unicode.as_ref()?;
-                let cid = c.cmap.code_to_cid(code, len)?;
                 let ch = t.get(cid as usize).copied().filter(|&u| u != 0).and_then(char::from_u32)?;
                 // Vertical variants read as the ordinary characters.
                 Some(fontsub::horizontal_form(ch).unwrap_or(ch).to_string())
@@ -918,10 +1000,11 @@ impl PdfFont {
         if let Some(p) = self.outlines.lock().unwrap().get(&gid) {
             return p.clone();
         }
-        let p = self.program.as_ref().and_then(|prog| {
+        let (program, gid_there) = if gid >= FALLBACK { (&self.fallback, gid - FALLBACK) } else { (&self.program, gid) };
+        let p = program.as_ref().filter(|_| gid != NOTHING).and_then(|prog| {
             let mut path = Path::new();
-            if prog.glyph_outline(gid, &mut path) && !path.is_empty() {
-                path.transform(&self.matrix);
+            if prog.glyph_outline(gid_there, &mut path) && !path.is_empty() {
+                path.transform(&if gid >= FALLBACK { prog.matrix() } else { self.matrix });
                 Some(Arc::new(path))
             } else {
                 None
@@ -930,6 +1013,21 @@ impl PdfFont {
         self.outlines.lock().unwrap().insert(gid, p.clone());
         p
     }
+}
+
+/// The glyph of the second substitute for a character.
+fn from_fallback(f: &Option<Arc<FontProgram>>, c: char) -> Option<u32> {
+    f.as_ref()?.lookup_unicode(c as u32).filter(|g| *g != 0).map(|g| FALLBACK + g)
+}
+
+/// How wide a glyph is in its own font, in thousandths of an em.
+fn natural_width(program: &Option<Arc<FontProgram>>, fallback: &Option<Arc<FontProgram>>, gid: u32) -> Option<f32> {
+    if gid == NOTHING {
+        return None;
+    }
+    let (p, g) = if gid >= FALLBACK { (fallback, gid - FALLBACK) } else { (program, gid) };
+    let p = p.as_ref()?;
+    p.advance(g).map(|w| w * p.matrix().a * 1000.0)
 }
 
 fn cid_width(w: &CidWidths, cid: u32) -> f32 {

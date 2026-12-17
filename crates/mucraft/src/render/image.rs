@@ -503,17 +503,30 @@ impl Image {
         let s = &raw.samples;
         // Alpha from masks.
         let mut alpha: Option<Vec<u8>> = raw.jpx_alpha.filter(|a| a.len() == npix);
+        let (mut rgb, mut w, mut h) = (rgb, w, h);
+        // Scans have pictures of few pixels behind masks of many: what is
+        // shown has as many as it has room for.
+        let mut fit = |mask: (usize, usize, Vec<u8>)| {
+            let (mw, mh, m) = mask;
+            let room = |m: usize, want: f32, own: usize| own.max(if want > 0.0 { m.min(want.ceil() as usize) } else { m });
+            let (tw, th) = (room(mw, want.0, w), room(mh, want.1, h));
+            if (tw, th) != (w, h) {
+                rgb = resize(&rgb, w, h, tw, th, if gray { 1 } else { 3 });
+                (w, h) = (tw, th);
+            }
+            resize(&m, mw, mh, tw, th, 1)
+        };
         if let Some(sm) = d.get_nn(b"SMask").map(|o| doc.resolve(o)) {
             if let (Some(ss), true) = (sm.as_stream(), depth == 0) {
-                if let Some(a) = load_alpha(doc, ss, w, h, false) {
-                    alpha = Some(a);
+                if let Some(a) = load_alpha(doc, ss, false) {
+                    alpha = Some(fit(a));
                 }
             }
         } else if let Some(m) = d.get_nn(b"Mask").map(|o| doc.resolve(o)) {
             match &m {
                 Object::Stream(ms) if depth == 0 => {
-                    if let Some(a) = load_alpha(doc, ms, w, h, true) {
-                        alpha = Some(a);
+                    if let Some(a) = load_alpha(doc, ms, true) {
+                        alpha = Some(fit(a));
                     }
                 }
                 Object::Array(ranges) => {
@@ -541,7 +554,7 @@ impl Image {
         match alpha {
             None => Some(Image { w: w as u32, h: h as u32, n: if gray { 1 } else { 3 }, gray, data: Arc::new(rgb), interpolate, file: None }),
             Some(a) => {
-                let mut out = vec![0u8; npix * 4];
+                let mut out = vec![0u8; w * h * 4];
                 let n = if gray { 1 } else { 3 };
                 par_bands(&mut out, 4, 1 << 16, |first, band| {
                     for ((o, p), &al) in band.chunks_exact_mut(4).zip(rgb[first * n..].chunks_exact(n)).zip(&a[first..]) {
@@ -557,8 +570,9 @@ impl Image {
     }
 }
 
-/// Decodes a soft mask (gray image -> alpha) or stencil mask, resampled to w x h.
-fn load_alpha(doc: &Document, s: &Stream, w: usize, h: usize, stencil: bool) -> Option<Vec<u8>> {
+/// Decodes a soft mask (gray image -> alpha) or stencil mask: its size and
+/// opacities.
+fn load_alpha(doc: &Document, s: &Stream, stencil: bool) -> Option<(usize, usize, Vec<u8>)> {
     let (data, codec) = stream::decode(doc, s, true).ok()?;
     let d = &s.dict;
     let a = if stencil || doc.dict_get(d, b"ImageMask").as_bool().unwrap_or(false) {
@@ -578,22 +592,34 @@ fn load_alpha(doc: &Document, s: &Stream, w: usize, h: usize, stencil: bool) -> 
         };
         (img.w as usize, img.h as usize, g)
     };
-    let (mw, mh, mut m) = a;
-    if mw == 0 || mh == 0 {
-        return None;
+    (a.0 > 0 && a.1 > 0).then_some(a)
+}
+
+/// Pixels of `n` bytes at another size: the mean of those that become one,
+/// and the nearest one where they become more.
+fn resize(d: &[u8], w: usize, h: usize, tw: usize, th: usize, n: usize) -> Vec<u8> {
+    if (w, h) == (tw, th) {
+        return d.to_vec();
     }
-    if mw != w || mh != h {
-        let mut out = vec![0u8; w * h];
-        for y in 0..h {
-            let sy = y * mh / h;
-            for x in 0..w {
-                let sx = x * mw / w;
-                out[y * w + x] = m[sy * mw + sx];
+    let span = |i: usize, from: usize, to: usize| {
+        let a = i * from / to;
+        (a, ((i + 1) * from / to).clamp(a + 1, from))
+    };
+    let mut out = vec![0u8; tw * th * n];
+    par_bands(&mut out, tw * n, 1 << 4, |first, band| {
+        for (y, row) in band.chunks_exact_mut(tw * n).enumerate() {
+            let (y0, y1) = span(first + y, h, th);
+            for (x, o) in row.chunks_exact_mut(n).enumerate() {
+                let (x0, x1) = span(x, w, tw);
+                for (k, o) in o.iter_mut().enumerate() {
+                    let sum: usize = (y0..y1).map(|v| (x0..x1).map(|u| d[(v * w + u) * n + k] as usize).sum::<usize>()).sum();
+                    let count = (y1 - y0) * (x1 - x0);
+                    *o = ((sum + count / 2) / count) as u8;
+                }
             }
         }
-        m = out;
-    }
-    Some(m)
+    });
+    out
 }
 
 #[cfg(test)]
