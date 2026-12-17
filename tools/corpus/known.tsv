@@ -1,81 +1,71 @@
 # Pages that may differ: file, page, why. Written by tools/pixeldiff.py --learn.
+0000000.pdf	1	differs
+0000000.pdf	2	differs
+0000000.pdf	3	differs
+0000014.pdf	2	differs
 0000024.pdf	2	differs
 0000051.pdf	3	differs
-0000079.pdf	1	differs
-0000096.pdf	1	differs
+0000063.pdf	1	differs
+0000316.pdf	1	differs
+0000316.pdf	2	differs
 0000365.pdf	1	differs
 0000365.pdf	2	differs
-0000785.pdf	1	differs
+0000473.pdf	2	differs
+0000473.pdf	3	differs
+0000527.pdf	1	differs
+0000527.pdf	2	differs
+0000550.pdf	1	differs
+0000586.pdf	2	differs
+0000586.pdf	3	differs
+0000691.pdf	1	differs
+0000750.pdf	1	differs
+0000750.pdf	2	differs
+0000750.pdf	3	differs
+0000908.pdf	1	differs
+0000908.pdf	2	differs
 0000912.pdf	1	differs
 0000988.pdf	1	differs
+0000988.pdf	2	differs
+0000988.pdf	3	differs
 400_400544.pdf	2	differs
 400_400544.pdf	3	differs
-800_800364.pdf	1	differs
-PDFBOX-3148-2-fuzzed.pdf	1	not drawn
-bitmap-halftone-10bpp-mmr.pdf	1	differs
-bitmap-halftone-skip-grid-template1.pdf	1	differs
-bitmap-halftone-skip-grid-template2.pdf	1	differs
-bitmap-halftone-skip-grid-template3.pdf	1	differs
-bitmap-halftone-skip-grid.pdf	1	differs
 boundingBox_invalid.pdf	3	other size
 bug1050040.pdf	1	differs
 bug2086012.pdf	1	differs
 bug2099520.pdf	1	differs
-bug852992_reduced.pdf	1	differs
-bug_1229106.pdf	3	not drawn
 bug_1302355.pdf	1	differs
-bug_1506.pdf	2	other size
-bug_1506.pdf	3	not drawn
-bug_680376.pdf	3	not drawn
+copy_paste_ligatures.pdf	1	differs
 cropped_no_overlap.pdf	1	other size
 endchar.pdf	1	differs
-form_unbalanced_restore.pdf	1	differs
-fx_pattern_2_color_type3_pattern_bbox.pdf	1	differs
-fx_shading_2_shading_type3.pdf	1	differs
 fx_text_ch_1.pdf	1	differs
-issue10339_reduced.pdf	1	differs
-issue11578_reduced.pdf	1	differs
-issue12213.pdf	1	differs
-issue12337.pdf	1	differs
+image_pattern_colorspace.pdf	1	differs
 issue12418_reduced.pdf	1	differs
 issue13916.pdf	1	differs
 issue14200.pdf	1	differs
 issue15443.pdf	1	differs
 issue15594_reduced.pdf	1	differs
-issue15977_reduced.pdf	1	differs
+issue16316.pdf	1	differs
 issue19550.pdf	1	differs
 issue2884_reduced.pdf	1	differs
 issue4722.pdf	1	differs
+issue5244.pdf	1	differs
+issue5801.pdf	1	differs
 issue7074_reduced.pdf	1	differs
-issue7229.pdf	1	differs
-issue7439.pdf	1	differs
 issue9418.pdf	1	differs from the only other
-jpx_numcomps.pdf	1	differs from the only other
-knockout_smask.pdf	1	differs
 pattern_text_non_embedded_font.pdf	1	differs
-pdfium_bug_481_coons_patch.pdf	1	differs from the only other
-pdfium_bug_481_free_form_gouraud.pdf	1	differs from the only other
-pdfium_bug_481_lattice_form_gouraud.pdf	1	differs from the only other
-pdfium_bug_481_tensor_product.pdf	1	differs from the only other
-pdfium_bug_493126_endobj_bug.pdf	1	other size
-pdfium_bug_86459.pdf	1	differs
+perf_patterns_tiling_images.pdf	1	differs
 perf_structure_colorspace_fills.pdf	1	differs
 perf_structure_content_array.pdf	1	differs
 perf_text_cff_embedded_variants.pdf	1	differs
 perf_text_cid_truetype.pdf	1	differs
 perf_text_cmap_mixed.pdf	1	differs
+perf_text_labels.pdf	1	differs
 perf_text_office_nonembedded.pdf	1	differs
 perf_text_standard14.pdf	1	differs
 perf_text_truetype.pdf	1	differs
-third_party_jbig2_bitmap-halftone-10bpp-mmr.pdf	1	differs
-third_party_jbig2_bitmap-halftone-skip-grid-template1.pdf	1	differs
-third_party_jbig2_bitmap-halftone-skip-grid-template2.pdf	1	differs
-third_party_jbig2_bitmap-halftone-skip-grid-template3.pdf	1	differs
-third_party_jbig2_bitmap-halftone-skip-grid.pdf	1	differs
-third_party_jbig2_bitmap-symbol-symhuff-texthuff-manysyms.pdf	1	differs
+perf_text_type3_bitmap.pdf	1	differs
+pixel_bug_42271010.pdf	1	differs
+pixel_bug_603518.pdf	1	differs
+pixel_bug_867501.pdf	1	differs
 third_party_skia_20180916_098c1355_gradient_many_stops.pdf	1	differs
-third_party_skia_20180916_098c1355_xfermodes2.pdf	1	differs
 tiling-pattern-tiny-steps.pdf	1	differs from the only other
-type3_glyph_error.pdf	1	differs
-viewer_ref.pdf	2	not drawn
-viewer_ref.pdf	3	not drawn

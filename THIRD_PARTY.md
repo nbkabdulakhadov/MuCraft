@@ -144,3 +144,7 @@ FITNESS FOR A PARTICULAR PURPOSE.  THE SOFTWARE PROVIDED HEREUNDER IS
 ON AN "AS IS" BASIS, AND THE COPYRIGHT HOLDER HAS NO OBLIGATION TO
 PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
 ```
+
+## pdf.js (glyph numbers of well-known fonts)
+
+`crates/mucraft/src/font/glyph_order.rs` holds the tables of `src/core/standard_fonts.js` that say which characters the glyphs of Arial, Times New Roman, Trebuchet MS, Arial Black and Calibri are, rewritten as runs. Copyright Mozilla Foundation, Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0). Source: https://github.com/mozilla/pdf.js
