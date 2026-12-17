@@ -624,6 +624,17 @@ impl<'a> Interp<'a> {
         }
         let uncolored = paint_type == 2;
         let color = if stroke { self.gs.stroke_rgb } else { self.gs.fill_rgb };
+        // The cells are one group, painted with the opacity and the blend mode
+        // of the object the pattern paints.
+        let alpha = if stroke { self.gs.stroke_alpha } else { self.gs.fill_alpha };
+        let group = (alpha < 1.0 || self.gs.blend != BlendMode::Normal) && self.dev.wants_graphics();
+        self.save();
+        if group {
+            self.dev.begin_group(area, true, false, self.gs.blend, alpha);
+            self.gs.fill_alpha = 1.0;
+            self.gs.stroke_alpha = 1.0;
+            self.gs.blend = BlendMode::Normal;
+        }
         self.depth += 1;
         let saved_base = self.base_ctm;
         for j in j0..=j1 {
@@ -656,6 +667,10 @@ impl<'a> Interp<'a> {
         }
         self.base_ctm = saved_base;
         self.depth -= 1;
+        if group {
+            self.dev.end_group();
+        }
+        self.restore();
     }
 
     // ------------------------------------------------------------------
