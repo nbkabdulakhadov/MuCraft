@@ -1328,7 +1328,9 @@ impl<'a> Interp<'a> {
             }
         }
         if stroke {
-            if let Some(ps) = self.solid(true) {
+            if self.gs.stroke_pat.is_some() && !self.forced_color {
+                self.stroke_text_pattern(&run, res);
+            } else if let Some(ps) = self.solid(true) {
                 let st = self.gs.stroke.clone();
                 let ctm = self.gs.ctm;
                 self.dev.stroke_text(&run, &st, &ctm, &ps);
@@ -1340,6 +1342,29 @@ impl<'a> Interp<'a> {
         if clip {
             self.clip_runs.push(run);
         }
+    }
+
+    /// Strokes the outlines of text with the stroking pattern.
+    fn stroke_text_pattern(&mut self, run: &TextRun, res: Option<&Arc<Dict>>) {
+        let ctm = self.gs.ctm;
+        let (Some(pat), Some(inv)) = (self.gs.stroke_pat.clone(), ctm.invert()) else { return };
+        let mut path = Path::new();
+        for g in &run.glyphs {
+            if let Some(p) = run.font.outline(g.gid) {
+                let p = p.transformed(&g.trm.concat(&inv));
+                path.verbs.extend_from_slice(&p.verbs);
+                path.pts.extend_from_slice(&p.pts);
+            }
+        }
+        if path.is_empty() || !self.dev.wants_graphics() {
+            return;
+        }
+        let st = self.gs.stroke.clone();
+        self.dev.clip_stroke_path(&path, &st, &ctm);
+        let b = path.transformed_bounds(&ctm);
+        let grow = crate::raster::stroke::reach(&path, &st, &ctm);
+        self.paint_pattern(&pat, true, Rect::new(b.x0 - grow, b.y0 - grow, b.x1 + grow, b.y1 + grow), res);
+        self.dev.pop_clip();
     }
 
     fn show_type3(&mut self, font: &Arc<PdfFont>, s: &[u8], res: Option<&Arc<Dict>>) {
