@@ -430,7 +430,8 @@ impl<'a> Interp<'a> {
             return;
         }
         let cs = if stroke { self.gs.stroke_cs.clone() } else { self.gs.fill_cs.clone() };
-        if cs.is_pattern() {
+        // A pattern's name selects it without the Pattern space too.
+        if cs.is_pattern() || ops.last().is_some_and(|o| o.as_name().is_some()) {
             // Last operand is the pattern name; preceding are components (uncoloured patterns).
             let pat_name = ops.last().and_then(|o| o.as_name()).map(|n| n.to_vec());
             let comps: Vec<f32> = ops.iter().filter_map(|o| o.as_f32()).collect();
