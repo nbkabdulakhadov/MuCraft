@@ -1278,6 +1278,43 @@ fn wrap(text: &str, size: f32, width: f32) -> Vec<String> {
     lines
 }
 
+/// What to draw for a markup or shape annotation that has no /AP: the
+/// annotation, with the rectangle that fits the drawing, and its appearance.
+pub(crate) fn appearance(doc: &Document, annot: &Dict) -> Option<(Dict, Object)> {
+    let sub = annot.get_name(b"Subtype")?;
+    let markup = matches!(sub, b"Highlight" | b"Underline" | b"StrikeOut" | b"Squiggly");
+    if !markup && !matches!(sub, b"Square" | b"Circle" | b"Line" | b"Ink" | b"PolyLine" | b"Polygon") {
+        return None;
+    }
+    let mut d = annot.clone();
+    for k in [&b"Rect"[..], b"C", b"IC", b"BS", b"CA", b"L", b"LE", b"Vertices", b"QuadPoints", b"InkList"] {
+        if d.contains(k) {
+            let v = match doc.dict_get(annot, k) {
+                Object::Array(a) => Object::from(a.iter().map(|x| doc.resolve(x)).collect::<Vec<_>>()),
+                v => v,
+            };
+            d.set(k, v);
+        }
+    }
+    if !d.contains(b"BS") {
+        if let Some(w) = doc.dict_get(annot, b"Border").as_array().and_then(|b| b.get(2)).and_then(|w| doc.resolve(w).as_f32()) {
+            let mut bs = Dict::new();
+            bs.set(b"W", real(w));
+            d.set(b"BS", Object::from(bs));
+        }
+    }
+    if !d.contains(b"C") {
+        d.set(b"C", obj_nums(if sub == b"Highlight" { &[1.0, 1.0, 0.0] } else { &[0.0, 0.0, 0.0] }));
+    }
+    // An empty /C is no colour at all.
+    let clear = d.get(b"C").and_then(|c| c.as_array()).is_some_and(|c| c.is_empty());
+    if clear && !matches!(sub, b"Square" | b"Circle") {
+        return None;
+    }
+    let ap = synthesize(&mut d)?;
+    Some((d, ap))
+}
+
 /// The normal appearance of an annotation, when its type is drawn by
 /// MuCraft; the rectangle may grow to fit what is drawn.
 fn synthesize(d: &mut Dict) -> Option<Object> {

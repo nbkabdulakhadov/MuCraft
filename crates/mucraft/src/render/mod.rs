@@ -79,7 +79,7 @@ pub fn run_page(page: &Page, dev: &mut dyn Device, ctm: Matrix, annotations: boo
 
 fn run_annotations(page: &Page, dev: &mut dyn Device, ctm: Matrix, oc: Arc<OcConfig>) {
     let doc = &page.doc;
-    for a in page.annotations() {
+    for mut a in page.annotations() {
         let flags = doc.dict_get_int(&a, b"F").unwrap_or(0);
         if flags & (2 | 32) != 0 {
             continue;
@@ -93,8 +93,14 @@ fn run_annotations(page: &Page, dev: &mut dyn Device, ctm: Matrix, oc: Arc<OcCon
             }
         }
         let ap = doc.dict_get(&a, b"AP");
-        let Some(apd) = ap.as_dict() else { continue };
-        let n = apd.get(b"N").cloned().unwrap_or(Object::Null);
+        let n = match ap.as_dict() {
+            Some(apd) => apd.get(b"N").cloned().unwrap_or(Object::Null),
+            None => {
+                let Some((d, ap)) = crate::pdf::acrobat::appearance(doc, &a) else { continue };
+                a = Arc::new(d);
+                ap
+            }
+        };
         let mut nref = n.as_ref();
         let mut nobj = doc.resolve(&n);
         if nobj.as_stream().is_none() {
