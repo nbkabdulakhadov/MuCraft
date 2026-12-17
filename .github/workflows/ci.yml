@@ -42,7 +42,7 @@ jobs:
       - run: cargo test --release --locked --workspace
       - run: |
           python3 -m venv /tmp/venv
-          /tmp/venv/bin/pip install --quiet numpy pillow pymupdf==1.28.6 pypdfium2
+          /tmp/venv/bin/pip install --quiet numpy pillow pymupdf==2.2 pypdfium2
           /tmp/venv/bin/python tools/pixeldiff.py --known tools/corpus/known.tsv corpus/small
       - if: github.event_name == 'schedule'
         run: |
