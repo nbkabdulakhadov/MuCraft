@@ -32,6 +32,8 @@ struct GState {
     fill_alpha: f32,
     stroke_alpha: f32,
     blend: BlendMode,
+    /// The innermost group is a knockout group.
+    knockout: bool,
     font: Option<Arc<PdfFont>>,
     size: f32,
     tc: f32,
@@ -64,6 +66,7 @@ impl GState {
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
             blend: BlendMode::Normal,
+            knockout: false,
             font: None,
             size: 0.0,
             tc: 0.0,
@@ -627,10 +630,11 @@ impl<'a> Interp<'a> {
         // The cells are one group, painted with the opacity and the blend mode
         // of the object the pattern paints.
         let alpha = if stroke { self.gs.stroke_alpha } else { self.gs.fill_alpha };
-        let group = (alpha < 1.0 || self.gs.blend != BlendMode::Normal) && self.dev.wants_graphics();
+        let group = (alpha < 1.0 || self.gs.blend != BlendMode::Normal || self.gs.knockout) && self.dev.wants_graphics();
         self.save();
         if group {
             self.dev.begin_group(area, true, false, self.gs.blend, alpha);
+            self.gs.knockout = false;
             self.gs.fill_alpha = 1.0;
             self.gs.stroke_alpha = 1.0;
             self.gs.blend = BlendMode::Normal;
@@ -1164,10 +1168,11 @@ impl<'a> Interp<'a> {
         let group = self.doc.dict_get(d, b"Group");
         let is_group = group.as_dict().map(|g| self.doc.dict_get(g, b"S").is_name(b"Transparency")).unwrap_or(false);
         // A group changes the result when it has opacity or a blend mode, is
-        // a knockout group, or isolates blend modes used inside it.
+        // a knockout group or one element of such a group, or isolates blend
+        // modes used inside it.
         let (g_isolated, g_knockout) = group.as_dict().map(|g| (self.doc.dict_get(g, b"I").as_bool().unwrap_or(false), self.doc.dict_get(g, b"K").as_bool().unwrap_or(false))).unwrap_or((false, false));
         let need_group = is_group
-            && (self.gs.fill_alpha < 1.0 || self.gs.blend != BlendMode::Normal || g_knockout || (g_isolated && res.as_ref().is_some_and(|r| uses_blend_modes(self.doc, r))))
+            && (self.gs.fill_alpha < 1.0 || self.gs.blend != BlendMode::Normal || g_knockout || self.gs.knockout || (g_isolated && res.as_ref().is_some_and(|r| uses_blend_modes(self.doc, r))))
             && self.dev.wants_graphics();
         if need_group {
             let g = group.as_dict().unwrap();
@@ -1175,6 +1180,7 @@ impl<'a> Interp<'a> {
             let knockout = self.doc.dict_get(g, b"K").as_bool().unwrap_or(false);
             let area = bbox.map(|b| ctm.transform_rect(&b)).unwrap_or(Rect::INFINITE).intersect(&self.dev.clip_bounds());
             self.dev.begin_group(area, isolated, knockout, self.gs.blend, self.gs.fill_alpha);
+            self.gs.knockout = knockout;
             self.gs.fill_alpha = 1.0;
             self.gs.stroke_alpha = 1.0;
             self.gs.blend = BlendMode::Normal;
