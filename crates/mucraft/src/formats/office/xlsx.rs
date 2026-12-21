@@ -21,7 +21,7 @@ use crate::geom::{Matrix, Rect};
 use crate::raster::path::Path;
 use crate::render::cache::DocCaches;
 use crate::render::device::Device;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -934,26 +934,13 @@ impl SheetContext<'_> {
         }
         let k = setup.scale;
         let side = if setup.headings { (self.digit_px * PX * 5.0, usual_h) } else { (0.0, 0.0) };
-        let mut pages = Vec::new();
+        let mut parts = Vec::new();
         for a in areas {
             let cols = cut(&xs, a[1]..a[3] + 1, &title_cols, room.0 / k - side.0, &col_breaks);
             let rows = cut(&ys, a[0]..a[2] + 1, &title_rows, room.1 / k - side.1, &row_breaks);
-            let spec = |r: &Range<u32>, c: &Range<u32>| PageSpec {
-                sheet: 0,
-                rows: r.clone(),
-                cols: c.clone(),
-                title_rows: if r.start >= title_rows.end { title_rows.clone() } else { 0..0 },
-                title_cols: if c.start >= title_cols.end { title_cols.clone() } else { 0..0 },
-                number: 1,
-                first: false,
-                whole: None,
-            };
-            if ps.and_then(|p| p.attr("pageOrder")) == Some("overThenDown") {
-                pages.extend(rows.iter().flat_map(|r| cols.iter().map(move |c| (r, c))).map(|(r, c)| spec(r, c)));
-            } else {
-                pages.extend(cols.iter().flat_map(|c| rows.iter().map(move |r| (r, c))).map(|(r, c)| spec(r, c)));
-            }
+            parts.push((rows, cols));
         }
+        let over = ps.and_then(|p| p.attr("pageOrder")) == Some("overThenDown");
         let links = ws
             .child("hyperlinks")
             .into_iter()
@@ -970,9 +957,27 @@ impl SheetContext<'_> {
             })
             .collect();
         let s = Sheet { name: name.into(), xs, ys, rows, col_styles, merges: merged, changes, drawings, links, setup, zeros: ws.at(&["sheetViews", "sheetView"]).and_then(|v| v.flag("showZeros")) != Some(false) };
-        // Pages with nothing on them are not printed.
-        if area.is_none() {
-            pages.retain(|p| s.has_content(p, self.styles));
+        let mut pages = Vec::new();
+        for (rows, cols) in parts {
+            let spec = |r: &Range<u32>, c: &Range<u32>| PageSpec {
+                sheet: 0,
+                rows: r.clone(),
+                cols: c.clone(),
+                title_rows: if r.start >= title_rows.end { title_rows.clone() } else { 0..0 },
+                title_cols: if c.start >= title_cols.end { title_cols.clone() } else { 0..0 },
+                number: 1,
+                first: false,
+                whole: None,
+            };
+            // Pages with nothing on them are not printed.
+            let mut at: Vec<(usize, usize)> = match area {
+                None => s.printed(&rows, &cols, self.styles).into_iter().collect(),
+                Some(_) => (0..rows.len()).flat_map(|r| (0..cols.len()).map(move |c| (r, c))).take(MOST_PAGES).collect(),
+            };
+            if !over {
+                at.sort_by_key(|p| (p.1, p.0));
+            }
+            pages.extend(at.iter().map(|&(r, c)| spec(&rows[r], &cols[c])));
         }
         Some((s, pages))
     }
@@ -1549,21 +1554,50 @@ fn pieces(c: &CellData, s: &Style, text: &str, face: Option<&Arc<CharStyle>>) ->
 
 // --- drawing -----------------------------------------------------------------
 
+/// Nobody prints more pages of a sheet, but damaged files ask for it.
+const MOST_PAGES: usize = 200_000;
+
 impl Sheet {
-    fn has_content(&self, p: &PageSpec, styles: &[Style]) -> bool {
-        let from = self.rows.partition_point(|r| r.index < p.rows.start);
-        let cells = self.rows[from..].iter().take_while(|r| r.index < p.rows.end).flat_map(|r| &r.cells).filter(|c| p.cols.contains(&c.col));
-        for c in cells {
-            let s = styles.get(c.style as usize);
-            if c.value != Value::Empty || s.is_some_and(|s| s.fill.is_some() || s.borders.iter().any(|b| b.is_some())) {
-                return true;
+    /// The pages, by the numbers of their rows and columns, that have
+    /// anything on them.
+    fn printed(&self, rows: &[Range<u32>], cols: &[Range<u32>], styles: &[Style]) -> BTreeSet<(usize, usize)> {
+        let find = |v: &[Range<u32>], i: u32| {
+            let n = v.partition_point(|r| r.end <= i);
+            v.get(n).filter(|r| r.contains(&i)).map(|_| n)
+        };
+        let mut out = BTreeSet::new();
+        for r in &self.rows {
+            let Some(y) = find(rows, r.index) else { continue };
+            for c in &r.cells {
+                let shown = c.value != Value::Empty || styles.get(c.style as usize).is_some_and(|s| s.fill.is_some() || s.borders.iter().any(|b| b.is_some()));
+                if let Some(x) = find(cols, c.col).filter(|_| shown) {
+                    out.insert((y, x));
+                }
+                // Long text goes on over the next pages.
+                if let Value::Text(t) = &c.value {
+                    let (from, long) = (self.xs.at(c.col), t.chars().count() as f32 * 3.0);
+                    let next = cols.partition_point(|p| p.start <= c.col);
+                    out.extend(cols[next..].iter().take_while(|p| self.xs.at(p.start) - from < long).enumerate().map(|(i, _)| (y, next + i)));
+                }
             }
         }
-        let area = Rect::new(self.xs.at(p.cols.start), self.ys.at(p.rows.start), self.xs.at(p.cols.end), self.ys.at(p.rows.end));
-        self.drawings.iter().any(|d| !d.0.intersect(&area).is_empty())
-            || !self.changes.is_empty() && p.rows.clone().any(|r| p.cols.clone().any(|c| self.changes.get(&(r, c)).is_some_and(|v| v.fill.is_some() || v.borders.iter().any(|b| b.is_some()))))
-            // Long text from the page before.
-            || self.rows[from..].iter().take_while(|r| r.index < p.rows.end).any(|r| r.cells.iter().any(|c| c.col < p.cols.start && matches!(&c.value, Value::Text(t) if t.chars().count() as f32 * 3.0 > self.xs.at(p.cols.start) - self.xs.at(c.col))))
+        for ((r, c), v) in self.changes.iter() {
+            if v.fill.is_some() || v.borders.iter().any(|b| b.is_some()) {
+                out.extend(find(rows, *r).zip(find(cols, *c)));
+            }
+        }
+        let meets = |v: &[Range<u32>], e: &Edges, a: f32, b: f32| {
+            let from = v.partition_point(|r| e.at(r.end) <= a);
+            from..v.partition_point(|r| e.at(r.start) < b).max(from)
+        };
+        for d in &self.drawings {
+            let (ys, xs) = (meets(rows, &self.ys, d.0.y0, d.0.y1), meets(cols, &self.xs, d.0.x0, d.0.x1));
+            out.extend(ys.flat_map(|y| xs.clone().map(move |x| (y, x))).take(MOST_PAGES));
+        }
+        while out.len() > MOST_PAGES {
+            out.pop_last();
+        }
+        out
     }
 
     fn merge_at(&self, r: u32, c: u32) -> Option<&[u32; 4]> {

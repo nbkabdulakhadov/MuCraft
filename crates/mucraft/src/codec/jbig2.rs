@@ -5,6 +5,7 @@
 //! halftone regions, custom Huffman tables, striped pages.
 
 use super::jpx::mq::{Cx, Mq};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -47,11 +48,35 @@ struct Bitmap {
     data: Vec<u8>,
 }
 
+thread_local! {
+    /// What is left of the time that an image may take, in nanoseconds or
+    /// so: a few bytes can ask for hours.
+    static LEFT: Cell<u64> = const { Cell::new(u64::MAX) };
+}
+
+fn allow(data: usize) {
+    LEFT.set(700_000_000 + (data as u64).min(20_000) * 500_000);
+}
+
+fn spend(time: u64) -> R<()> {
+    match LEFT.get().checked_sub(time) {
+        Some(l) => {
+            LEFT.set(l);
+            Ok(())
+        }
+        None => err("too much work for so little data"),
+    }
+}
+
+/// Pixels that may still be decoded when the data has been read.
+const BEYOND: u64 = 1 << 21;
+
 impl Bitmap {
     fn new(w: u32, h: u32) -> R<Bitmap> {
         if w as u64 * h as u64 > MAX_PIXELS {
             return err("bitmap too large");
         }
+        spend(40 + w as u64 * h as u64 / 16)?;
         let stride = (w as usize).div_ceil(8);
         Ok(Bitmap { w, h, stride, data: vec![0; stride * h as usize] })
     }
@@ -82,30 +107,39 @@ impl Bitmap {
         self.data.fill(if v != 0 { 0xFF } else { 0 });
     }
 
+    /// Eight pixels of a row from `x` on; those outside are 0.
+    #[inline]
+    fn eight(row: &[u8], x: i32) -> u8 {
+        let (i, k) = (x >> 3, x & 7);
+        let at = |i: i32| usize::try_from(i).ok().and_then(|i| row.get(i)).copied().unwrap_or(0) as u16;
+        ((at(i) << 8 | at(i + 1)) >> (8 - k)) as u8
+    }
+
     /// Composes `src` onto self at (x, y) with operator op (0 OR, 1 AND, 2 XOR, 3 XNOR, 4 REPLACE).
     fn compose(&mut self, src: &Bitmap, x: i32, y: i32, op: u8) {
-        for sy in 0..src.h as i32 {
-            let dy = y + sy;
-            if dy < 0 || dy >= self.h as i32 {
-                continue;
-            }
-            for sx in 0..src.w as i32 {
-                let dx = x + sx;
-                if dx < 0 || dx >= self.w as i32 {
-                    continue;
-                }
-                let s = src.get(sx, sy);
-                let d = self.get(dx, dy);
+        let (x0, x1) = (x.max(0), x.saturating_add(src.w as i32).min(self.w as i32));
+        let (y0, y1) = (y.max(0), y.saturating_add(src.h as i32).min(self.h as i32));
+        if x0 >= x1 {
+            return;
+        }
+        for dy in y0..y1 {
+            let from = &src.data[(dy - y) as usize * src.stride..][..src.stride];
+            let to = &mut self.data[dy as usize * self.stride..][..self.stride];
+            for i in x0 >> 3..=(x1 - 1) >> 3 {
+                // The pixels of this byte that are in the area.
+                let left = 0xFFu8 >> (x0 - i * 8).clamp(0, 7);
+                let right = 0xFFu8 << (i * 8 + 8 - x1).clamp(0, 7);
+                let mask = left & right;
+                let s = Self::eight(from, i * 8 - x);
+                let d = &mut to[i as usize];
                 let v = match op {
-                    0 => d | s,
-                    1 => d & s,
-                    2 => d ^ s,
-                    3 => !(d ^ s) & 1,
+                    0 => *d | s,
+                    1 => *d & s,
+                    2 => *d ^ s,
+                    3 => !(*d ^ s),
                     _ => s,
                 };
-                if v != d {
-                    self.set(dx as u32, dy as u32, v);
-                }
+                *d = *d & !mask | v & mask;
             }
         }
     }
@@ -201,23 +235,93 @@ struct GenericParams<'a> {
     skip: Option<&'a Bitmap>,
 }
 
+/// One row of a generic region in template T. PLAIN: the adaptive pixels are
+/// where they are by default.
+fn generic_row<const T: u8, const PLAIN: bool>(bm: &mut Bitmap, mq: &mut Mq<'_>, cx: &mut [Cx], p: &GenericParams<'_>, y: i32) {
+    let w = bm.w as i32;
+    let pixel = |bm: &Bitmap, x: i32, y: i32| bm.get(x, y);
+    // The rows above up to 2 and 3 pixels ahead, and this one up to here:
+    // the pixel furthest ahead is the lowest bit.
+    let mut above2 = pixel(bm, 0, y - 2) << 2 | pixel(bm, 1, y - 2) << 1 | pixel(bm, 2, y - 2);
+    let mut above = pixel(bm, 0, y - 1) << 3 | pixel(bm, 1, y - 1) << 2 | pixel(bm, 2, y - 1) << 1 | pixel(bm, 3, y - 1);
+    let mut here = 0u32;
+    let stride = bm.stride;
+    let start = y as usize * stride;
+    let (done, now) = bm.data.split_at_mut(start);
+    let row = |k: usize| start.checked_sub(k * stride).map_or(&[][..], |a| &done[a..a + stride]);
+    let (row1, row2) = (row(1), row(2));
+    let bit = |r: &[u8], x: i32| if x < w { (r.get(x as usize >> 3).copied().unwrap_or(0) >> (7 - (x & 7)) & 1) as u32 } else { 0 };
+    for x in 0..w {
+        let mut v = 0;
+        if p.skip.is_none_or(|s| s.get(x, y) == 0) {
+            let at = |i: usize| {
+                if PLAIN {
+                    return match (T, i) {
+                        (0 | 1, 0) => above & 1,
+                        (0, 1) => above >> 6 & 1,
+                        (0, 2) => above2 & 1,
+                        (0, _) => above2 >> 4 & 1,
+                        _ => above >> 1 & 1,
+                    };
+                }
+                let (ax, ay) = (x + p.at[i].0 as i32, y + p.at[i].1 as i32);
+                if ax < 0 || ax >= w || ay < 0 || ay > y {
+                    0
+                } else if ay == y {
+                    // Of this row only what is before.
+                    if ax < x { (now[ax as usize >> 3] >> (7 - (ax & 7)) & 1) as u32 } else { 0 }
+                } else {
+                    (done[ay as usize * stride + (ax as usize >> 3)] >> (7 - (ax & 7)) & 1) as u32
+                }
+            };
+            let ctx = match T {
+                0 => at(3) << 15 | (above2 >> 1 & 7) << 12 | at(2) << 11 | at(1) << 10 | (above >> 1 & 31) << 5 | at(0) << 4 | here & 15,
+                1 => (above2 & 15) << 9 | (above >> 1 & 31) << 4 | at(0) << 3 | here & 7,
+                2 => (above2 >> 1 & 7) << 7 | (above >> 2 & 15) << 3 | at(0) << 2 | here & 3,
+                _ => (above >> 2 & 31) << 5 | at(0) << 4 | here & 15,
+            };
+            v = mq.decode(&mut cx[ctx as usize]);
+            now[x as usize >> 3] |= (v as u8) << (7 - (x & 7));
+        }
+        above2 = above2 << 1 | bit(row2, x + 3);
+        above = above << 1 | bit(row1, x + 4);
+        here = here << 1 | v;
+    }
+}
+
 fn decode_generic_arith(mq: &mut Mq<'_>, cx: &mut [Cx], p: &GenericParams<'_>) -> R<Bitmap> {
     let mut bm = Bitmap::new(p.w, p.h)?;
-    let w = p.w as i32;
     let sltp_ctx: usize = match p.template {
         0 => 0x9B25,
         1 => 0x0795,
         2 => 0x00E5,
         _ => 0x0195,
     };
-    let default_at = match p.template {
-        0 => p.at == [(3, -1), (-3, -1), (2, -2), (-2, -2)],
-        1 => p.at[0] == (3, -1),
-        2 => p.at[0] == (2, -1),
-        _ => p.at[0] == (2, -1),
+    let at: &[(i8, i8)] = match p.template {
+        0 => &[(3, -1), (-3, -1), (2, -2), (-2, -2)],
+        1 => &[(3, -1)],
+        _ => &[(2, -1)],
+    };
+    let plain = p.at[..at.len()] == *at;
+    let rows = match (p.template, plain) {
+        (0, true) => generic_row::<0, true>,
+        (0, _) => generic_row::<0, false>,
+        (1, true) => generic_row::<1, true>,
+        (1, _) => generic_row::<1, false>,
+        (2, true) => generic_row::<2, true>,
+        (2, _) => generic_row::<2, false>,
+        (_, true) => generic_row::<3, true>,
+        _ => generic_row::<3, false>,
     };
     let mut ltp = 0u32;
+    let mut beyond = 0;
     for y in 0..p.h as i32 {
+        if mq.spent() {
+            beyond += p.w as u64;
+            if beyond > BEYOND {
+                break;
+            }
+        }
         if p.tpgdon {
             ltp ^= mq.decode(&mut cx[sltp_ctx]);
             if ltp == 1 {
@@ -229,94 +333,8 @@ fn decode_generic_arith(mq: &mut Mq<'_>, cx: &mut [Cx], p: &GenericParams<'_>) -
                 continue;
             }
         }
-        if p.template == 0 && default_at && p.skip.is_none() {
-            // Fast path with sliding windows.
-            let mut r2 = (bm.get(0, y - 2) << 2) | (bm.get(1, y - 2) << 1) | bm.get(2, y - 2);
-            let mut r1 = (bm.get(0, y - 1) << 3) | (bm.get(1, y - 1) << 2) | (bm.get(2, y - 1) << 1) | bm.get(3, y - 1);
-            let mut r0 = 0u32;
-            for x in 0..w {
-                let ctx = ((r2 & 0x1F) << 11) | ((r1 & 0x7F) << 4) | (r0 & 0xF);
-                let v = mq.decode(&mut cx[ctx as usize]);
-                if v != 0 {
-                    bm.set(x as u32, y as u32, 1);
-                }
-                r2 = (r2 << 1) | bm.get(x + 3, y - 2);
-                r1 = (r1 << 1) | bm.get(x + 4, y - 1);
-                r0 = (r0 << 1) | v;
-            }
-            continue;
-        }
-        for x in 0..w {
-            if let Some(sk) = p.skip {
-                if sk.get(x, y) != 0 {
-                    continue;
-                }
-            }
-            let g = |dx: i32, dy: i32| bm.get(x + dx, y + dy);
-            let at = |i: usize| bm.get(x + p.at[i].0 as i32, y + p.at[i].1 as i32);
-            let ctx = match p.template {
-                0 => {
-                    (at(3) << 15)
-                        | (g(-1, -2) << 14)
-                        | (g(0, -2) << 13)
-                        | (g(1, -2) << 12)
-                        | (at(2) << 11)
-                        | (at(1) << 10)
-                        | (g(-2, -1) << 9)
-                        | (g(-1, -1) << 8)
-                        | (g(0, -1) << 7)
-                        | (g(1, -1) << 6)
-                        | (g(2, -1) << 5)
-                        | (at(0) << 4)
-                        | (g(-4, 0) << 3)
-                        | (g(-3, 0) << 2)
-                        | (g(-2, 0) << 1)
-                        | g(-1, 0)
-                }
-                1 => {
-                    (g(-1, -2) << 12)
-                        | (g(0, -2) << 11)
-                        | (g(1, -2) << 10)
-                        | (g(2, -2) << 9)
-                        | (g(-2, -1) << 8)
-                        | (g(-1, -1) << 7)
-                        | (g(0, -1) << 6)
-                        | (g(1, -1) << 5)
-                        | (g(2, -1) << 4)
-                        | (at(0) << 3)
-                        | (g(-3, 0) << 2)
-                        | (g(-2, 0) << 1)
-                        | g(-1, 0)
-                }
-                2 => {
-                    (g(-1, -2) << 9)
-                        | (g(0, -2) << 8)
-                        | (g(1, -2) << 7)
-                        | (g(-2, -1) << 6)
-                        | (g(-1, -1) << 5)
-                        | (g(0, -1) << 4)
-                        | (g(1, -1) << 3)
-                        | (at(0) << 2)
-                        | (g(-2, 0) << 1)
-                        | g(-1, 0)
-                }
-                _ => {
-                    (g(-3, -1) << 9)
-                        | (g(-2, -1) << 8)
-                        | (g(-1, -1) << 7)
-                        | (g(0, -1) << 6)
-                        | (g(1, -1) << 5)
-                        | (at(0) << 4)
-                        | (g(-4, 0) << 3)
-                        | (g(-3, 0) << 2)
-                        | (g(-2, 0) << 1)
-                        | g(-1, 0)
-                }
-            };
-            if mq.decode(&mut cx[ctx as usize]) != 0 {
-                bm.set(x as u32, y as u32, 1);
-            }
-        }
+        spend(p.w as u64 * 8)?;
+        rows(&mut bm, mq, cx, p, y);
     }
     Ok(bm)
 }
@@ -366,7 +384,15 @@ fn decode_refine(mq: &mut Mq<'_>, cx: &mut [Cx], p: &RefineParams<'_>) -> R<Bitm
     let r = p.reference;
     let mut ltp = 0u32;
     let sltp_ctx = if p.template == 0 { 0x0020 } else { 0x0008 };
+    let mut beyond = 0;
     for y in 0..p.h as i32 {
+        if mq.spent() {
+            beyond += p.w as u64;
+            if beyond > BEYOND {
+                break;
+            }
+        }
+        spend(p.w as u64 * 30)?;
         if p.tpgron {
             ltp ^= mq.decode(&mut cx[sltp_ctx]);
         }
@@ -854,6 +880,7 @@ fn decode_text_region(src: &mut Src<'_, '_>, p: &TextParams<'_>) -> R<Bitmap> {
         if guard > 10_000_000 {
             break;
         }
+        spend(100)?;
         let dt = match src {
             Src::Arith(mq, cx) => cx.iadt.decode(mq).ok_or_else(bad)?,
             Src::Huff(br, _) => hval(&p.tdt, br).ok_or_else(bad)?.ok_or_else(bad)?,
@@ -980,6 +1007,7 @@ fn decode_text_region(src: &mut Src<'_, '_>, p: &TextParams<'_>) -> R<Bitmap> {
                     _ => (t - wi + 1, s - hi + 1),
                 }
             };
+            spend(100 + ib.data.len() as u64 * 2)?;
             bm.compose(ib, x, y, p.op);
             if !p.transposed && (corner == 0 || corner == 1) {
                 curs += wi - 1;
@@ -1098,6 +1126,7 @@ impl State {
                         )?
                     } else {
                         let n = iaai.decode(&mut mq).unwrap_or(1);
+                        spend(in_syms.len() as u64 + new_syms.len() as u64)?;
                         let mut all: Vec<&Bitmap> = in_syms.clone();
                         all.extend(new_syms.iter());
                         if n == 1 {
@@ -1188,6 +1217,7 @@ impl State {
                     }
                     if refagg {
                         let n = tagg.decode(&mut br).ok_or_else(bad)?.ok_or_else(bad)?;
+                        spend(in_syms.len() as u64 + new_syms.len() as u64)?;
                         let mut all: Vec<&Bitmap> = in_syms.clone();
                         all.extend(new_syms.iter());
                         let bm = if n == 1 {
@@ -1278,13 +1308,7 @@ impl State {
                 let mut x0 = 0;
                 for w in widths {
                     let mut s = Bitmap::new(w, hcheight as u32)?;
-                    for y in 0..hcheight {
-                        for x in 0..w as i32 {
-                            if coll.get(x0 + x, y) != 0 {
-                                s.set(x as u32, y as u32, 1);
-                            }
-                        }
-                    }
+                    s.compose(&coll, -x0, 0, 4);
                     x0 += w as i32;
                     new_syms.push(s);
                 }
@@ -1536,13 +1560,7 @@ impl State {
         let mut pats = Vec::with_capacity(graymax as usize + 1);
         for g in 0..=graymax {
             let mut b = Bitmap::new(pw, ph)?;
-            for y in 0..ph {
-                for x in 0..pw {
-                    if coll.get((g * pw + x) as i32, y as i32) != 0 {
-                        b.set(x, y, 1);
-                    }
-                }
-            }
+            b.compose(&coll, -((g * pw) as i32), 0, 4);
             pats.push(b);
         }
         self.patterns.insert(seg.number, Arc::new(pats));
@@ -1632,6 +1650,7 @@ impl State {
                 }
                 let v = v.min(pats.len() - 1);
                 let (x, y) = place(ng, mg);
+                spend(20 + pats[v].data.len() as u64 * 2)?;
                 bm.compose(&pats[v], x, y, op);
             }
         }
@@ -1749,6 +1768,7 @@ fn finish(st: State) -> R<Jbig2Bitmap> {
 
 /// PDF JBIG2Decode: embedded page data plus optional /JBIG2Globals.
 pub fn decode_embedded(data: &[u8], globals: Option<&[u8]>) -> Result<Jbig2Bitmap, Jbig2Error> {
+    allow(data.len() + globals.map_or(0, |g| g.len()));
     let mut st = State::default();
     if let Some(g) = globals {
         let gsegs = parse_segments(g, true);
@@ -1765,6 +1785,7 @@ pub fn decode_file(data: &[u8]) -> Result<Jbig2Bitmap, Jbig2Error> {
     if data.len() < 9 || data[..8] != ID {
         return err("not a JBIG2 file");
     }
+    allow(data.len());
     let flags = data[8];
     let sequential = flags & 1 != 0;
     let p = if flags & 2 == 0 { 13 } else { 9 };

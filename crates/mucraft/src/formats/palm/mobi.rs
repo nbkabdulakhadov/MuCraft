@@ -50,7 +50,7 @@ impl<'a> Head<'a> {
         let mut p = 12;
         for _ in 0..u32_at(d, 8) {
             let n = u32_at(d, p + 4);
-            if u32_at(d, p) == kind {
+            if u32_at(d, p) == kind || p >= d.len() {
                 return d.get(p + 8..p + n.max(8));
             }
             p += n.max(8);

@@ -143,8 +143,16 @@ impl Digest {
         }
     }
 
+    /// Of a long table more may be meant than looking would tell.
     fn add_coverage(&mut self, d: &[u8]) {
-        for i in 0..u16_at(d, 2) {
+        let n = u16_at(d, 2);
+        if n > 8192 {
+            *self = Digest(u64::MAX, u64::MAX);
+        }
+        for i in 0..n {
+            if self.0 & self.1 == u64::MAX {
+                break;
+            }
             match u16_at(d, 0) {
                 1 => self.add(u16_at(d, 4 + 2 * i), u16_at(d, 4 + 2 * i)),
                 _ => self.add(u16_at(d, 4 + 6 * i), u16_at(d, 6 + 6 * i)),
@@ -237,9 +245,9 @@ impl<'a> Tables<'a> {
         let feature = |i: usize| -> Option<([u8; 4], Vec<u16>)> {
             let r = f.get(2 + 6 * i..8 + 6 * i).filter(|_| i < u16_at(f, 0))?;
             let t = from(f, u16_at(r, 4));
-            Some((r[..4].try_into().unwrap(), (0..u16_at(t, 2)).map(|k| u16_at(t, 4 + 2 * k) as u16).collect()))
+            Some((r[..4].try_into().unwrap(), (0..u16_at(t, 2).min(t.len() / 2).min(4096)).map(|k| u16_at(t, 4 + 2 * k) as u16).collect()))
         };
-        let mut v: Vec<_> = (0..u16_at(sys, 4)).filter_map(|i| feature(u16_at(sys, 6 + 2 * i))).collect();
+        let mut v: Vec<_> = (0..u16_at(sys, 4).min(sys.len() / 2).min(1024)).filter_map(|i| feature(u16_at(sys, 6 + 2 * i))).collect();
         // One that is always on.
         if u16_at(sys, 2) != 0xFFFF {
             v.extend(feature(u16_at(sys, 2)).map(|f| (*b"rlig", f.1)));
@@ -268,13 +276,18 @@ impl<'a> Tables<'a> {
     /// Runs lookups over glyphs, one after the other.
     pub fn apply(&self, pos: bool, uses: &[Use], g: &mut Vec<Glyph>, rtl: bool) {
         let table = if pos { self.gpos } else { self.gsub };
+        // Subtables that may be tried on this text: far more than fonts need.
+        let mut tries = (1 << 22) + g.len() * 4096;
         for u in uses {
+            if tries == 0 {
+                return;
+            }
             let all = g.iter().fold(Digest::default(), |d, g| d.join(Digest::of(g.gid)));
             if !u.digest.may_have(all) {
                 continue;
             }
             let Some(l) = Lookup::find(table, pos, u.lookup) else { continue };
-            let mut r = Run { t: *self, table, pos, g, rtl, mask: u.mask, value: u.value, syllables: u.syllables, joiners: u.joiners, depth: 0, budget: 0 };
+            let mut r = Run { t: *self, table, pos, g, rtl, mask: u.mask, value: u.value, syllables: u.syllables, joiners: u.joiners, depth: 0, budget: 0, tries: &mut tries };
             r.budget = 64 * r.g.len() + 1024;
             if l.kind == 8 && !pos {
                 for i in (0..r.g.len()).rev() {
@@ -402,7 +415,8 @@ impl<'a> Lookup<'a> {
     }
 
     fn subs(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
-        (0..u16_at(self.d, 4)).map(|k| {
+        // As many as there is room for, and as any font has.
+        (0..u16_at(self.d, 4).min(self.d.len() / 2).min(4096)).map(|k| {
             let s = from(self.d, u16_at(self.d, 6 + 2 * k));
             if u16_at(self.d, 0) == self.extension { from(s, u32_at(s, 4)) } else { s }
         })
@@ -421,6 +435,7 @@ struct Run<'a, 'g> {
     joiners: bool,
     depth: u32,
     budget: usize,
+    tries: &'g mut usize,
 }
 
 type Matched = Vec<usize>;
@@ -478,6 +493,7 @@ impl<'a> Run<'a, '_> {
     fn at(&mut self, l: &Lookup<'a>, i: usize) -> Option<usize> {
         let gid = self.g[i].gid;
         for s in l.subs() {
+            *self.tries = self.tries.checked_sub(1)?;
             let found = if self.pos { self.position(l, s, i, gid) } else { self.substitute(l, s, i, gid) };
             if found.is_some() {
                 return found;

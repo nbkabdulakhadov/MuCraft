@@ -105,6 +105,12 @@ impl<'a> Mq<'a> {
         m
     }
 
+    /// Whether all the data has been read; what is decoded from then on is
+    /// made of ones.
+    pub fn spent(&self) -> bool {
+        self.p + 2 >= self.d.len()
+    }
+
     /// Takes the distance to the next renormalisation out of A and C.
     #[inline(always)]
     fn split(&mut self, a: u64, c: u64) {

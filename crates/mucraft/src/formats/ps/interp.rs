@@ -9,6 +9,7 @@ use super::text::Fonts;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Stop {
@@ -83,6 +84,7 @@ pub struct Ps {
     pub fonts: Fonts,
     pub page: super::Paper,
     pub steps: u64,
+    most_steps: u64,
     /// Bytes asked for since the last page or `restore`.
     pub bytes: usize,
     pub depth: u32,
@@ -141,8 +143,9 @@ known! {
     page_size "PageSize", new_error "newerror", error_name "errorname", cff ".CFF", wmode "WMode", esc "EscChar", subs "SubsVector", gray "DeviceGray",
 }
 
-/// Steps for a page, and bytes that it may ask for.
-const MOST_STEPS: u64 = 100_000_000;
+/// Steps that a page may take; the most for programs that end by themselves.
+pub static MOST_STEPS: AtomicU64 = AtomicU64::new(100_000_000);
+/// Bytes that it may ask for.
 const MOST_BYTES: usize = 1 << 30;
 
 impl Ps {
@@ -181,6 +184,7 @@ impl Ps {
             fonts: Fonts::default(),
             page: super::Paper::default(),
             steps: 0,
+            most_steps: MOST_STEPS.load(Relaxed),
             bytes: 0,
             depth: 0,
             packing: false,
@@ -464,7 +468,7 @@ impl Ps {
 
     fn step(&mut self) -> Res {
         self.steps += 1;
-        if self.steps > MOST_STEPS || self.bytes > MOST_BYTES {
+        if self.steps > self.most_steps || self.bytes > MOST_BYTES {
             return Err(Stop::Quit);
         }
         match self.exec.last_mut().unwrap() {

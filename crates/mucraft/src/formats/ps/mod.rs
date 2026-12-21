@@ -8,6 +8,8 @@ mod object;
 mod pdf;
 mod text;
 
+pub use interp::MOST_STEPS;
+
 use crate::error::{Error, Result};
 use crate::pdf::document::Document;
 use graphics::{State, M};
