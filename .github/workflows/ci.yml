@@ -1,15 +1,25 @@
 name: CI
 
+# Started by hand only: minutes are limited, and those on Windows and macOS
+# count several times.
 on:
-  push:
-    branches: [main]
-  pull_request:
-  schedule:
-    - cron: "0 1 * * *"
   workflow_dispatch:
+    inputs:
+      full:
+        description: All 3348 files, not only the 204 small ones
+        type: boolean
+        default: false
+      systems:
+        description: Windows, macOS and ARM too
+        type: boolean
+        default: false
+      fuzz:
+        description: Fuzzing, 15 minutes for each target
+        type: boolean
+        default: false
 
 concurrency:
-  group: ci-${{ github.ref }}-${{ github.event_name }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -22,7 +32,7 @@ env:
 
 jobs:
   # Unit tests, documents of all kinds, and 204 PDF files against MuPDF and
-  # PDFium; at night all 3348 of them.
+  # PDFium; all 3348 of them if asked for.
   test:
     runs-on: ubuntu-latest
     container: ubuntu:26.04
@@ -36,7 +46,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: corpus
-          key: corpus-${{ github.event_name == 'schedule' && 'all' || 'small' }}-${{ hashFiles('tools/corpus/*.txt') }}
+          key: corpus-${{ inputs.full && 'all' || 'small' }}-${{ hashFiles('tools/corpus/*.txt') }}
       - run: python3 tools/corpus.py fetch small formats
       - run: cargo build --release --locked
       - run: cargo test --release --locked --workspace
@@ -44,7 +54,7 @@ jobs:
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install --quiet numpy pillow pymupdf==2.2 pypdfium2
           /tmp/venv/bin/python tools/pixeldiff.py --known tools/corpus/known.tsv corpus/small
-      - if: github.event_name == 'schedule'
+      - if: inputs.full
         run: |
           python3 tools/corpus.py fetch
           /tmp/venv/bin/python tools/pixeldiff.py --known tools/corpus/known.tsv corpus/pdfjs corpus/pdfium corpus/pdfium-tests corpus/govdocs corpus/commoncrawl
@@ -60,6 +70,7 @@ jobs:
   # The library has no other dependency than std: it is to build and work
   # everywhere that has.
   systems:
+    if: inputs.systems
     strategy:
       fail-fast: false
       matrix:
@@ -74,7 +85,7 @@ jobs:
       - run: cargo test --release --locked --workspace --lib
 
   fuzz:
-    if: github.event_name == 'schedule'
+    if: inputs.fuzz
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
