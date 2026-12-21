@@ -33,6 +33,11 @@ mucraft split -n 5 -o parts/ in.pdf          # a file for every 5 pages; -e for 
 mucraft insert --source b.pdf --at 1 a.pdf out.pdf   # pages of b.pdf after page 1; --source-pages 2-3
 mucraft rotate --angle 90 in.pdf out.pdf 1   # how page 1 is turned; signatures stay
 mucraft crop --auto --padding 10 in.pdf out.pdf      # without the empty edges; --margins 20 or 10,20,30,40; --box left,bottom,width,height
+mucraft stamp-text --text "Page {page} of {pages}" --position bottom --y 20 in.pdf out.pdf '!1'   # on all pages but the first
+mucraft stamp-text --text DRAFT --font-size 60 --rotation 45 --opacity 0.2 --tile --gap 80 in.pdf out.pdf
+mucraft stamp-image --image logo.png --width 90 --position top-right --x -20 --y -20 in.pdf out.pdf
+mucraft stamp-pdf --source seal.pdf --scale 0.3 --x 400 --y 60 in.pdf out.pdf last
+mucraft compose --columns 2 --rows 2 --gap 10 -o sheets.pdf in.pdf   # four pages on each sheet; --paper-size A4
 mucraft pipe -s '[{"op":"merge"},{"op":"select","pages":"1-3"}]' -o out.pdf a.pdf b.pdf   # several operations in turn
 mucraft merge -o all.pdf a.pdf b.pdf 2-5 c.pdf N
 mucraft overlay -o out.pdf in.pdf stamp.pdf # a watermark or letterhead over all pages (-u: under them)

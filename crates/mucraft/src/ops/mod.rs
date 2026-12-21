@@ -6,6 +6,7 @@
 
 mod pages;
 pub mod select;
+mod stamps;
 
 use crate::pdf::document::Document;
 use crate::pdf::edit::Edit;
@@ -28,6 +29,11 @@ impl File {
         File { name: name.into(), data: data.into() }
     }
 
+    /// Whether it is called so, with its folders or without.
+    pub fn is(&self, name: &str) -> bool {
+        self.name == name || self.name.rsplit(['/', '\\']).next() == Some(name)
+    }
+
     /// The name without folders and without what follows its last dot.
     pub fn stem(&self) -> &str {
         let n = self.name.rsplit(['/', '\\']).next().unwrap_or("");
@@ -41,6 +47,8 @@ pub enum Kind {
     Text,
     Number,
     Integer,
+    /// A number of inches, or one with a unit.
+    Length,
     Flag,
     /// A selection of pages, see [`select`].
     Pages,
@@ -95,7 +103,7 @@ const fn need(name: &'static str, kind: Kind, help: &'static str) -> Opt {
 const DROP: Opt = opt("dropSignatures", Kind::Flag, "take the signatures of a signed file away; how they look stays on the page");
 
 /// All operations.
-pub const OPS: &[&[Op]] = &[pages::OPS];
+pub const OPS: &[&[Op]] = &[pages::OPS, stamps::OPS];
 
 pub fn find(name: &str) -> Option<&'static Op> {
     OPS.iter().flat_map(|o| o.iter()).find(|o| o.name == name)
@@ -112,7 +120,7 @@ impl Op {
         let o = self.option(name).ok_or_else(|| self.unknown(name))?;
         let bad = |want: &str| format!("{}: \"{name}\" must be {want}, got \"{value}\"", self.name);
         Ok(match o.kind {
-            Kind::Text | Kind::Pages | Kind::File => Json::from(value),
+            Kind::Text | Kind::Pages | Kind::File | Kind::Length => Json::from(value),
             Kind::Number | Kind::Integer => Json::Num(value.trim().parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| bad("a number"))?),
             Kind::Flag => Json::Bool(match value {
                 "true" | "1" | "" => true,
@@ -137,6 +145,7 @@ impl Op {
                 Kind::Text | Kind::File => (matches!(v, Json::Str(_)), "a string"),
                 Kind::Number => (matches!(v, Json::Num(_)), "a number"),
                 Kind::Integer => (v.as_num().is_some_and(|n| n.fract() == 0.0), "a whole number"),
+                Kind::Length => (matches!(v, Json::Str(_) | Json::Num(_)), "a length"),
                 Kind::Flag => (matches!(v, Json::Bool(_)), "true or false"),
                 Kind::Pages => (matches!(v, Json::Str(_)) || v.as_num().is_some_and(|n| n.fract() == 0.0), "a selection of pages"),
                 Kind::List => (matches!(v, Json::Arr(_)), "a list"),
@@ -239,6 +248,44 @@ impl Task<'_> {
     fn rewritten(&self, e: Edit) -> Res<Vec<File>> {
         Ok(self.same(rewrite(e)?))
     }
+}
+
+/// A length in points: inches without a unit.
+pub fn length(v: &Json) -> Option<f32> {
+    let s = match v {
+        Json::Num(n) => return Some(*n as f32 * 72.0),
+        v => v.as_str()?.trim(),
+    };
+    let at = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
+    let k = match &s[at..] {
+        "" | "in" => 72.0,
+        "pt" => 1.0,
+        "px" => 0.75,
+        "pc" => 12.0,
+        "cm" => 72.0 / 2.54,
+        "mm" => 72.0 / 25.4,
+        _ => return None,
+    };
+    s[..at].trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| (v * k) as f32)
+}
+
+/// The size of paper in points by its name.
+pub fn paper(name: &str) -> Res<(f32, f32)> {
+    let mm = |w: f32, h: f32| (w * 72.0 / 25.4, h * 72.0 / 25.4);
+    Ok(match name.to_ascii_lowercase().as_str() {
+        "a0" => mm(841.0, 1189.0),
+        "a1" => mm(594.0, 841.0),
+        "a2" => mm(420.0, 594.0),
+        "a3" => mm(297.0, 420.0),
+        "a4" => mm(210.0, 297.0),
+        "a5" => mm(148.0, 210.0),
+        "b4" => mm(250.0, 353.0),
+        "b5" => mm(176.0, 250.0),
+        "letter" => (612.0, 792.0),
+        "legal" => (612.0, 1008.0),
+        "tabloid" => (792.0, 1224.0),
+        _ => return Err(format!("there is no paper \"{name}\": A0 to A5, B4, B5, Letter, Legal and Tabloid are known")),
+    })
 }
 
 fn pages_of(v: Option<&Json>, count: usize, name: &str) -> Res<Vec<usize>> {

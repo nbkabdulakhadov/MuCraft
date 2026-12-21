@@ -39,6 +39,7 @@ fn help(op: &Op) -> ! {
         let kind = match o.kind {
             Kind::Text => "TEXT",
             Kind::Number | Kind::Integer => "NUMBER",
+            Kind::Length => "LENGTH",
             Kind::Flag => "",
             Kind::Pages => "PAGES",
             Kind::File => "FILE",

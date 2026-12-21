@@ -105,8 +105,8 @@ Keyin amallar (CLI nomi = stage nomi = route nomi):
 - ☑ Amallar moduli `ops`: Gotenberg 9 stage'lari bilan bir xil nom va parametrlar, tartib qoidalari, `dropSignatures`, `pipe` buyrug'i
 - ☑ `split` (`-r`, `-n`, `-e`; papka yoki ZIP)
 - ☑ `select`, `delete`, `insert`, `rotate`, `crop` (oq chegarani avtomatik kesish); `merge` endi bookmark, forma, teg, qatlam va ilovalarni ham birlashtiradi
-- ◐ `stamp-text` ({page}, {pages}, joy, shrift, burchak, shaffoflik, tile), `stamp-image`, `stamp-pdf`
-- ☐ `compose` (n-up, yorliqlar)
+- ☑ `stamp-text` ({page}, {pages}, joy, shrift, burchak, shaffoflik, tile), `stamp-image`, `stamp-pdf`
+- ☑ `compose` (n-up, yorliqlar)
 - ◐ `set-metadata`, `set-bookmarks`, `attach`, `detach`, `extract-attachments` — hozir faqat JS API orqali; ☐ `clear-metadata`
 - ☐ `encrypt` (AES-256 R6, ruxsatlar) — `clean -E` bilan bitta kod
 - ◐ `optimize` (dpi'gacha kichraytirish, JPEG sifati, grayscale, `--level low|recommended|extreme`)
