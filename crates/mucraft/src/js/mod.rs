@@ -620,6 +620,8 @@ struct Timer {
 pub struct Interp {
     pub global: Rc<Scope>,
     steps: u64,
+    /// After so many a script is ended.
+    pub most_steps: u64,
     /// Output of console.println / app.alert.
     pub output: Vec<String>,
     string_proto: ObjRc,
@@ -678,6 +680,7 @@ impl Interp {
         let mut it = Interp {
             global: Scope::new_func(None),
             steps: 0,
+            most_steps: MAX_STEPS,
             output: Vec::new(),
             string_proto: mk_proto(),
             array_proto: mk_proto(),
@@ -764,7 +767,7 @@ impl Interp {
 
     fn tick(&mut self) -> Result<(), Value> {
         self.steps += 1;
-        if self.steps > MAX_STEPS {
+        if self.steps > self.most_steps {
             return Err(self.make_error("RangeError", "script step limit exceeded"));
         }
         Ok(())

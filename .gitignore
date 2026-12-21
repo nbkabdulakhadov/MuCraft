@@ -11,3 +11,4 @@
 *.ppm
 *.pam
 !/assets/*.png
+__pycache__/

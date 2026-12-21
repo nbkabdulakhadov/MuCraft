@@ -86,8 +86,9 @@ O'lchov mezonni aniqlashtirdi: MuPDF va PDFium bir-biridan o'rtacha 5,2/255 farq
 - ☑ Korpusdagi xatolar: eng yaqin renderer'gacha o'rtacha farq 2,5 dan 0,9/255 ga tushdi (topshiriq mezoni ≤ 1,5), 10 dan ortiq farqli sahifalar 80 dan 51 ga
 - ☑ CJK kodlash jadvallari (Adobe CMap) binary ichida
 - ☑ `draw -F`: svg, html, xhtml, stext, stext.json, cbz, pgm, pbm; `-w`, `-h`, `-R`, `-c`, `-I`; jpg 2-bosqichdagi encoder bilan
-- ☐ `show` (obyekt, xref, stream), `pages`, `trace`, `poster`
-- ◐ `run`: interpretator va PDF API bor; umumiy skript uchun fayl ochish/saqlash API'si kerak
+- ☑ `show` (obyekt, xref, stream, bookmark), `pages`, `trace`, `poster`
+- ☑ `run`: skript hujjat ochadi, o'qiydi, chizadi, o'zgartiradi va saqlaydi
+- ☑ Sahifa tanlash (`clean in out 3,1,1`): tartib, takror; bookmark, forma va sahifa raqamlari saqlanadi
 - ☐ Reflow: EPUB va HTML uchun sahifa o'lchami va shrift kattaligi (hozir EPUB doim 420×595)
 
 Tayyor: korpusda o'rtacha farq ≤ 1,5/255, mutool buyruqlarining barchasiga muqobil bor.
@@ -101,7 +102,7 @@ Avval poydevor:
 Keyin amallar (CLI nomi = stage nomi = route nomi):
 
 - ☐ `split` (`-r`, `-n`, `-e`; papka yoki ZIP)
-- ◐ `select` (sahifa takrorlash, bo'sh sahifa), `delete`, `insert`, `rotate`, `crop` (oq chegarani avtomatik kesish)
+- ◐ `select` (engine tayyor: `pdf/pages.rs`, takror va bo'sh sahifa bilan; buyruq kerak), `delete`, `insert`, `rotate`, `crop` (oq chegarani avtomatik kesish)
 - ◐ `stamp-text` ({page}, {pages}, joy, shrift, burchak, shaffoflik, tile), `stamp-image`, `stamp-pdf`
 - ☐ `compose` (n-up, yorliqlar)
 - ◐ `set-metadata`, `set-bookmarks`, `attach`, `detach`, `extract-attachments` — hozir faqat JS API orqali; ☐ `clear-metadata`

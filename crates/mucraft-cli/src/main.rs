@@ -25,10 +25,10 @@ static ALLOC: alloc::Alloc = alloc::Alloc;
 fn usage() -> ! {
     eprintln!(
         "MuCraft {} — fast MIT-licensed PDF/XPS/EPUB/SVG/CBZ toolkit\n\n\
-usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft draw  [-r DPI] [-o OUT] [-F FORMAT] [-w WIDTH] [-h HEIGHT] [-R DEGREES] [-c gray|mono] [-I] [-z LEVEL]\n                [-A] [-a] [--[no-]overprint] [-T THREADS] [-p PASSWORD] FILE [PAGES]\n                (FORMAT: png, ppm, pgm, pbm, pam, cbz; svg, pdf; txt, html, xhtml, stext, stext.json)\n  \
+usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft show  [-b|-e] FILE [trailer|xref|pages|outline|grep|NUMBER|PATH]...   (objects; -b: only the data of streams, -e: as it is in the file)\n  mucraft pages FILE                 (boxes and rotation of the pages)\n  mucraft run   SCRIPT.js [ARGS]     (JavaScript that opens, draws, changes and saves documents)\n  mucraft draw  [-r DPI] [-o OUT] [-F FORMAT] [-w WIDTH] [-h HEIGHT] [-R DEGREES] [-c gray|mono] [-I] [-z LEVEL]\n                [-A] [-a] [--[no-]overprint] [-T THREADS] [-p PASSWORD] FILE [PAGES]\n                (FORMAT: png, ppm, pgm, pbm, pam, cbz; svg, pdf, trace; txt, html, xhtml, stext, stext.json)\n  \
 mucraft convert [-o OUT.pdf] [-T THREADS] [-p PASSWORD] FILE [PAGES]   (a document of any kind as a PDF file)\n  mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft extract [-o DIR] FILE [PAGES]   (images and fonts)\n  mucraft overlay -o OUT.pdf [-u] [-z] FILE STAMP.pdf [PAGES]   (STAMP over the pages; -u: under them)\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n  \
 mucraft clean [-s] [-O] [-d] [-z] [-L] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -s the smallest file, -O small and quick, -d decompress, -z compress,\n                -L linearize; drops encryption)\n  \
-mucraft merge [-z] [-O] [-L] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft form  FILE                 (list form fields)\n  \
+mucraft merge [-z] [-O] [-L] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft poster [-x 2] [-y 2] [-m OVERLAP] IN OUT [PAGES]   (pages cut into pieces)\n  mucraft form  FILE                 (list form fields)\n  \
 mucraft fill  [-g [-z]] [-p PASSWORD] IN OUT NAME=VALUE ...  (incremental update; -g rewrites the file)\n  mucraft verify [-t CA.pem]... [-T] [-o] FILE   (signatures, time stamps, trust, revocation; -T: no system CAs, -o: online revocation)\n  \
 mucraft sign  -c CERT.p12|CERT.pem [-k KEY.pem] [-P PASS] [-f FIELD | -g PAGE:x0,y0,x1,y1]\n                [-r REASON] [-l LOCATION] [-C CONTACT] [-H sha256|sha384|sha512] [--pss]\n                [--tsa URL] [--certify 1|2|3] [--ltv] IN OUT\n  mucraft timestamp --tsa URL [--ltv] IN OUT   (document time stamp)\n  mucraft ltv   IN OUT               (add certificates and OCSP/CRL data for all signatures)\n  mucraft js    [-r [-o OUT [-g]]] FILE (list JavaScript; -r runs document scripts, -o saves their changes)\n  \
 mucraft redact [-s TEXT]... [-S TEXT]... [-a PAGE:x0,y0,x1,y1]... [-i keep|remove|pixels] [-l keep|covered|touched]\n                [-k] [-n] [-t OVERLAY] [-m] [-z] [-p PASSWORD] IN OUT\n                (applies Redact annotations and the given areas: -s/-S text, case-insensitive with -S;\n                 -k keeps text, -n draws no boxes, -m only marks the areas with Redact annotations)\n\n\
@@ -43,6 +43,8 @@ THREADS: all cores by default.",
 struct Args {
     file: String,
     pages: Option<String>,
+    /// All arguments after the file.
+    more: Vec<String>,
     dpi: f32,
     out: Option<String>,
     format: Option<String>,
@@ -63,6 +65,7 @@ fn parse_args(v: &[String]) -> Args {
     let mut a = Args {
         file: String::new(),
         pages: None,
+        more: Vec::new(),
         dpi: 72.0,
         out: None,
         format: None,
@@ -121,6 +124,7 @@ fn parse_args(v: &[String]) -> Args {
         mucraft::codec::set_threads(a.threads);
     }
     a.pages = pos.get(1).cloned();
+    a.more = pos.split_off(1);
     a
 }
 
@@ -382,6 +386,82 @@ fn cmd_clean(argv: &[String]) {
         return write_parts(&out, mucraft::pdf::shrink::pages(&doc, pages.as_deref(), effort));
     }
     write_parts(&out, mucraft::pdf::writer::clean_parts(&doc, pages.as_deref(), write_opts(argv)));
+}
+
+/// Objects, tables and bookmarks of a file as text, and its streams.
+fn cmd_show(argv: &[String]) {
+    use mucraft::pdf::show;
+    let (bytes, raw) = (argv.iter().any(|a| a == "-b"), argv.iter().any(|a| a == "-e"));
+    let a = parse_args(&argv.iter().filter(|x| !matches!(x.as_str(), "-b" | "-e")).cloned().collect::<Vec<_>>());
+    let doc = open(&a);
+    let mut out = std::io::stdout().lock();
+    let mut put = |d: &[u8]| out.write_all(d).unwrap_or_else(|_| exit(0));
+    let first = ["trailer".to_string()];
+    for what in if a.more.is_empty() { &first[..] } else { &a.more } {
+        match what.as_str() {
+            "xref" => put(show::table(&doc).as_bytes()),
+            "outline" => put(show::outline(&doc).as_bytes()),
+            "grep" => put(show::lines(&doc).as_bytes()),
+            "pages" => (0..doc.page_count()).for_each(|i| put(show::boxes(&doc, i).as_bytes())),
+            path => {
+                let Some(o) = show::find(&doc, path).map(|o| doc.resolve(&o)) else {
+                    eprintln!("error: the document has no {path}");
+                    exit(1)
+                };
+                let stream = o.as_stream();
+                if !bytes && !raw {
+                    put((show::pretty(&o) + "\n").as_bytes());
+                }
+                if let Some(s) = stream {
+                    let d = if raw { Ok(doc.stream_raw_decrypted(s)) } else { doc.decode_stream(s) };
+                    match d {
+                        Ok(d) if bytes || raw => put(&d),
+                        Ok(d) => put(&[b"stream\n", &d[..], b"\nendstream\n"].concat()),
+                        Err(e) => eprintln!("warning: {path}: {e}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Pages cut into pieces that are printed and put together.
+fn cmd_poster(argv: &[String]) {
+    let (mut across, mut down, mut overlap, mut rest) = (2usize, 2usize, 0f32, Vec::new());
+    let mut it = argv.iter();
+    while let Some(x) = it.next() {
+        let mut val = || it.next().and_then(|v| v.parse::<f32>().ok()).filter(|v| *v >= 0.0).unwrap_or_else(|| usage());
+        match x.as_str() {
+            "-x" => across = val() as usize,
+            "-y" => down = val() as usize,
+            "-m" => overlap = val(),
+            _ => rest.push(x.clone()),
+        }
+    }
+    let a = parse_args(&rest);
+    let Some(out) = a.pages.clone().filter(|_| (1..=100).contains(&across) && (1..=100).contains(&down)) else { usage() };
+    let doc = open(&a);
+    let pages = parse_pages(a.more.get(1).map(|s| s.as_str()), doc.page_count());
+    let leaves = mucraft::pdf::pages::poster(&doc, &pages, across, down, overlap);
+    write_parts(&out, leaves.and_then(|l| mucraft::pdf::pages::arrange(&doc, &l, Default::default())));
+}
+
+/// Runs a script that works on documents.
+fn cmd_run(argv: &[String]) {
+    let Some(name) = argv.first() else { usage() };
+    let code = std::fs::read_to_string(name).unwrap_or_else(|e| {
+        eprintln!("error: {name}: {e}");
+        exit(1)
+    });
+    let print = std::rc::Rc::new(|s: &str| {
+        if writeln!(std::io::stdout(), "{s}").is_err() {
+            exit(0)
+        }
+    });
+    if let Err(e) = mucraft::script::run(&code, name, &argv[1..], print) {
+        eprintln!("error: {name}: {e}");
+        exit(1)
+    }
 }
 
 fn cmd_merge(argv: &[String]) {
@@ -841,6 +921,10 @@ fn main() {
     match cmd {
         "clean" => return cmd_clean(&argv[1..]),
         "merge" => return cmd_merge(&argv[1..]),
+        "show" => return cmd_show(&argv[1..]),
+        "pages" => return cmd_show(&[&argv[1..], &["pages".to_string()][..]].concat()),
+        "poster" => return cmd_poster(&argv[1..]),
+        "run" => return cmd_run(&argv[1..]),
         "overlay" => return cmd_overlay(&argv[1..]),
         "form" => return cmd_form(&argv[1..]),
         "fill" => return cmd_fill(&argv[1..]),

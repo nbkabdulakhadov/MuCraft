@@ -28,8 +28,8 @@ pub fn cmd_draw(a: &Args) {
     };
     let raster = if fmt == "cbz" { Some(Format::Png) } else { Format::of(&fmt) };
     let plain = matches!(fmt.as_str(), "txt" | "text");
-    if form.is_none() && raster.is_none() && !plain && fmt != "svg" {
-        eprintln!("error: unknown output format '{fmt}' (png, ppm, pgm, pbm, pam, cbz, svg, pdf, txt, html, xhtml, stext or stext.json)");
+    if form.is_none() && raster.is_none() && !plain && !matches!(fmt.as_str(), "svg" | "trace") {
+        eprintln!("error: unknown output format '{fmt}' (png, ppm, pgm, pbm, pam, cbz, svg, pdf, trace, txt, html, xhtml, stext or stext.json)");
         exit(1)
     }
     let doc = open_other(&a.file).unwrap_or_else(|| AnyDocument::Pdf(open_pages(a)));
@@ -43,6 +43,10 @@ pub fn cmd_draw(a: &Args) {
     };
     if plain {
         write_texts(&pages, a, "", &|p| Some(doc.text(p) + "\u{c}"), "");
+        done(0)
+    }
+    if fmt == "trace" {
+        write_texts(&pages, a, "<document>\n", &|p| mucraft::output::trace::page(&doc, p).ok(), "</document>\n");
         done(0)
     }
     if let Some(f) = form {

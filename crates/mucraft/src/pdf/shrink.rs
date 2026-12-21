@@ -2,11 +2,12 @@
 //! streams are compressed anew in the best way found, everything else goes
 //! into object streams. Nothing that is shown changes.
 
+use super::pages::{by_number, Leaf};
 use super::copy::{put, put_dict, Changes, Output};
 use super::document::Document;
 use super::object::{Bytes, Dict, ObjRef, Object, Stream};
 use super::stream::{self, ImageCodec};
-use super::writer::{write_dict, write_int, WriteOptions};
+use super::writer::{write_dict, write_int};
 use crate::codec::{par_map, png};
 use crate::filter::{self, optimal::zlib_smallest};
 use crate::render::colorspace::ColorSpace;
@@ -464,8 +465,8 @@ pub fn pages(doc: &Document, which: Option<&[usize]>, effort: Effort) -> crate::
     match which {
         None => Ok(smallest(doc, &Changes::new(), effort)),
         Some(p) => {
-            let part = super::writer::clean(doc, Some(p), WriteOptions::default())?;
-            Ok(smallest(&Document::from_bytes(part)?, &Changes::new(), effort))
+            let leaves: Vec<Leaf> = p.iter().map(|p| Leaf::copy(*p)).collect();
+            Ok(smallest(doc, &by_number(super::pages::changes(doc, &leaves)?), effort))
         }
     }
 }

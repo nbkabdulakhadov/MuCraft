@@ -424,7 +424,7 @@ pub fn clean_parts(doc: &Document, pages: Option<&[usize]>, opts: WriteOptions) 
             let info = doc.trailer().get(b"Info").cloned().map(|i| w.import(0, &i)).filter(|o| !o.is_null());
             Ok(w.write_parts(root, info))
         }
-        Some(p) => merge_parts(&[(doc.clone(), p.to_vec())], opts),
+        Some(p) => super::pages::arrange(doc, &p.iter().map(|p| super::pages::Leaf::copy(*p)).collect::<Vec<_>>(), opts),
     }
 }
 

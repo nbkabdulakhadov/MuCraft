@@ -1215,13 +1215,19 @@ pub fn fill_scripts(doc: &Document, values: HashMap<String, String>, changed: &[
 /// Runs the document-level and open-action scripts and saves what they
 /// changed (None when they changed nothing); returns their output too.
 pub fn run_document_scripts_save(doc: &Document, mode: super::writer::SaveMode) -> (Vec<String>, Option<crate::error::Result<Vec<u8>>>) {
+    let own: Vec<(String, String)> = scripts(doc).into_iter().filter(|s| s.location.starts_with("document: ")).map(|s| (s.location, s.code)).collect();
+    run_scripts_save(doc, &own, mode)
+}
+
+/// The same with scripts (name and code) that the document does not have.
+pub fn run_scripts_save(doc: &Document, code: &[(String, String)], mode: super::writer::SaveMode) -> (Vec<String>, Option<crate::error::Result<Vec<u8>>>) {
     let facts = DocFacts::of(doc);
     let values: HashMap<String, String> = facts.fields.iter().map(|f| (f.name.clone(), f.value.clone())).collect();
     let mut rt = FormScripts::new(facts, values);
     let mut log = Vec::new();
-    for s in scripts(doc).iter().filter(|s| s.location.starts_with("document: ")) {
-        if let Err(e) = rt.run(&s.code) {
-            log.push(format!("{}: {e}", s.location));
+    for (name, code) in code {
+        if let Err(e) = rt.run(code) {
+            log.push(format!("{name}: {e}"));
         }
     }
     log.extend(rt.interp.output.drain(..));

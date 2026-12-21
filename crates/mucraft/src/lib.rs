@@ -24,6 +24,7 @@ pub mod output;
 pub mod pdf;
 pub mod raster;
 pub mod render;
+pub mod script;
 pub mod text;
 pub mod util;
 

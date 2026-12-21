@@ -484,12 +484,13 @@ impl Document {
         self.inner.resources.warnings.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn object_count(&self) -> usize {
-        self.inner.entries.len()
+    /// Where an object is, if the file has it.
+    pub fn entry(&self, num: u32) -> Option<XrefEntry> {
+        self.inner.entries.get(num as usize).copied().flatten()
     }
 
-    fn entry(&self, num: u32) -> Option<XrefEntry> {
-        self.inner.entries.get(num as usize).copied().flatten()
+    pub fn object_count(&self) -> usize {
+        self.inner.entries.len()
     }
 
     /// Fetches indirect object `r` (`Null` if missing).
@@ -713,6 +714,40 @@ impl Document {
     }
 
     /// Metadata string from the Info dictionary (decoded text string).
+    /// The place that a name stands for, in a link or a bookmark.
+    pub fn named_place(&self, name: &Object) -> Option<Object> {
+        let place = |o: Object| match self.resolve(&o) {
+            Object::Dict(d) => Some(self.dict_get(&d, b"D")),
+            o => Some(o).filter(|o| !o.is_null()),
+        };
+        let cat = self.catalog();
+        match name {
+            Object::Name(n) => place(self.dict_get(self.dict_get(&cat, b"Dests").as_dict()?, n.as_bytes())),
+            Object::String(s) => {
+                let mut nodes = vec![self.dict_get(self.dict_get(&cat, b"Names").as_dict()?, b"Dests")];
+                let mut left = 1 << 16;
+                while let Some(n) = nodes.pop().filter(|_| left > 0) {
+                    left -= 1;
+                    let Some(n) = n.as_dict() else { continue };
+                    // Names are in order, and nodes say from where to where.
+                    if let Some([a, b]) = self.dict_get(n, b"Limits").as_array() {
+                        if let (Object::String(a), Object::String(b)) = (self.resolve(a), self.resolve(b)) {
+                            if s[..] < a[..] || s[..] > b[..] {
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(p) = self.dict_get(n, b"Names").as_array().and_then(|v| v.chunks_exact(2).find(|p| matches!(self.resolve(&p[0]), Object::String(k) if k[..] == s[..]))) {
+                        return place(p[1].clone());
+                    }
+                    nodes.extend(self.dict_get(n, b"Kids").as_array().into_iter().flatten().map(|k| self.resolve(k)));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     pub fn info_string(&self, key: &str) -> Option<String> {
         let info = self.info()?;
         let v = self.dict_get(&info, key.as_bytes());

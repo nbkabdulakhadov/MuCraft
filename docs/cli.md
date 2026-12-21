@@ -12,8 +12,15 @@ mucraft draw  -o file.html file.pdf          # pages that look like the original
 mucraft draw  -T 8 -r 300 -o p%d.png big.pdf   # on 8 threads (default: all cores)
 mucraft convert -o out.pdf letter.docx       # any document as PDF (default: letter.pdf)
 mucraft text  -p secret encrypted.pdf
+mucraft show  file.pdf trailer/Info 12 pages/1/Resources   # objects; also xref, outline, grep (one object a line)
+mucraft show  -b file.pdf pages/1/Contents   # the data of a stream; -e: as it is in the file
+mucraft pages file.pdf                       # boxes and rotation of the pages
+mucraft draw  -F trace file.pdf 1            # everything a page draws, in order, as XML
+mucraft poster -x 2 -y 3 -m 10 in.pdf out.pdf   # pages cut into 2 by 3 pieces that overlap by 10 points
+mucraft run   script.js file.pdf             # JavaScript that opens, reads, draws, changes and saves documents
 mucraft bench -r 150 -n 3 file.pdf          # rendering benchmark
 mucraft clean -z in.pdf out.pdf 1-10        # rewrite (compressed), first 10 pages
+mucraft clean in.pdf out.pdf 3,1,1,N-5      # pages in any order, also more than once
 mucraft clean -s in.pdf small.pdf           # the smallest file, nothing lost; -O: much quicker, not quite as small
 mucraft clean -L -z in.pdf web.pdf          # linearized (fast web view)
 mucraft merge -o all.pdf a.pdf b.pdf 2-5 c.pdf N
@@ -30,3 +37,13 @@ mucraft js    -r in.pdf -o out.pdf          # run it and save what the scripts c
 mucraft redact -S "John Smith" -a 2:72,600,300,640 in.pdf out.pdf  # remove text, images and line art under the areas
 mucraft redact -m -s SECRET in.pdf marked.pdf   # mark for review; `mucraft redact marked.pdf out.pdf` applies the marks
 ```
+
+## Scripts
+
+`mucraft run` gives a script these functions, named as those of `mutool run` where it has them:
+
+- `print(…)`, `readFile(path)`, `writeFile(path, text)`, `scriptArgs`, `scriptPath`
+- `openDocument(path, password)` (also `Document.openDocument`): `countPages()`, `isPDF()`, `getMetaData("info:Title" | "format")`, `loadPage(n)` (from 0), `saveAsPDF(path, [pages])`, `save(path, "garbage,compress,decompress,linearize")`, and `execute(code)`, which runs Acrobat JavaScript on the document (`this.deletePages(…)`, fields, annotations, bookmarks …)
+- pages: `getBounds()`, `getText()`, `toSVG()`, `toStructuredText()` with `asText()`, `asJSON()`, `asHTML()`, `asXML()`, `toPixmap(matrix or scale, ColorSpace.DeviceRGB | DeviceGray, opacity)`
+- pictures: `getWidth()`, `getHeight()`, `getSample(x, y, component)`, `saveAsPNG(path)`, `saveAsPNM`, `saveAsPAM`, `saveAsPBM`, `computeMD5()`
+- `Matrix.scale`, `rotate`, `translate`, `concat`, `identity`

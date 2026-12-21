@@ -2,7 +2,7 @@
 #![no_main]
 mod common;
 use mucraft::pdf::writer::{self, SaveMode, WriteOptions};
-use mucraft::pdf::{extract, forms, javascript, overlay, redact, shrink, signature};
+use mucraft::pdf::{extract, forms, javascript, overlay, pages, redact, show, shrink, signature};
 use mucraft::Document;
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
@@ -10,7 +10,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     mucraft::codec::set_threads(1);
     let Ok(doc) = Document::from_bytes(data.to_vec()) else { return };
     let o = WriteOptions::default();
-    let written = match what % 9 {
+    let written = match what % 11 {
         0 => writer::clean(&doc, None, o).ok(),
         1 => shrink::pages(&doc, None, shrink::Effort::Quick).ok().map(|o| o.into_vec()),
         2 => overlay::overlay(&doc, &doc, None, false, o).ok().map(|o| o.into_vec()),
@@ -33,6 +33,16 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         }
         7 => {
             let _ = javascript::run_document_scripts(&doc);
+            None
+        }
+        8 => {
+            let mut leaves = pages::poster(&doc, &[0], 2, 2, 5.0).unwrap_or_default();
+            leaves.extend((0..doc.page_count().min(4)).rev().map(pages::Leaf::copy));
+            leaves.push(pages::Leaf::blank(10.0, 10.0));
+            pages::arrange(&doc, &leaves, o).ok().map(|o| o.into_vec())
+        }
+        9 => {
+            let _ = (show::table(&doc), show::lines(&doc), show::outline(&doc), show::find(&doc, "pages/1/Resources").map(|o| show::pretty(&o)));
             None
         }
         _ => writer::merge(&[(Document::from_bytes(data.to_vec()).unwrap(), vec![0]), (doc, vec![0])], WriteOptions::default()).ok(),
