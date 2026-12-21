@@ -440,6 +440,20 @@ mod x86 {
     }
 }
 
+/// Which of 64 numbers are not zero, the first being the lowest bit.
+#[inline(always)]
+pub fn nonzero(v: &[i16; 64]) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is always there, and all is read from within `v`.
+    unsafe {
+        let at = |i: usize| _mm_loadu_si128(v.as_ptr().add(i * 8) as *const __m128i);
+        let zeros = |i: usize| _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_packs_epi16(at(i * 2), at(i * 2 + 1)), _mm_setzero_si128())) as u16 as u64;
+        !(zeros(0) | zeros(1) << 16 | zeros(2) << 32 | zeros(3) << 48)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    v.iter().enumerate().fold(0, |m, (i, v)| m | ((*v != 0) as u64) << i)
+}
+
 /// YCbCr (JFIF, full range) to interleaved RGB for one row.
 pub fn ycc_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
     let n = y.len().min(cb.len()).min(cr.len()).min(out.len() / 3);

@@ -1,6 +1,8 @@
-//! JPEG decoder (ITU-T T.81): baseline, extended (8/12-bit) and progressive
+//! JPEG: the encoder, and the decoder (ITU-T T.81): baseline, extended (8/12-bit) and progressive
 //! Huffman coding, restart intervals, arbitrary sampling factors, Adobe
 //! APP14 colour transforms, reduced-size (DC-only) decoding.
+
+pub mod encode;
 
 use std::fmt;
 

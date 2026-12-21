@@ -117,7 +117,7 @@ MuCraft aims to be a permissively licensed alternative to MuPDF, with comparable
 
 ## Pages in other forms
 
-- Images: PNG (gray, with a palette of as few bits as the colours need, or RGB; each part of a page filtered and compressed in the way that suits it; on average a fifth smaller than mutool's, in half the time), PPM, PGM, PBM, PAM; colours, gray, or black and white dots (Floyd–Steinberg); inverted; turned; fitted to a width and height; CBZ.
+- Images: PNG (gray, with a palette of as few bits as the colours need, or RGB; each part of a page filtered and compressed in the way that suits it; on average a fifth smaller than mutool's, in half the time), JPEG (baseline or progressive, Huffman codes made for each file, colour at full or half size), PPM, PGM, PBM, PAM; colours, gray, or black and white dots (Floyd–Steinberg); inverted; turned; fitted to a width and height; CBZ.
 - SVG: glyphs, paths, dashes, clips, axial and radial gradients, soft masks with their transfer functions, groups with opacity and blend modes stay vectors; images as they came where they can be. In Chrome pages look as MuCraft draws them (mean differences of 0.1 to 1).
 - Text with its places: XML with every character's corners, font, size, style and colour (as MuPDF's stext), JSON by lines and spans, HTML with each line where it is and the images, XHTML with paragraphs and headings.
 

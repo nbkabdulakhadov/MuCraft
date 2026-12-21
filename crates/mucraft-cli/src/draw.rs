@@ -1,6 +1,7 @@
 //! `draw`: pages as images, as vectors, or as text.
 
 use crate::{cmd_convert, open_other, open_pages, parse_pages, tell, Args};
+use mucraft::codec::jpeg::encode::EncodeOptions;
 use mucraft::formats::zip::ZipWriter;
 use mucraft::output::raster::{encode, Format};
 use mucraft::text::page::{read, Form};
@@ -27,9 +28,13 @@ pub fn cmd_draw(a: &Args) {
         _ => None,
     };
     let raster = if fmt == "cbz" { Some(Format::Png) } else { Format::of(&fmt) };
+    let raster = raster.map(|f| match f {
+        Format::Jpeg(o) => Format::Jpeg(EncodeOptions { quality: a.quality.unwrap_or(o.quality), progressive: a.progressive, dpi: if a.fit == (None, None) { a.dpi.round() as u16 } else { 0 }, ..o }),
+        f => f,
+    });
     let plain = matches!(fmt.as_str(), "txt" | "text");
     if form.is_none() && raster.is_none() && !plain && !matches!(fmt.as_str(), "svg" | "trace") {
-        eprintln!("error: unknown output format '{fmt}' (png, ppm, pgm, pbm, pam, cbz, svg, pdf, trace, txt, html, xhtml, stext or stext.json)");
+        eprintln!("error: unknown output format '{fmt}' (png, jpg, ppm, pgm, pbm, pam, cbz, svg, pdf, trace, txt, html, xhtml, stext or stext.json)");
         exit(1)
     }
     let doc = open_other(a).unwrap_or_else(|| AnyDocument::Pdf(open_pages(a)));
@@ -75,7 +80,14 @@ pub fn cmd_draw(a: &Args) {
         let book: Mutex<Vec<(usize, Vec<u8>)>> = Mutex::new(Vec::new());
         render_pages(&pages, a.threads, &|p, buf| doc.render_in(p, &RenderOptions { zoom: opts.zoom * fit(a, doc.page_size(p), opts.zoom), ..opts.clone() }, buf), &|p, pix| {
             let inverted = a.invert.then(|| invert(pix));
-            let data = encode(inverted.as_ref().unwrap_or(pix), f, a.colors, a.level);
+            let data = match encode(inverted.as_ref().unwrap_or(pix), f, a.colors, a.level) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("error: page {}: {e}", p + 1);
+                    *failed.lock().unwrap() = true;
+                    return;
+                }
+            };
             if fmt == "cbz" {
                 book.lock().unwrap().push((p, data));
             } else {

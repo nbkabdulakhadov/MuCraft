@@ -130,7 +130,7 @@ impl BitWriter {
 /// Computes Huffman code lengths of at most `max_len` bits for `freq` into `lens`.
 /// Unused symbols get 0. At least two symbols always get a code (padding with unused symbols if
 /// needed) and the resulting code is complete (Kraft sum exactly 1).
-fn build_lengths(freq: &[u32], max_len: u32, lens: &mut [u8]) {
+pub(crate) fn build_lengths(freq: &[u32], max_len: u32, lens: &mut [u8]) {
     lens.fill(0);
     let mut syms: Vec<(u32, u16)> = Vec::with_capacity(freq.len());
     for (s, &f) in freq.iter().enumerate() {
@@ -183,7 +183,7 @@ fn build_lengths(freq: &[u32], max_len: u32, lens: &mut [u8]) {
 
     // Length-limit via the length histogram, keeping the Kraft sum exactly 2^max_len.
     let ml = max_len as usize;
-    let mut bl_count = [0u32; 16];
+    let mut bl_count = [0u32; 17];
     for &d in &depth[..m] {
         bl_count[(d as usize).min(ml)] += 1;
     }

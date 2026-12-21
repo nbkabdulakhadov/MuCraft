@@ -1,6 +1,8 @@
 //! Drawn pages as image files.
 
+use crate::codec::jpeg::encode::{encode as encode_jpeg, EncodeOptions};
 use crate::codec::png::{encode_png, encode_rows};
+use crate::error::{Error, Result};
 use crate::raster::pixmap::Pixmap;
 use std::borrow::Cow;
 
@@ -11,6 +13,7 @@ pub enum Format {
     Pgm,
     Pbm,
     Pam,
+    Jpeg(EncodeOptions),
 }
 
 /// Which colours a page keeps.
@@ -32,6 +35,7 @@ impl Format {
             "pgm" => Format::Pgm,
             "pbm" => Format::Pbm,
             "pam" => Format::Pam,
+            "jpg" | "jpeg" => Format::Jpeg(EncodeOptions::default()),
             _ => return None,
         })
     }
@@ -131,7 +135,7 @@ fn dots(gray: &[u8], w: usize) -> Vec<u8> {
 }
 
 /// A page as a file; `level` (0 to 9) is how hard PNG is compressed.
-pub fn encode(p: &Pixmap, format: Format, colors: Colors, level: u8) -> Vec<u8> {
+pub fn encode(p: &Pixmap, format: Format, colors: Colors, level: u8) -> Result<Vec<u8>> {
     let (w, h) = (p.w as u32, p.h as u32);
     let with = |head: String, d: &[u8]| {
         let mut v = head.into_bytes();
@@ -145,12 +149,20 @@ pub fn encode(p: &Pixmap, format: Format, colors: Colors, level: u8) -> Vec<u8> 
     };
     if colors == Colors::Mono {
         let bits = dots(&p.to_gray(), p.w as usize);
-        return match format {
+        return Ok(match format {
             Format::Png => encode_rows(w, h, 1, 0, None, &bits.iter().map(|b| !b).collect::<Vec<u8>>(), level),
+            Format::Jpeg(o) => {
+                let gray: Vec<u8> = bits.chunks((p.w as usize).div_ceil(8).max(1)).flat_map(|r| (0..p.w as usize).map(|x| if r[x / 8] >> (7 - x % 8) & 1 == 1 { 0 } else { 255 })).collect();
+                jpeg(w, h, 1, &gray, &o)?
+            }
             _ => with(format!("P4\n{w} {h}\n"), &bits),
-        };
+        });
     }
-    match format {
+    Ok(match format {
+        Format::Jpeg(o) => match if colors == Colors::Gray { Some(p.to_gray()) } else { plain_gray(p) } {
+            Some(g) => jpeg(w, h, 1, &g, &o)?,
+            None => jpeg(w, h, 3, &rgb(p), &o)?,
+        },
         Format::Png if p.alpha && colors == Colors::Rgb => encode_png(w, h, 4, &p.to_rgba(), level),
         Format::Png => match if colors == Colors::Gray { Some(p.to_gray()) } else { plain_gray(p) } {
             Some(g) => encode_png(w, h, 1, &g, level),
@@ -165,7 +177,11 @@ pub fn encode(p: &Pixmap, format: Format, colors: Colors, level: u8) -> Vec<u8> 
         Format::Pam => with(format!("P7\nWIDTH {w}\nHEIGHT {h}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n"), &p.to_rgba()),
         _ if colors == Colors::Gray => with(format!("P5\n{w} {h}\n255\n"), &p.to_gray()),
         _ => with(format!("P6\n{w} {h}\n255\n"), &rgb(p)),
-    }
+    })
+}
+
+fn jpeg(w: u32, h: u32, n: usize, px: &[u8], o: &EncodeOptions) -> Result<Vec<u8>> {
+    encode_jpeg(w as usize, h as usize, n, px, o).map_err(|e| Error::Other(e.0))
 }
 
 #[cfg(test)]
@@ -177,11 +193,11 @@ mod tests {
     #[test]
     fn colours_that_are_there() {
         let mut p = Pixmap::filled(IRect::new(0, 0, 20, 4), 3, false, 200);
-        let png = |p: &Pixmap, c| decode_png(&encode(p, Format::Png, c, 6)).unwrap();
+        let png = |p: &Pixmap, c| decode_png(&encode(p, Format::Png, c, 6).unwrap()).unwrap();
         assert_eq!((png(&p, Colors::Rgb).channels, png(&p, Colors::Rgb).data[5]), (1, 200));
         p.data[7] = 10;
         p.data[33] = 11;
-        let file = encode(&p, Format::Png, Colors::Rgb, 6);
+        let file = encode(&p, Format::Png, Colors::Rgb, 6).unwrap();
         let back = decode_png(&file).unwrap();
         assert_eq!((&file[24..26], back.channels, &back.data), (&[2, 3][..], 3, &p.data));
         assert_eq!(png(&p, Colors::Gray).channels, 1);
@@ -189,7 +205,7 @@ mod tests {
         let dots = png(&p, Colors::Mono);
         let white = dots.data.iter().filter(|v| **v == 255).count();
         assert!((55..=70).contains(&white), "{white} of 80");
-        assert!(encode(&p, Format::Pbm, Colors::Rgb, 0).starts_with(b"P4\n20 4\n"));
-        assert_eq!(encode(&p, Format::Pgm, Colors::Rgb, 0).len(), 12 + 80);
+        assert!(encode(&p, Format::Pbm, Colors::Rgb, 0).unwrap().starts_with(b"P4\n20 4\n"));
+        assert_eq!(encode(&p, Format::Pgm, Colors::Rgb, 0).unwrap().len(), 12 + 80);
     }
 }

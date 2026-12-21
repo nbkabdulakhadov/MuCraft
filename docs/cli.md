@@ -4,6 +4,7 @@
 mucraft info  file.pdf                      # version, metadata, encryption, page sizes
 mucraft draw  -r 150 -o page%d.png file.pdf 1-3,N
 mucraft draw  -w 800 -h 600 -R 90 file.pdf     # as large as fits, turned clockwise; -c gray|mono, -I inverted, -z 0..9 (PNG)
+mucraft draw  -q 80 --progressive -o p%d.jpg file.pdf   # JPEG; quality 90 and one pass unless said
 mucraft draw  -o book.cbz file.pdf           # pages as a comic book; also ppm, pgm, pbm, pam
 mucraft draw  -o page%d.svg file.pdf         # vectors: text, paths, gradients, masks and groups as they are
 mucraft draw  -F txt file.pdf               # text to stdout
@@ -47,5 +48,5 @@ mucraft redact -m -s SECRET in.pdf marked.pdf   # mark for review; `mucraft reda
 - `print(…)`, `readFile(path)`, `writeFile(path, text)`, `scriptArgs`, `scriptPath`
 - `openDocument(path, password)` (also `Document.openDocument`): `countPages()`, `isPDF()`, `getMetaData("info:Title" | "format")`, `loadPage(n)` (from 0), `saveAsPDF(path, [pages])`, `save(path, "garbage,compress,decompress,linearize")`, and `execute(code)`, which runs Acrobat JavaScript on the document (`this.deletePages(…)`, fields, annotations, bookmarks …)
 - pages: `getBounds()`, `getText()`, `toSVG()`, `toStructuredText()` with `asText()`, `asJSON()`, `asHTML()`, `asXML()`, `toPixmap(matrix or scale, ColorSpace.DeviceRGB | DeviceGray, opacity)`
-- pictures: `getWidth()`, `getHeight()`, `getSample(x, y, component)`, `saveAsPNG(path)`, `saveAsPNM`, `saveAsPAM`, `saveAsPBM`, `computeMD5()`
+- pictures: `getWidth()`, `getHeight()`, `getSample(x, y, component)`, `saveAsPNG(path)`, `saveAsJPEG(path, quality)`, `saveAsPNM`, `saveAsPAM`, `saveAsPBM`, `computeMD5()`
 - `Matrix.scale`, `rotate`, `translate`, `concat`, `identity`
