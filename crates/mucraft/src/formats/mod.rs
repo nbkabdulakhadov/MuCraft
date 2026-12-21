@@ -33,6 +33,24 @@ use crate::render::font::{FontProgram, PdfFont};
 use crate::render::image::Image;
 use std::sync::Arc;
 
+/// How documents that have no pages of their own (books, web pages, Markdown,
+/// plain text) are put on pages. What is not given is as usual for them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Flow {
+    /// The size of the paper, in points.
+    pub size: Option<(f32, f32)>,
+    /// Its margins: top, right, bottom, left.
+    pub margin: [Option<f32>; 4],
+    /// The size that the document's own `@page` rules ask for goes before.
+    pub prefer_css: bool,
+    /// The size of ordinary text, in points.
+    pub font_size: Option<f32>,
+    /// Style rules that come after those of the document.
+    pub css: String,
+    /// The document's own style rules are left out.
+    pub plain: bool,
+}
+
 /// A paginated non-PDF document.
 pub trait PagedDocument: Send + Sync {
     fn format(&self) -> &'static str;
@@ -100,10 +118,15 @@ pub enum AnyDocument {
 
 impl AnyDocument {
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<AnyDocument> {
+        Self::open_with(path, &Flow::default())
+    }
+
+    /// The same, saying how documents without pages are put on them.
+    pub fn open_with(path: impl AsRef<std::path::Path>, flow: &Flow) -> Result<AnyDocument> {
         let p = path.as_ref();
         let data = crate::util::file::read(p)?;
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        Self::from_shared_in(data, &ext, p.parent().map(|d| d.to_path_buf()))
+        Self::from_shared_in(data, &ext, p.parent().map(|d| d.to_path_buf()), flow)
     }
 
     /// Detects the format from content (falling back to the extension).
@@ -114,10 +137,12 @@ impl AnyDocument {
     /// Like [`from_bytes`](Self::from_bytes); `dir` is where an HTML file's
     /// linked resources are.
     pub fn from_bytes_in(data: Vec<u8>, ext: &str, dir: Option<std::path::PathBuf>) -> Result<AnyDocument> {
-        Self::from_shared_in(Arc::from(data), ext, dir)
+        Self::from_shared_in(Arc::from(data), ext, dir, &Flow::default())
     }
 
-    fn from_shared_in(data: Arc<[u8]>, ext: &str, dir: Option<std::path::PathBuf>) -> Result<AnyDocument> {
+    /// [`from_bytes_in`](Self::from_bytes_in) for data that is shared, and
+    /// with what [`open_with`](Self::open_with) takes.
+    pub fn from_shared_in(data: Arc<[u8]>, ext: &str, dir: Option<std::path::PathBuf>, flow: &Flow) -> Result<AnyDocument> {
         let head = data[..data.len().min(1024)].to_vec();
         if ps::is_ps(&data) {
             return ps::open(&data).map(AnyDocument::Pdf);
@@ -137,7 +162,7 @@ impl AnyDocument {
                 return Ok(AnyDocument::Other(office::open_cdr(z)?));
             }
             if z.find("META-INF/container.xml").is_some() || z.find("mimetype").and_then(|e| z.read(e)).map(|m| m.starts_with(b"application/epub")).unwrap_or(false) {
-                return Ok(AnyDocument::Other(epub::open(z)?));
+                return Ok(AnyDocument::Other(epub::open(z, flow)?));
             }
             if z.find("FixedDocumentSequence.fdseq").is_some() || z.entries.iter().any(|e| e.name.ends_with(".fdseq") || e.name.ends_with(".fpage")) {
                 return Ok(AnyDocument::Other(xps::XpsDocument::open(z)?));
@@ -154,7 +179,7 @@ impl AnyDocument {
             // A zipped FictionBook (.fb2.zip).
             if let Some(e) = z.entries.iter().find(|e| e.name.to_ascii_lowercase().ends_with(".fb2")) {
                 if let Some(d) = z.read(e) {
-                    return Ok(AnyDocument::Other(Box::new(epub::open_fb2(&d)?)));
+                    return Ok(AnyDocument::Other(Box::new(epub::open_fb2(&d, flow)?)));
                 }
             }
             // Documents of other programs have pictures in them, too.
@@ -163,7 +188,7 @@ impl AnyDocument {
             }
             return Ok(AnyDocument::Other(Box::new(image_doc::ImageDocument::from_zip(z)?)));
         }
-        if let Some(b) = palm::open(&shared) {
+        if let Some(b) = palm::open(&shared, flow) {
             return Ok(AnyDocument::Other(Box::new(b?)));
         }
         let text_head = String::from_utf8_lossy(&head);
@@ -175,11 +200,11 @@ impl AnyDocument {
             return Ok(AnyDocument::Other(office::odf::open_flat(&shared)?));
         }
         if lower.contains("<fictionbook") || ext == "fb2" {
-            return Ok(AnyDocument::Other(Box::new(epub::open_fb2(&shared)?)));
+            return Ok(AnyDocument::Other(Box::new(epub::open_fb2(&shared, flow)?)));
         }
         let html_ext = matches!(ext, "html" | "htm" | "xhtml" | "xht");
         if html_ext || (!lower.contains("<svg") && (lower.contains("<!doctype html") || lower.contains("<html"))) {
-            return Ok(AnyDocument::Other(Box::new(web::open_html(&shared, dir)?)));
+            return Ok(AnyDocument::Other(Box::new(web::open_html(&shared, dir, flow)?)));
         }
         if text_head.contains("<svg") || ext == "svg" {
             return Ok(AnyDocument::Other(svg::SvgDocument::parse(&shared)?));
@@ -196,9 +221,9 @@ impl AnyDocument {
         if office::plain::is_text(&shared, ext) {
             if matches!(ext, "md" | "markdown") {
                 let html = markdown::to_html(&office::plain::decode(&shared));
-                return Ok(AnyDocument::Other(Box::new(web::open_html(html.as_bytes(), dir)?)));
+                return Ok(AnyDocument::Other(Box::new(web::open_html(html.as_bytes(), dir, flow)?)));
             }
-            return Ok(AnyDocument::Other(office::plain::open(&shared)?));
+            return Ok(AnyDocument::Other(office::plain::open(&shared, flow)?));
         }
         Err(Error::Unsupported("unknown document format".into()))
     }

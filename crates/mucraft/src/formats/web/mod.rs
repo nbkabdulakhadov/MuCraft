@@ -19,7 +19,7 @@ pub mod tree;
 pub mod value;
 
 use super::xml::Element;
-use super::{Heading, Info, Link, PagedDocument, Target};
+use super::{Flow, Heading, Info, Link, PagedDocument, Target};
 use crate::geom::Matrix;
 use crate::render::device::Device;
 use css::{Decl, Media, Sheet};
@@ -73,6 +73,29 @@ pub struct Options<'a> {
     /// How much it is laid out as old browsers did: not at all, only the
     /// lines of pictures, or all.
     pub quirks: u8,
+    /// What the reader wants.
+    pub flow: &'a Flow,
+}
+
+impl Options<'_> {
+    /// The paper before the document's own rules.
+    fn usual(&self) -> Paper {
+        let mut p = self.paper;
+        if let Some((w, h)) = self.flow.size {
+            // Margins in proportion, when the paper is much smaller.
+            let k = (w.min(h) / p.w.min(p.h)).min(1.0);
+            p = Paper { w, h, margin: p.margin.map(|m| m * k) };
+        }
+        for (m, own) in p.margin.iter_mut().zip(self.flow.margin) {
+            *m = own.unwrap_or(*m);
+        }
+        p
+    }
+
+    /// The rules before those of the document.
+    fn first_rules(&self) -> String {
+        self.flow.font_size.map_or(String::new(), |s| format!("html {{ font-size: {s}pt }}\n")) + self.css
+    }
 }
 
 /// Whether a page is from the time before standards, by its document type.
@@ -187,7 +210,7 @@ fn rebase(css: &str, file: &str) -> String {
 }
 
 /// The sheets of a page: their text in order, and all in one.
-fn sheets(root: &Element, path: &str, load: Load, media: &Media) -> (Sheet, String) {
+fn sheets(root: &Element, path: &str, load: Load, media: &Media, flow: &Flow) -> (Sheet, String) {
     let mut sheet = Sheet::default();
     let mut all = String::new();
     fn walk(e: &Element, path: &str, load: Load, media: &Media, sheet: &mut Sheet, all: &mut String) {
@@ -221,12 +244,17 @@ fn sheets(root: &Element, path: &str, load: Load, media: &Media) -> (Sheet, Stri
         };
         sheet.add(text, media, &import);
     }
-    walk(root, path, load, media, &mut sheet, &mut all);
+    if !flow.plain {
+        walk(root, path, load, media, &mut sheet, &mut all);
+    }
+    add(&mut sheet, &flow.css, path, load, media);
+    all.push_str(&flow.css);
     (sheet, all)
 }
 
 /// What `@page` rules say of the paper: for all pages, and for the first.
-fn papers(sheet: &Sheet, usual: Paper) -> (Paper, [f32; 4]) {
+/// They do not change the size when it is `given`.
+fn papers(sheet: &Sheet, usual: Paper, given: bool) -> (Paper, [f32; 4]) {
     let mut p = Paper { w: usual.w / PT, h: usual.h / PT, margin: usual.margin.map(|m| m / PT) };
     let mut first = None;
     let u = value::Units { em: 16.0, rem: 16.0, ex: 8.0, ch: 8.0, lh: 18.0, vw: p.w, vh: p.h, color: color::BLACK };
@@ -294,7 +322,7 @@ fn papers(sheet: &Sheet, usual: Paper) -> (Paper, [f32; 4]) {
         }
     };
     for r in sheet.pages.iter().filter(|r| r.pseudo.is_empty() && r.name.is_empty()) {
-        read(&r.decls, &mut p, true);
+        read(&r.decls, &mut p, !given);
     }
     let mut q = p;
     for r in sheet.pages.iter().filter(|r| r.pseudo == "first" && r.name.is_empty()) {
@@ -319,13 +347,13 @@ fn papers(sheet: &Sheet, usual: Paper) -> (Paper, [f32; 4]) {
 }
 
 /// Opens a file of HTML; `dir` is where the files are that it names.
-pub fn open_html(data: &[u8], dir: Option<std::path::PathBuf>) -> crate::error::Result<WebDocument> {
+pub fn open_html(data: &[u8], dir: Option<std::path::PathBuf>, flow: &Flow) -> crate::error::Result<WebDocument> {
     let text = super::html::decode(data);
     // Files called HTML are read as that, even when they look like XML.
     let html = super::html::parse_html(&text);
     let quirks = quirks_of(&super::html::decode(&data[..data.len().min(4096)]));
     let load = move |p: &str| -> Option<Vec<u8>> { std::fs::read(dir.as_ref()?.join(p)).ok() };
-    Ok(WebDocument::open(&html, "index.html", &load, &Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks }))
+    Ok(WebDocument::open(&html, "index.html", &load, &Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks, flow }))
 }
 
 /// A formula as a picture.
@@ -392,7 +420,7 @@ impl WebDocument {
             d.pages.extend(p.unwrap_or_default());
         }
         if d.pages.is_empty() {
-            d.pages.push(Page { size: (o.paper.w, o.paper.h), items: Vec::new(), text: String::new() });
+            d.pages.push(Page { size: (o.usual().w, o.usual().h), items: Vec::new(), text: String::new() });
         }
         d
     }
@@ -417,10 +445,10 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
         base = resolve(path, h) + if h.ends_with('/') { "/" } else { "" };
     }
     // The paper decides what rules apply, and rules what paper it is.
-    let usual = o.paper;
+    let usual = o.usual();
     let mut media = Media { width: (usual.w - usual.margin[1] - usual.margin[3]) / PT, height: (usual.h - usual.margin[0] - usual.margin[2]) / PT, print: o.print };
-    let (mut sheet, mut text) = sheets(html, &base, load, &media);
-    let (paper, first) = papers(&sheet, usual);
+    let (mut sheet, mut text) = sheets(html, &base, load, &media, o.flow);
+    let (paper, first) = papers(&sheet, usual, o.flow.size.is_some() && !o.flow.prefer_css);
     // Whole pixels, as browsers print: what flows has the one that is
     // begun, too, what is placed on the sheet has not.
     let whole = |v: f32| if o.print { (v - 0.01).ceil() } else { v };
@@ -429,7 +457,7 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
     let view = if o.print { ((room.0 + 0.01).floor(), (room.1 + 0.01).floor()) } else { room };
     if (view.0 - media.width).abs() > 0.1 || (view.1 - media.height).abs() > 0.1 {
         (media.width, media.height) = view;
-        (sheet, text) = sheets(html, &base, load, &media);
+        (sheet, text) = sheets(html, &base, load, &media, o.flow);
     }
     let mut fonts = Fonts::new(shared.clone());
     fonts.serif = !o.print;
@@ -445,7 +473,8 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
         wrapped
     };
     let dom = Dom::new(html);
-    let mut maker = Maker::new(&dom, o.css, sheet, text, &fonts, load, &base, media, o.quirks);
+    let mut maker = Maker::new(&dom, &o.first_rules(), sheet, text, &fonts, load, &base, media, o.quirks);
+    maker.plain = o.flow.plain;
     let mut root = maker.make();
     boxes::arrange(&mut root);
     if o.quirks > 1 {
@@ -765,7 +794,7 @@ mod tests {
     /// A page of 600 by 800 pixels without margins.
     fn page(css: &str, body: &str) -> WebDocument {
         let html = format!("<!DOCTYPE html><style>@page {{ size: 600px 800px; margin: 0 }} body {{ margin: 0; font: 16px/20px Arial }} {css}</style>{body}");
-        open_html(html.as_bytes(), None).unwrap()
+        open_html(html.as_bytes(), None, &Flow::default()).unwrap()
     }
 
     /// The areas filled with a colour on a page, in pixels: x, y, width and
@@ -863,7 +892,7 @@ mod tests {
     fn whole_pixels() {
         // What flows has the pixel that is begun, what is placed has not.
         let html = "<!DOCTYPE html><style>@page { size: 500px 400px; margin: 50.4px } body { margin: 0 } i { position: absolute; width: 100%; height: 5px; top: 20px; background: lime } p { margin: 0; height: 5.3px; background: red }</style><i></i><p></p><p></p>";
-        let d = open_html(html.as_bytes(), None).unwrap();
+        let d = open_html(html.as_bytes(), None, &Flow::default()).unwrap();
         assert_eq!((fills(&d, 0, RED), fills(&d, 0, LIME)), (vec![[50, 50, 400, 5], [50, 55, 400, 6]], vec![[50, 70, 399, 5]]));
         // The line of an item of a list without text is there for its mark.
         let d = page("li { font: 16px/20px Arial } ul { margin: 0 } p { margin: 0; height: 5px; background: red }", "<ul><li><a></a></ul><p></p>");
@@ -895,6 +924,26 @@ mod tests {
         assert_eq!(page("q { quotes: '<' '>' }", "<q>x</q>").page_text(0), "<x>\n");
         let d = page("", "<p dir=rtl>\u{5D0}\u{5D1} 12</p>");
         assert!(d.page_text(0).contains("12"));
+    }
+
+    #[test]
+    fn put_as_the_reader_wants() {
+        let html = format!("<!doctype html><style>@page {{ size: 200px 100px; margin: 0 }} p {{ background: red }}</style><div style='background: lime'>x</div><p>{}</p>", "word ".repeat(300));
+        let with = |f: Flow| open_html(html.as_bytes(), None, &f).unwrap();
+        let base = Flow { size: Some((300.0, 400.0)), ..Flow::default() };
+        assert_eq!(with(Flow::default()).page_size(0), (150.0, 75.0));
+        assert_eq!(with(Flow { prefer_css: true, ..base.clone() }).page_size(0), (150.0, 75.0));
+        let small = with(base.clone());
+        assert_eq!(small.page_size(0), (300.0, 400.0));
+        let large = with(Flow { font_size: Some(24.0), ..base.clone() });
+        assert!(large.page_count() > small.page_count());
+        assert_eq!(with(Flow { css: "body * { display: none }".into(), ..base.clone() }).page_text(0), "");
+        let filled = |f: Flow| {
+            let d = with(f);
+            (fills(&d, 0, RED).len(), fills(&d, 0, LIME).len())
+        };
+        assert_eq!(filled(base.clone()), (1, 1));
+        assert_eq!(filled(Flow { plain: true, ..base }), (0, 0));
     }
 
     #[test]

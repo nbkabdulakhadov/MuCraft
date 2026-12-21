@@ -32,7 +32,7 @@ pub fn cmd_draw(a: &Args) {
         eprintln!("error: unknown output format '{fmt}' (png, ppm, pgm, pbm, pam, cbz, svg, pdf, trace, txt, html, xhtml, stext or stext.json)");
         exit(1)
     }
-    let doc = open_other(&a.file).unwrap_or_else(|| AnyDocument::Pdf(open_pages(a)));
+    let doc = open_other(a).unwrap_or_else(|| AnyDocument::Pdf(open_pages(a)));
     let pages = parse_pages(a.pages.as_deref(), doc.page_count());
     let done = |code| -> ! {
         if let AnyDocument::Pdf(d) = &doc {

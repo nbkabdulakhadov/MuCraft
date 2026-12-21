@@ -3,7 +3,7 @@
 use super::package::Package;
 use super::word::{Chars, Para, Section, Word};
 use crate::error::Result;
-use crate::formats::PagedDocument;
+use crate::formats::{Flow, PagedDocument};
 
 /// Whether bytes are text that people read: without a type that tells, they
 /// must have nothing in them that text does not.
@@ -22,14 +22,14 @@ pub fn decode(d: &[u8]) -> String {
     super::tabular::text(d)
 }
 
-pub fn open(d: &[u8]) -> Result<Box<dyn PagedDocument>> {
-    Ok(Box::new(super::docx::open_made(read(d), "TXT")?))
+pub fn open(d: &[u8], flow: &Flow) -> Result<Box<dyn PagedDocument>> {
+    Ok(Box::new(super::docx::open_made(read(d, flow), "TXT")?))
 }
 
-fn read(d: &[u8]) -> Package {
+fn read(d: &[u8], flow: &Flow) -> Package {
     let t = decode(d).replace("\r\n", "\n").replace('\r', "\n");
     let mut w = Word::new();
-    let c = Chars { font: "Liberation Mono".into(), size: 10.0, ..Chars::default() };
+    let c = Chars { font: "Liberation Mono".into(), size: flow.font_size.unwrap_or(10.0), ..Chars::default() };
     let mut new_page = false;
     for (i, part) in t.split('\x0C').enumerate() {
         new_page |= i > 0;
@@ -40,6 +40,9 @@ fn read(d: &[u8]) -> Package {
             w.para(&Para { page_break_before: std::mem::take(&mut new_page), ..Para::default() }, &c);
         }
     }
-    let a4 = Section { width: 595.3, height: 841.9, margin: [56.7; 4], ..Section::default() };
-    w.finish(&a4)
+    let (width, height) = flow.size.unwrap_or((595.3, 841.9));
+    // Two centimetres, or less on small paper.
+    let usual = width.min(height).min(567.0) / 10.0;
+    let paper = Section { width, height, margin: flow.margin.map(|m| m.unwrap_or(usual)), ..Section::default() };
+    w.finish(&paper)
 }

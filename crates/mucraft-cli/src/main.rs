@@ -33,6 +33,8 @@ mucraft fill  [-g [-z]] [-p PASSWORD] IN OUT NAME=VALUE ...  (incremental update
 mucraft sign  -c CERT.p12|CERT.pem [-k KEY.pem] [-P PASS] [-f FIELD | -g PAGE:x0,y0,x1,y1]\n                [-r REASON] [-l LOCATION] [-C CONTACT] [-H sha256|sha384|sha512] [--pss]\n                [--tsa URL] [--certify 1|2|3] [--ltv] IN OUT\n  mucraft timestamp --tsa URL [--ltv] IN OUT   (document time stamp)\n  mucraft ltv   IN OUT               (add certificates and OCSP/CRL data for all signatures)\n  mucraft js    [-r [-o OUT [-g]]] FILE (list JavaScript; -r runs document scripts, -o saves their changes)\n  \
 mucraft redact [-s TEXT]... [-S TEXT]... [-a PAGE:x0,y0,x1,y1]... [-i keep|remove|pixels] [-l keep|covered|touched]\n                [-k] [-n] [-t OVERLAY] [-m] [-z] [-p PASSWORD] IN OUT\n                (applies Redact annotations and the given areas: -s/-S text, case-insensitive with -S;\n                 -k keeps text, -n draws no boxes, -m only marks the areas with Redact annotations)\n\n\
 OUT may contain %d for the page number (default: out%d.png).\n\
+Books, web pages, Markdown and plain text: -W, -H the paper and -S the size of text in points, -U FILE.css more styles,\n\
+-X without the styles of the document (info, draw, convert, text).\n\
 PAGES: e.g. 1,3-5,N (N = last page). -A disables annotations.\n\
 THREADS: all cores by default.",
         env!("CARGO_PKG_VERSION")
@@ -59,6 +61,12 @@ struct Args {
     colors: mucraft::output::raster::Colors,
     invert: bool,
     level: u8,
+    flow: mucraft::Flow,
+}
+
+/// A length in points that paper or text can have.
+fn points(s: &str) -> f32 {
+    s.parse().ok().filter(|v| (1.0..=14400.0).contains(v)).unwrap_or_else(|| usage())
 }
 
 fn parse_args(v: &[String]) -> Args {
@@ -79,7 +87,9 @@ fn parse_args(v: &[String]) -> Args {
         colors: Default::default(),
         invert: false,
         level: draw::LEVEL,
+        flow: Default::default(),
     };
+    let mut paper = (None, None);
     let mut pos = Vec::new();
     let mut i = 0;
     while i < v.len() {
@@ -102,6 +112,20 @@ fn parse_args(v: &[String]) -> Args {
             "-h" => a.fit.1 = Some(val().parse().unwrap_or_else(|_| usage())),
             "-R" => a.rotate = val().parse().unwrap_or_else(|_| usage()),
             "-I" => a.invert = true,
+            "-W" => paper.0 = Some(points(&val())),
+            "-H" => paper.1 = Some(points(&val())),
+            "-S" => a.flow.font_size = Some(points(&val())),
+            "-X" => a.flow.plain = true,
+            "-U" => {
+                let f = val();
+                match std::fs::read(&f) {
+                    Ok(d) => a.flow.css += &String::from_utf8_lossy(&d),
+                    Err(e) => {
+                        eprintln!("error: cannot read {f}: {e}");
+                        exit(1)
+                    }
+                }
+            }
             "-z" => a.level = val().parse().ok().filter(|l| *l < 10).unwrap_or_else(|| usage()),
             "-c" => {
                 a.colors = match val().as_str() {
@@ -119,6 +143,11 @@ fn parse_args(v: &[String]) -> Args {
     if pos.is_empty() {
         usage();
     }
+    // One side alone: a sheet of the A series.
+    a.flow.size = match paper {
+        (None, None) => None,
+        (w, h) => Some((w.unwrap_or_else(|| h.unwrap_or(0.0) / 2f32.sqrt()), h.unwrap_or_else(|| w.unwrap_or(0.0) * 2f32.sqrt()))),
+    };
     a.file = pos[0].clone();
     if a.threads > 0 {
         mucraft::codec::set_threads(a.threads);
@@ -186,13 +215,14 @@ fn open_with(a: &Args, locked: fn(&Document) -> bool) -> Document {
 }
 
 /// Opens non-PDF documents (images, CBZ, SVG, XPS, EPUB); None for PDF.
-fn open_other(file: &str) -> Option<mucraft::AnyDocument> {
+fn open_other(a: &Args) -> Option<mucraft::AnyDocument> {
+    let file = &a.file;
     let mut head = Vec::new();
     std::fs::File::open(file).ok()?.take(1024).read_to_end(&mut head).ok()?;
     if head.windows(5).any(|w| w == b"%PDF-") {
         return None;
     }
-    match mucraft::AnyDocument::open(file) {
+    match mucraft::AnyDocument::open_with(file, &a.flow) {
         Ok(d) => Some(d),
         Err(e) => {
             eprintln!("error: cannot open {file}: {e}");
@@ -212,7 +242,7 @@ fn other_info(file: &str, d: &mucraft::AnyDocument) {
 }
 
 fn cmd_info(a: &Args) {
-    if let Some(d) = open_other(&a.file) {
+    if let Some(d) = open_other(a) {
         return other_info(&a.file, &d);
     }
     let doc = open_pages(a);
@@ -257,7 +287,7 @@ fn tell(doc: &Document) {
 
 /// Writes a document of any kind as a PDF file.
 fn cmd_convert(a: &Args) {
-    let doc = open_other(&a.file).unwrap_or_else(|| mucraft::AnyDocument::Pdf(open(a)));
+    let doc = open_other(a).unwrap_or_else(|| mucraft::AnyDocument::Pdf(open(a)));
     let pages = parse_pages(a.pages.as_deref(), doc.page_count());
     let name = a.out.clone().unwrap_or_else(|| format!("{}.pdf", a.file.rsplit_once('.').filter(|(_, e)| !e.contains('/')).map_or(a.file.as_str(), |(b, _)| b)));
     if std::fs::canonicalize(&name).is_ok_and(|o| std::fs::canonicalize(&a.file).is_ok_and(|i| i == o)) {
@@ -303,7 +333,7 @@ fn cmd_extract(a: &Args) {
 }
 
 fn cmd_bench(a: &Args) {
-    if let Some(d) = open_other(&a.file) {
+    if let Some(d) = open_other(a) {
         let pages = parse_pages(a.pages.as_deref(), d.page_count());
         let opts = RenderOptions { zoom: a.dpi / 72.0, ..Default::default() };
         let t = Instant::now();

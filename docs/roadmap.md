@@ -89,7 +89,7 @@ O'lchov mezonni aniqlashtirdi: MuPDF va PDFium bir-biridan o'rtacha 5,2/255 farq
 - ☑ `show` (obyekt, xref, stream, bookmark), `pages`, `trace`, `poster`
 - ☑ `run`: skript hujjat ochadi, o'qiydi, chizadi, o'zgartiradi va saqlaydi
 - ☑ Sahifa tanlash (`clean in out 3,1,1`): tartib, takror; bookmark, forma va sahifa raqamlari saqlanadi
-- ☐ Reflow: EPUB va HTML uchun sahifa o'lchami va shrift kattaligi (hozir EPUB doim 420×595)
+- ☑ Reflow: kitob, HTML, Markdown va matn uchun sahifa o'lchami, shrift kattaligi, o'z CSS'i (`-W -H -S -U -X`)
 
 Tayyor: korpusda o'rtacha farq ≤ 1,5/255, mutool buyruqlarining barchasiga muqobil bor.
 

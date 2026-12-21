@@ -11,6 +11,8 @@ mucraft draw  -F stext file.pdf              # every character with its place, f
 mucraft draw  -o file.html file.pdf          # pages that look like the original; xhtml: paragraphs and headings
 mucraft draw  -T 8 -r 300 -o p%d.png big.pdf   # on 8 threads (default: all cores)
 mucraft convert -o out.pdf letter.docx       # any document as PDF (default: letter.pdf)
+mucraft convert -W 300 -H 450 -S 14 book.epub   # books, web pages, Markdown and text on this paper, in this size of text (points)
+mucraft draw  -X -U my.css -o p%d.png book.epub  # without the styles of the document, with those of a file
 mucraft text  -p secret encrypted.pdf
 mucraft show  file.pdf trailer/Info 12 pages/1/Resources   # objects; also xref, outline, grep (one object a line)
 mucraft show  -b file.pdf pages/1/Contents   # the data of a stream; -e: as it is in the file

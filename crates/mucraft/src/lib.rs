@@ -29,7 +29,7 @@ pub mod text;
 pub mod util;
 
 pub use error::{Error, Result};
-pub use formats::AnyDocument;
+pub use formats::{AnyDocument, Flow};
 pub use geom::{IRect, Matrix, Point, Rect};
 pub use pdf::document::Document;
 pub use pdf::page::Page;

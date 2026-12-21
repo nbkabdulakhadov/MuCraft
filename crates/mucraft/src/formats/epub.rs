@@ -5,18 +5,18 @@
 use super::web::{WebDocument, Options, BOOK};
 use super::xml::{self, Element, Node};
 use super::zip::Zip;
-use super::PagedDocument;
+use super::{Flow, PagedDocument};
 use crate::error::{Error, Result};
 
 /// Pages of books start at the edge of their paper's margin.
 const PLAIN: &str = "body { margin: 0 }";
 
-fn options<'a>(kind: &'static str, css: &'a str) -> Options<'a> {
-    Options { kind, paper: BOOK, print: false, css, quirks: 0 }
+fn options<'a>(kind: &'static str, css: &'a str, flow: &'a Flow) -> Options<'a> {
+    Options { kind, paper: BOOK, print: false, css, quirks: 0, flow }
 }
 
 /// Opens an EPUB package.
-pub fn open(zip: Zip) -> Result<Box<dyn PagedDocument>> {
+pub fn open(zip: Zip, flow: &Flow) -> Result<Box<dyn PagedDocument>> {
     let container = zip.read_name("META-INF/container.xml").and_then(|d| xml::parse(&xml::decode_text(&d)));
     let path = container
         .as_ref()
@@ -37,7 +37,7 @@ pub fn open(zip: Zip) -> Result<Box<dyn PagedDocument>> {
     if spine.is_empty() {
         return Err(Error::Syntax("EPUB has an empty spine".into()));
     }
-    let d = WebDocument::chapters(get("title"), get("creator"), &spine, &|p| zip.read_name(p), &options("EPUB", PLAIN));
+    let d = WebDocument::chapters(get("title"), get("creator"), &spine, &|p| zip.read_name(p), &options("EPUB", PLAIN, flow));
     Ok(Box::new(d))
 }
 
@@ -68,9 +68,9 @@ impl Book {
 
 
 impl Book {
-    pub fn open(&self) -> WebDocument {
+    pub fn open(&self, flow: &Flow) -> WebDocument {
         let css = [PLAIN, self.css].concat();
-        WebDocument::chapters(self.title.clone(), self.author.clone(), &self.spine, &|p| self.files.get(p).cloned(), &options(self.kind, &css))
+        WebDocument::chapters(self.title.clone(), self.author.clone(), &self.spine, &|p| self.files.get(p).cloned(), &options(self.kind, &css, flow))
     }
 }
 
@@ -96,11 +96,11 @@ td, th { padding: 2px }
 ";
 
 /// Opens a FictionBook 2 document.
-pub fn open_fb2(data: &[u8]) -> Result<WebDocument> {
+pub fn open_fb2(data: &[u8], flow: &Flow) -> Result<WebDocument> {
     let root = xml::parse(&super::html::decode(data)).ok_or_else(|| Error::Syntax("bad FictionBook XML".into()))?;
     let html = fb2_to_html(&root);
     let css = [PLAIN, FB2_CSS].concat();
-    let mut d = WebDocument::open(&html, "book.fb2", &|_| None, &options("FB2", &css));
+    let mut d = WebDocument::open(&html, "book.fb2", &|_| None, &options("FB2", &css, flow));
     let info = root.find("title-info");
     let get = |n: &str| info.and_then(|i| i.find(n)).map(|t| t.text().split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
     (d.info.title, d.info.author) = (get("book-title"), get("author"));
@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn fiction_book() {
-        let d = open_fb2("<FictionBook><description><title-info><author><first-name>A</first-name><last-name>B</last-name></author><book-title>Kitob</book-title></title-info></description><body><section id='s1'><title><p>Bir</p></title><p>matn <emphasis>urg'u</emphasis></p><poem><stanza><v>qator</v></stanza></poem></section><section><title><p>Ikki</p></title><p>oxiri</p></section></body><body name='notes'><section id='n1'><p>izoh</p></section></body></FictionBook>".as_bytes()).unwrap();
+        let d = open_fb2("<FictionBook><description><title-info><author><first-name>A</first-name><last-name>B</last-name></author><book-title>Kitob</book-title></title-info></description><body><section id='s1'><title><p>Bir</p></title><p>matn <emphasis>urg'u</emphasis></p><poem><stanza><v>qator</v></stanza></poem></section><section><title><p>Ikki</p></title><p>oxiri</p></section></body><body name='notes'><section id='n1'><p>izoh</p></section></body></FictionBook>".as_bytes(), &Flow::default()).unwrap();
         assert_eq!((d.info().title, d.page_count()), ("Kitob".into(), 3));
         assert_eq!(d.page_text(0), "Bir\nmatn urg'u\nqator\n");
         assert_eq!(d.page_text(2), "izoh\n");

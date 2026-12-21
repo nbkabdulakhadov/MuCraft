@@ -358,6 +358,8 @@ pub struct Maker<'a> {
     depth: u32,
     /// Laid out as old browsers did.
     old: bool,
+    /// Without the styles of elements.
+    pub plain: bool,
 }
 
 /// The sheet of the browser itself.
@@ -377,7 +379,7 @@ impl<'a> Maker<'a> {
             let x = Index::new(&s);
             (s, x)
         });
-        Maker { dom, sheets, fonts, load, path: path.into(), media, rem: 16.0, counters: Vec::new(), level: 0, quotes: 0, pics: RefCell::default(), css, depth: 0, old: quirks > 1 }
+        Maker { dom, sheets, fonts, load, path: path.into(), media, rem: 16.0, counters: Vec::new(), level: 0, quotes: 0, pics: RefCell::default(), css, depth: 0, old: quirks > 1, plain: false }
     }
 
     /// The declarations for an element (or for a part that rules add to
@@ -417,7 +419,7 @@ impl<'a> Maker<'a> {
         if pseudo.is_none() {
             let hints = hints(self.dom, e);
             own.extend(hints.into_iter().map(|d| ((1, 0, (0, 0, 0), 0), d)));
-            if let Some(s) = it.el.attr("style") {
+            if let Some(s) = it.el.attr("style").filter(|_| !self.plain) {
                 own.extend(super::css::declarations(s).into_iter().map(|d| ((if d.important { 5 } else { 3 }, 0, (0, 0, 0), 0), d)));
             }
         }

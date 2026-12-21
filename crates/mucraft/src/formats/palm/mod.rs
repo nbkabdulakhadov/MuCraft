@@ -7,6 +7,7 @@ mod ereader;
 mod mobi;
 mod plucker;
 
+use super::Flow;
 use super::epub::Book;
 use super::web::WebDocument;
 use super::office::word::escape;
@@ -51,7 +52,7 @@ impl<'a> Records<'a> {
 }
 
 /// A document in a database of Palm OS, told by its type and creator.
-pub fn open(d: &[u8]) -> Option<Result<WebDocument>> {
+pub fn open(d: &[u8], flow: &Flow) -> Option<Result<WebDocument>> {
     let kind = d.get(60..68)?;
     if !matches!(kind, b"TEXtREAd" | b"TEXtTlDc" | b"TEXtTlPt" | b"zTXTGPlm" | b"PNRdPPrs" | b"PDctPPrs" | b"DataPlkr" | b"BOOKMOBI" | b"TEXtMOBI") {
         return None;
@@ -69,7 +70,7 @@ pub fn open(d: &[u8]) -> Option<Result<WebDocument>> {
         if b.title.is_empty() {
             b.title = name;
         }
-        b.open()
+        b.open(flow)
     }))
 }
 
@@ -256,7 +257,7 @@ mod tests {
 
     pub fn pages(kind: &[u8; 8], records: &[Vec<u8>]) -> Vec<String> {
         use crate::formats::PagedDocument;
-        let b = open(&database(kind, records)).unwrap().unwrap();
+        let b = open(&database(kind, records), &Flow::default()).unwrap().unwrap();
         (0..b.page_count()).map(|i| b.page_text(i)).collect()
     }
 

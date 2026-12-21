@@ -635,7 +635,7 @@ mod tests {
         assert_eq!(pages(b"BOOKMOBI", &[head(6, t.len(), 1), t.into()]), ["One to there\n", "Twö\n"]);
         let mut locked = head(6, 10, 1);
         locked[13] = 2;
-        assert!(super::super::open(&super::super::tests::database(b"BOOKMOBI", &[locked, vec![0; 10]])).unwrap().is_err());
+        assert!(super::super::open(&super::super::tests::database(b"BOOKMOBI", &[locked, vec![0; 10]]), &Default::default()).unwrap().is_err());
     }
 
     /// An index of entries that have all tags once.
@@ -690,7 +690,7 @@ mod tests {
         let r = [h, text.into(), f0, f1, s0, s1, fdst];
         assert_eq!(pages(b"BOOKMOBI", &r), ["first link\n", "second\n"]);
         use crate::formats::{PagedDocument, Target};
-        let d = super::super::open(&super::super::tests::database(b"BOOKMOBI", &r)).unwrap().unwrap();
+        let d = super::super::open(&super::super::tests::database(b"BOOKMOBI", &r), &Default::default()).unwrap().unwrap();
         assert!(matches!(d.links(0)[..], [crate::formats::Link { target: Target::Page(1, _), .. }]), "{:?}", d.links(0));
     }
 
