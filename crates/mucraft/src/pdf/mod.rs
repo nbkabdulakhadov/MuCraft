@@ -3,7 +3,10 @@
 pub mod acrobat;
 pub mod copy;
 pub mod document;
+pub mod edit;
 pub mod extract;
+pub mod files;
+pub mod flatten;
 pub mod forms;
 pub mod incremental;
 pub mod javascript;

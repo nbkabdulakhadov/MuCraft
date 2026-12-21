@@ -186,7 +186,7 @@ fn parse_da(da: &str) -> (String, f32, String) {
 }
 
 /// Builds an appearance stream for a text/choice widget.
-fn text_appearance(doc: &Document, widget: &Dict, field: &Dict, af: &Dict, value: &str) -> Option<Object> {
+pub(super) fn text_appearance(doc: &Document, widget: &Dict, field: &Dict, af: &Dict, value: &str) -> Option<Object> {
     let rect = widget.get(b"Rect").and_then(|r| doc.rect(r))?;
     let (w, h) = (rect.width(), rect.height());
     let da = field

@@ -102,8 +102,9 @@ Avval poydevor:
 
 Keyin amallar (CLI nomi = stage nomi = route nomi):
 
-- ☐ `split` (`-r`, `-n`, `-e`; papka yoki ZIP)
-- ◐ `select` (engine tayyor: `pdf/pages.rs`, takror va bo'sh sahifa bilan; buyruq kerak), `delete`, `insert`, `rotate`, `crop` (oq chegarani avtomatik kesish)
+- ☑ Amallar moduli `ops`: Gotenberg 9 stage'lari bilan bir xil nom va parametrlar, tartib qoidalari, `dropSignatures`, `pipe` buyrug'i
+- ☑ `split` (`-r`, `-n`, `-e`; papka yoki ZIP)
+- ☑ `select`, `delete`, `insert`, `rotate`, `crop` (oq chegarani avtomatik kesish); `merge` endi bookmark, forma, teg, qatlam va ilovalarni ham birlashtiradi
 - ◐ `stamp-text` ({page}, {pages}, joy, shrift, burchak, shaffoflik, tile), `stamp-image`, `stamp-pdf`
 - ☐ `compose` (n-up, yorliqlar)
 - ◐ `set-metadata`, `set-bookmarks`, `attach`, `detach`, `extract-attachments` — hozir faqat JS API orqali; ☐ `clear-metadata`

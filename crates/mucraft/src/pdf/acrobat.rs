@@ -10,6 +10,7 @@
 //! players are logged and do nothing.
 
 use super::document::Document;
+use super::edit::Edit;
 use super::object::{Bytes, Dict, ObjRef, Object, Stream};
 use crate::font::encodings::decode_pdf_text_string;
 use crate::geom::{Matrix, Rect};
@@ -954,51 +955,25 @@ impl Model {
     fn files(&self) -> std::cell::RefMut<'_, Vec<FileState>> {
         if self.e.borrow().files.is_none() {
             let doc = &self.doc;
-            let mut list = Vec::new();
-            let cat = doc.catalog();
-            let names = doc.dict_get(&cat, b"Names");
-            if let Some(ef) = names.as_dict().map(|n| doc.dict_get(n, b"EmbeddedFiles")) {
-                let mut stack = vec![ef];
-                let mut guard = 0;
-                while let Some(node) = stack.pop() {
-                    guard += 1;
-                    if guard > 10_000 {
-                        break;
+            let list = super::files::list(doc)
+                .into_iter()
+                .map(|f| {
+                    let st = super::files::stream(doc, &f.spec);
+                    let params = st.as_ref().and_then(|s| s.as_stream()).map(|s| doc.dict_get(&s.dict, b"Params")).and_then(|p| p.as_dict().cloned()).unwrap_or_default();
+                    let date = |k: &[u8]| params.get(k).and_then(|o| text_of(doc, o)).and_then(|t| parse_pdf_date(&t));
+                    FileState {
+                        name: f.name,
+                        spec: Some(f.spec),
+                        desc: f.desc,
+                        mime: f.mime,
+                        data: None,
+                        size: doc.dict_get_int(&params, b"Size").map(|s| s as usize).unwrap_or(0),
+                        created: date(b"CreationDate"),
+                        modified: date(b"ModDate"),
+                        changed: false,
                     }
-                    let Some(nd) = node.as_dict() else { continue };
-                    if let Some(arr) = doc.dict_get(nd, b"Names").as_array() {
-                        for pair in arr.chunks(2) {
-                            if pair.len() != 2 {
-                                continue;
-                            }
-                            let name = text_of(doc, &pair[0]).unwrap_or_default();
-                            let spec = doc.resolve(&pair[1]);
-                            let sd = spec.as_dict().cloned().unwrap_or_default();
-                            let ef = doc.dict_get(&sd, b"EF");
-                            let stream = ef.as_dict().map(|e| doc.dict_get(e, b"UF")).filter(|o| !o.is_null()).or_else(|| ef.as_dict().map(|e| doc.dict_get(e, b"F")));
-                            let st = stream.as_ref().and_then(|s| s.as_stream().cloned());
-                            let params = st.as_ref().map(|s| doc.dict_get(&s.dict, b"Params")).and_then(|p| p.as_dict().cloned()).unwrap_or_default();
-                            let date = |k: &[u8]| params.get(k).and_then(|o| text_of(doc, o)).and_then(|t| parse_pdf_date(&t));
-                            list.push(FileState {
-                                name,
-                                spec: Some(pair[1].clone()),
-                                desc: sd.get(b"Desc").and_then(|o| text_of(doc, o)).unwrap_or_default(),
-                                mime: st.as_ref().and_then(|s| s.dict.get_name(b"Subtype")).map(|n| String::from_utf8_lossy(n).replace("#2F", "/")).unwrap_or_default(),
-                                data: None,
-                                size: doc.dict_get_int(&params, b"Size").map(|s| s as usize).unwrap_or(0),
-                                created: date(b"CreationDate"),
-                                modified: date(b"ModDate"),
-                                changed: false,
-                            });
-                        }
-                    }
-                    if let Some(kids) = doc.dict_get(nd, b"Kids").as_array() {
-                        for k in kids.iter().rev() {
-                            stack.push(doc.resolve(k));
-                        }
-                    }
-                }
-            }
+                })
+                .collect();
             self.e.borrow_mut().files = Some(list);
         }
         std::cell::RefMut::map(self.e.borrow_mut(), |e| e.files.as_mut().unwrap())
@@ -1013,12 +988,7 @@ impl Model {
         if let Some(d) = data {
             return Some(d);
         }
-        let doc = &self.doc;
-        let sd = doc.resolve(&spec?);
-        let ef = doc.dict_get(sd.as_dict()?, b"EF");
-        let st = ef.as_dict().map(|e| doc.dict_get(e, b"UF")).filter(|o| !o.is_null()).or_else(|| ef.as_dict().map(|e| doc.dict_get(e, b"F")))?;
-        let s = st.as_stream()?;
-        doc.decode_stream(s).ok()
+        super::files::data(&self.doc, &spec?)
     }
 
     // ---- bookmarks ----
@@ -1587,71 +1557,14 @@ fn synthesize(d: &mut Dict) -> Option<Object> {
 // ---------------------------------------------------------------------------
 // Writing the changes back
 
-struct Out<'a> {
-    doc: &'a Document,
-    changes: &'a mut HashMap<ObjRef, Object>,
-    next: &'a mut u32,
-}
-
-impl Out<'_> {
-    fn get(&self, r: ObjRef) -> Object {
-        self.changes.get(&r).cloned().unwrap_or_else(|| self.doc.get(r))
-    }
-    fn dict(&self, r: ObjRef) -> Dict {
-        self.get(r).as_dict().cloned().unwrap_or_default()
-    }
-    fn alloc(&mut self) -> ObjRef {
-        let r = ObjRef::new(*self.next, 0);
-        *self.next += 1;
-        r
-    }
-    fn add(&mut self, o: Object) -> ObjRef {
-        let r = self.alloc();
-        self.changes.insert(r, o);
-        r
-    }
-    fn set(&mut self, r: ObjRef, o: Object) {
-        self.changes.insert(r, o);
-    }
-    fn stream(&mut self, dict: Dict, data: Vec<u8>) -> ObjRef {
-        let mut dict = dict;
-        let z = crate::filter::flate_encode(&data, 6);
-        let data = if z.len() < data.len() {
-            dict.set(b"Filter", Object::name(b"FlateDecode"));
-            z
-        } else {
-            data
-        };
-        dict.set(b"Length", Object::Int(data.len() as i64));
-        self.add(Object::Stream(Arc::new(Stream { dict, raw: Bytes::from_vec(data), id: None })))
-    }
-}
-
-/// A dictionary entry: an indirect one is changed in place (its reference
-/// returned), a direct one is returned for the caller to store.
-fn sub_dict(out: &Out, parent: &Dict, key: &[u8]) -> (Option<ObjRef>, Dict) {
-    match parent.get(key) {
-        Some(Object::Ref(r)) => (Some(*r), out.dict(*r)),
-        Some(o) => (None, o.as_dict().cloned().unwrap_or_default()),
-        None => (None, Dict::new()),
-    }
-}
-
-fn put_sub(out: &mut Out, parent: &mut Dict, key: &[u8], r: Option<ObjRef>, d: Dict) {
-    match r {
-        Some(r) => out.set(r, Object::from(d)),
-        None => parent.set(key, Object::from(d)),
-    }
-}
-
 impl Model {
     /// Adds the script changes to `changes` (new objects numbered from
     /// `next`); returns a new document information dictionary when one had
     /// to be created (the trailer must point to it).
     pub fn apply(&self, changes: &mut HashMap<ObjRef, Object>, next: &mut u32) -> Option<ObjRef> {
         let doc = &self.doc;
-        let mut out = Out { doc, changes, next };
         let root = doc.trailer().get(b"Root").and_then(|o| o.as_ref())?;
+        let mut out = Edit::with(doc, std::mem::take(changes), *next);
         let mut cat = out.dict(root);
         let cat0 = cat.clone();
         let mut new_info = None;
@@ -1659,7 +1572,7 @@ impl Model {
 
         // Page dictionaries (original pages by number, new ones created).
         let mut page_dicts: HashMap<PageKey, (Option<ObjRef>, Dict)> = HashMap::new();
-        let page_dict = |out: &Out, k: PageKey, cache: &mut HashMap<PageKey, (Option<ObjRef>, Dict)>| {
+        let page_dict = |out: &Edit, k: PageKey, cache: &mut HashMap<PageKey, (Option<ObjRef>, Dict)>| {
             if !cache.contains_key(&k) {
                 let v = match k {
                     PageKey::Orig(i) => match self.page_dict(i) {
@@ -1762,11 +1675,11 @@ impl Model {
                 let ap = doc.resolve(ad.get(b"AP").unwrap_or(&Object::Null));
                 let Some(apd) = ap.as_dict() else { continue };
                 let mut n = apd.get(b"N").cloned().unwrap_or(Object::Null);
-                if let Some(states) = doc.resolve(&n).as_dict().filter(|_| out.get_stream(&n).is_none()) {
+                if let Some(states) = doc.resolve(&n).as_dict().filter(|_| out.stream_of(&n).is_none()) {
                     let Some(st) = ad.get_name(b"AS") else { continue };
                     n = states.get(st).cloned().unwrap_or(Object::Null);
                 }
-                let Some(s) = out.get_stream(&n) else { continue };
+                let Some(s) = out.stream_of(&n) else { continue };
                 let Some(rect) = ad.get(b"Rect").and_then(|x| doc.rect(x)) else { continue };
                 let bbox = s.dict.get(b"BBox").and_then(|b| doc.rect(b)).unwrap_or(rect);
                 let fm = doc.dict_get(&s.dict, b"Matrix").to_f32_array::<6>().map(Matrix::from_array).unwrap_or_default();
@@ -1964,8 +1877,8 @@ impl Model {
         // ---- optional content ----
         if e.ocg_dirty {
             if let Some(ocgs) = &e.ocgs {
-                let (ocp_ref, mut ocp) = sub_dict(&out, &cat, b"OCProperties");
-                let (d_ref, mut dd) = sub_dict(&out, &ocp, b"D");
+                let (ocp_ref, mut ocp) = out.sub(&cat, b"OCProperties");
+                let (d_ref, mut dd) = out.sub(&ocp, b"D");
                 let base_on = dd.get_name(b"BaseState") != Some(b"OFF");
                 let on: Vec<Object> = ocgs.iter().filter(|g| g.init).map(|g| Object::Ref(g.r)).collect();
                 let off: Vec<Object> = ocgs.iter().filter(|g| !g.init).map(|g| Object::Ref(g.r)).collect();
@@ -1985,8 +1898,8 @@ impl Model {
                 if let Some(order) = &e.ocg_order {
                     dd.set(b"Order", order.clone());
                 }
-                put_sub(&mut out, &mut ocp, b"D", d_ref, dd);
-                put_sub(&mut out, &mut cat, b"OCProperties", ocp_ref, ocp);
+                out.put(&mut ocp, b"D", d_ref, dd);
+                out.put(&mut cat, b"OCProperties", ocp_ref, ocp);
                 for g in ocgs.iter().filter(|g| g.renamed) {
                     let mut gd = out.dict(g.r);
                     gd.set(b"Name", pdf_text(&g.name));
@@ -2077,22 +1990,7 @@ impl Model {
                     };
                     pairs.push((f.name.clone(), spec));
                 }
-                pairs.sort_by(|a, b| a.0.cmp(&b.0));
-                let (names_ref, mut names) = sub_dict(&out, &cat, b"Names");
-                if pairs.is_empty() {
-                    names.remove(b"EmbeddedFiles");
-                } else {
-                    let mut arr = Vec::new();
-                    for (n, s) in pairs {
-                        arr.push(pdf_text(&n));
-                        arr.push(s);
-                    }
-                    let mut tree = Dict::new();
-                    tree.set(b"Names", Object::from(arr));
-                    let tr = out.add(Object::from(tree));
-                    names.set(b"EmbeddedFiles", Object::Ref(tr));
-                }
-                put_sub(&mut out, &mut cat, b"Names", names_ref, names);
+                super::files::store(&mut out, &mut cat, pairs);
             }
         }
 
@@ -2100,7 +1998,7 @@ impl Model {
         if e.marks_dirty {
             if let Some(marks) = &e.marks {
                 let mut refs: Vec<Option<ObjRef>> = vec![None; marks.len()];
-                fn assign(marks: &[Mark], i: usize, refs: &mut Vec<Option<ObjRef>>, out: &mut Out) {
+                fn assign(marks: &[Mark], i: usize, refs: &mut Vec<Option<ObjRef>>, out: &mut Edit) {
                     for &c in &marks[i].children {
                         if marks[c].alive {
                             refs[c] = Some(out.alloc());
@@ -2190,6 +2088,7 @@ impl Model {
         if !dict_eq(&cat, &cat0) {
             out.set(root, Object::from(cat));
         }
+        (*changes, *next) = (out.changes, out.next);
         new_info
     }
 
@@ -2199,16 +2098,6 @@ impl Model {
             let (_, d, _) = self.page_dict(i)?;
             self.doc.dict_get(&d, b"Annots").as_array()?.iter().any(|x| x.as_ref() == Some(r)).then_some(PageKey::Orig(i))
         })
-    }
-}
-
-impl Out<'_> {
-    fn get_stream(&self, o: &Object) -> Option<Arc<Stream>> {
-        match o {
-            Object::Ref(r) => self.get(*r).as_stream().cloned(),
-            Object::Stream(s) => Some(s.clone()),
-            _ => None,
-        }
     }
 }
 

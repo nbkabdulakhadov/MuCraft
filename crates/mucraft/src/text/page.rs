@@ -137,6 +137,7 @@ struct Reader {
     fonts: FxHashMap<usize, SubstKey>,
     images: bool,
     pictures: Vec<(usize, Block)>,
+    filled: super::Filled,
 }
 
 impl Reader {
@@ -217,7 +218,8 @@ impl Device for Reader {
     fn clip_path(&mut self, _: &Path, _: bool, _: &Matrix) {}
     fn clip_stroke_path(&mut self, _: &Path, _: &StrokeState, _: &Matrix) {}
     fn fill_text(&mut self, run: &TextRun, ps: &PaintState) {
-        self.record(run, solid(&ps.paint), ps.alpha)
+        self.record(run, solid(&ps.paint), ps.alpha);
+        self.filled.note(run);
     }
     fn fill_text_bold(&mut self, run: &TextRun, _: f32, ps: &PaintState) {
         let from = self.more.len();
@@ -232,7 +234,9 @@ impl Device for Reader {
         }
     }
     fn stroke_text(&mut self, run: &TextRun, _: &StrokeState, _: &Matrix, ps: &PaintState) {
-        self.record(run, solid(&ps.paint), ps.alpha)
+        if !self.filled.is(run) {
+            self.record(run, solid(&ps.paint), ps.alpha)
+        }
     }
     fn clip_text(&mut self, _: &[TextRun]) {}
     fn ignore_text(&mut self, run: &TextRun) {

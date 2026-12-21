@@ -2,7 +2,7 @@
 //! streams are compressed anew in the best way found, everything else goes
 //! into object streams. Nothing that is shown changes.
 
-use super::pages::{by_number, Leaf};
+use super::pages::Leaf;
 use super::copy::{put, put_dict, Changes, Output};
 use super::document::Document;
 use super::object::{Bytes, Dict, ObjRef, Object, Stream};
@@ -466,7 +466,8 @@ pub fn pages(doc: &Document, which: Option<&[usize]>, effort: Effort) -> crate::
         None => Ok(smallest(doc, &Changes::new(), effort)),
         Some(p) => {
             let leaves: Vec<Leaf> = p.iter().map(|p| Leaf::copy(*p)).collect();
-            Ok(smallest(doc, &by_number(super::pages::changes(doc, &leaves)?), effort))
+            let e = super::pages::gather(&[doc], &leaves, None)?;
+            Ok(smallest(doc, &e.changes.into_iter().map(|(r, o)| (r.num, o)).collect(), effort))
         }
     }
 }

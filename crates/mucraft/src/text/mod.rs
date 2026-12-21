@@ -39,6 +39,23 @@ impl TextChar {
 #[derive(Default)]
 pub struct TextDevice {
     pub chars: Vec<TextChar>,
+    filled: Filled,
+}
+
+/// The text that was filled last: its outline may be drawn over it, which is
+/// the same text once more.
+#[derive(Default)]
+pub(crate) struct Filled(Vec<Matrix>);
+
+impl Filled {
+    pub(crate) fn note(&mut self, run: &TextRun) {
+        self.0.clear();
+        self.0.extend(run.glyphs.iter().map(|g| g.trm));
+    }
+
+    pub(crate) fn is(&self, run: &TextRun) -> bool {
+        !run.glyphs.is_empty() && self.0.iter().eq(run.glyphs.iter().map(|g| &g.trm))
+    }
 }
 
 impl TextDevice {
@@ -62,10 +79,16 @@ impl Device for TextDevice {
     fn clip_path(&mut self, _: &Path, _: bool, _: &Matrix) {}
     fn clip_stroke_path(&mut self, _: &Path, _: &StrokeState, _: &Matrix) {}
     fn fill_text(&mut self, run: &TextRun, _: &PaintState) {
-        self.record(run)
+        self.record(run);
+        self.filled.note(run);
+    }
+    fn fill_text_bold(&mut self, run: &TextRun, _: f32, ps: &PaintState) {
+        self.fill_text(run, ps)
     }
     fn stroke_text(&mut self, run: &TextRun, _: &StrokeState, _: &Matrix, _: &PaintState) {
-        self.record(run)
+        if !self.filled.is(run) {
+            self.record(run)
+        }
     }
     fn clip_text(&mut self, runs: &[TextRun]) {
         // Runs added to the clip were already recorded when filled/stroked;
@@ -210,4 +233,25 @@ pub fn extract_text(page: &Page) -> String {
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::pdf::document::Document;
+
+    /// Text with an outline of its own is one text, also cut into runs.
+    #[test]
+    fn filled_and_stroked() {
+        let c = "BT /F 20 Tf 2 Tr 10 50 Td [(T) 60 (itle)] TJ 1 Tr 0 -30 Td (outline) Tj 0 Tr 0 -10 Td (aa) Tj ET";
+        let s = format!(
+            "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+             3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>\nendobj\n\
+             4 0 obj\n<< /Length {} >>\nstream\n{c}\nendstream\nendobj\ntrailer << /Root 1 0 R /Size 5 >>\n",
+            c.len()
+        );
+        let doc = Document::from_bytes(s.into_bytes()).unwrap();
+        assert_eq!(super::extract_text(&doc.page(0).unwrap()).split_whitespace().collect::<Vec<_>>(), ["Title", "outline", "aa"]);
+        let t = super::page::read(&crate::AnyDocument::Pdf(doc), 0, false).unwrap();
+        assert!(super::page::Form::Xhtml.page(&t, 1, true).contains("<p>Title\noutline\n"));
+    }
 }

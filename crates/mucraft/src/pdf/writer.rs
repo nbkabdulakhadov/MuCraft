@@ -428,92 +428,17 @@ pub fn clean_parts(doc: &Document, pages: Option<&[usize]>, opts: WriteOptions) 
     }
 }
 
-/// Builds a new document from pages of several documents.
+/// The first document with pages of all of them.
 pub fn merge(inputs: &[(Document, Vec<usize>)], opts: WriteOptions) -> Result<Vec<u8>> {
     merge_parts(inputs, opts).map(Output::into_vec)
 }
 
 /// The same, in pieces that can be written to a file at once.
 pub fn merge_parts(inputs: &[(Document, Vec<usize>)], opts: WriteOptions) -> Result<Output> {
-    let docs: Vec<Document> = inputs.iter().map(|(d, _)| d.clone()).collect();
-    let mut w = PdfWriter::new(docs, opts);
-    // Unselected pages, the old page tree and catalog must not be dragged in
-    // through links or /Parent chains: map them to null.
-    for (di, (doc, pages)) in inputs.iter().enumerate() {
-        let keep: std::collections::HashSet<usize> = pages.iter().copied().collect();
-        if let Some(r) = doc.trailer().get(b"Root").and_then(|o| o.as_ref()) {
-            w.overrides.insert((di, r), Object::Null);
-        }
-        for i in 0..doc.page_count() {
-            let Ok(node) = doc.page_node(i) else { continue };
-            if !keep.contains(&i) {
-                if let Some(r) = node.id {
-                    w.overrides.insert((di, r), Object::Null);
-                }
-            }
-            let mut parent = node.dict.get(b"Parent").and_then(|o| o.as_ref());
-            let mut guard = 0;
-            while let Some(pr) = parent {
-                guard += 1;
-                if guard > 64 || w.overrides.contains_key(&(di, pr)) {
-                    break;
-                }
-                w.overrides.insert((di, pr), Object::Null);
-                parent = doc.get(pr).as_dict().and_then(|d| d.get(b"Parent").and_then(|o| o.as_ref()));
-            }
-        }
-    }
-    let pages_num = w.alloc();
-    let mut kids = Vec::new();
-    for (di, (doc, pages)) in inputs.iter().enumerate() {
-        for &pi in pages {
-            let node = doc.page_node(pi)?.clone();
-            let mut d = (*node.dict).clone();
-            // Make inherited attributes explicit.
-            if let Some(r) = &node.resources {
-                d.set(b"Resources", r.clone());
-            }
-            if let Some(m) = &node.media_box {
-                d.set(b"MediaBox", m.clone());
-            }
-            if let Some(c) = &node.crop_box {
-                d.set(b"CropBox", c.clone());
-            }
-            if node.rotate != 0 {
-                d.set(b"Rotate", Object::Int(node.rotate));
-            }
-            d.remove(b"Parent");
-            // Annotations pointing at other pages (/P, /Dest) may drag those in; drop /P.
-            let mut nd = match w.import(di, &Object::from(d)) {
-                Object::Dict(x) => (*x).clone(),
-                _ => Dict::new(),
-            };
-            nd.set(b"Parent", Object::Ref(ObjRef::new(pages_num, 0)));
-            nd.set(b"Type", Object::name(b"Page"));
-            let num = match node.id {
-                Some(r) => {
-                    // Reuse the mapping so links to this page resolve.
-                    let n = w.map_ref(di, r);
-                    w.queue.retain(|q| q.2 != n);
-                    n
-                }
-                None => w.alloc(),
-            };
-            w.set(num, Object::from(nd));
-            kids.push(Object::Ref(ObjRef::new(num, 0)));
-        }
-    }
-    let count = kids.len() as i64;
-    let mut pd = Dict::new();
-    pd.set(b"Type", Object::name(b"Pages"));
-    pd.set(b"Kids", Object::from(kids));
-    pd.set(b"Count", Object::Int(count));
-    w.set(pages_num, Object::from(pd));
-    let mut cat = Dict::new();
-    cat.set(b"Type", Object::name(b"Catalog"));
-    cat.set(b"Pages", Object::Ref(ObjRef::new(pages_num, 0)));
-    let root = w.add(Object::from(cat));
-    Ok(w.write_parts(root, None))
+    use super::pages::{gather, Leaf};
+    let docs: Vec<&Document> = inputs.iter().map(|(d, _)| d).collect();
+    let leaves: Vec<Leaf> = inputs.iter().enumerate().flat_map(|(doc, (_, pages))| pages.iter().map(move |p| Leaf { doc, ..Leaf::copy(*p) })).collect();
+    gather(&docs, &leaves, None)?.rewrite(opts)
 }
 
 #[cfg(test)]

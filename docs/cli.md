@@ -27,6 +27,13 @@ mucraft clean -z in.pdf out.pdf 1-10        # rewrite (compressed), first 10 pag
 mucraft clean in.pdf out.pdf 3,1,1,N-5      # pages in any order, also more than once
 mucraft clean -s in.pdf small.pdf           # the smallest file, nothing lost; -O: much quicker, not quite as small
 mucraft clean -L -z in.pdf web.pdf          # linearized (fast web view)
+mucraft select in.pdf out.pdf 3,1-2          # these pages in this order; also odd, even, last, 5-, !1 (all but the first)
+mucraft delete in.pdf out.pdf 2,5-7
+mucraft split -n 5 -o parts/ in.pdf          # a file for every 5 pages; -e for each page, -r 1-3,4-9 for these; also -o parts.zip
+mucraft insert --source b.pdf --at 1 a.pdf out.pdf   # pages of b.pdf after page 1; --source-pages 2-3
+mucraft rotate --angle 90 in.pdf out.pdf 1   # how page 1 is turned; signatures stay
+mucraft crop --auto --padding 10 in.pdf out.pdf      # without the empty edges; --margins 20 or 10,20,30,40; --box left,bottom,width,height
+mucraft pipe -s '[{"op":"merge"},{"op":"select","pages":"1-3"}]' -o out.pdf a.pdf b.pdf   # several operations in turn
 mucraft merge -o all.pdf a.pdf b.pdf 2-5 c.pdf N
 mucraft overlay -o out.pdf in.pdf stamp.pdf # a watermark or letterhead over all pages (-u: under them)
 mucraft extract -o dir in.pdf 1-5           # images and fonts, as they are in the file

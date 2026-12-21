@@ -281,7 +281,7 @@ fn runs(p: &[u32], w: usize, tries: usize) -> Vec<[Run; 2]> {
                 }
             }
         }
-        let mut offer = |back: usize, r: &mut Run| {
+        let offer = |back: usize, r: &mut Run| {
             if back <= i && (r.len as usize) < most && p[i - back + r.len as usize] == p[i + r.len as usize] {
                 let len = same(p, i - back, i, most) as u32;
                 if len > r.len {

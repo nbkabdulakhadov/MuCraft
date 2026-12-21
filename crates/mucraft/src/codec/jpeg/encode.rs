@@ -61,8 +61,6 @@ struct Part {
 
 /// A picture as quantised coefficients.
 struct Frame {
-    w: usize,
-    h: usize,
     parts: Vec<Part>,
     /// MCUs across and down.
     mcus: (usize, usize),
@@ -87,7 +85,7 @@ impl Frame {
                 p
             })
             .collect();
-        Frame { w, h, parts, mcus, row: first * 64, data: vec![0; first * 64 * mcus.1] }
+        Frame { parts, mcus, row: first * 64, data: vec![0; first * 64 * mcus.1] }
     }
 
     #[inline(always)]
