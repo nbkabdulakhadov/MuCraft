@@ -2,6 +2,7 @@
 
 use crate::codec::jpeg::encode::{encode as encode_jpeg, EncodeOptions};
 use crate::codec::png::{encode_png, encode_rows};
+use crate::codec::webp;
 use crate::error::{Error, Result};
 use crate::raster::pixmap::Pixmap;
 use std::borrow::Cow;
@@ -14,6 +15,7 @@ pub enum Format {
     Pbm,
     Pam,
     Jpeg(EncodeOptions),
+    Webp(webp::EncodeOptions),
 }
 
 /// Which colours a page keeps.
@@ -36,6 +38,7 @@ impl Format {
             "pbm" => Format::Pbm,
             "pam" => Format::Pam,
             "jpg" | "jpeg" => Format::Jpeg(EncodeOptions::default()),
+            "webp" => Format::Webp(webp::EncodeOptions::default()),
             _ => return None,
         })
     }
@@ -151,10 +154,8 @@ pub fn encode(p: &Pixmap, format: Format, colors: Colors, level: u8) -> Result<V
         let bits = dots(&p.to_gray(), p.w as usize);
         return Ok(match format {
             Format::Png => encode_rows(w, h, 1, 0, None, &bits.iter().map(|b| !b).collect::<Vec<u8>>(), level),
-            Format::Jpeg(o) => {
-                let gray: Vec<u8> = bits.chunks((p.w as usize).div_ceil(8).max(1)).flat_map(|r| (0..p.w as usize).map(|x| if r[x / 8] >> (7 - x % 8) & 1 == 1 { 0 } else { 255 })).collect();
-                jpeg(w, h, 1, &gray, &o)?
-            }
+            Format::Jpeg(o) => jpeg(w, h, 1, &shades(&bits, p.w as usize), &o)?,
+            Format::Webp(o) => webp(w, h, 3, &shades(&bits, p.w as usize).iter().flat_map(|v| [*v; 3]).collect::<Vec<u8>>(), &webp::EncodeOptions { lossless: true, ..o })?,
             _ => with(format!("P4\n{w} {h}\n"), &bits),
         });
     }
@@ -163,6 +164,9 @@ pub fn encode(p: &Pixmap, format: Format, colors: Colors, level: u8) -> Result<V
             Some(g) => jpeg(w, h, 1, &g, &o)?,
             None => jpeg(w, h, 3, &rgb(p), &o)?,
         },
+        Format::Webp(o) if p.alpha && colors == Colors::Rgb => webp(w, h, 4, &p.to_rgba(), &o)?,
+        Format::Webp(o) if colors == Colors::Gray => webp(w, h, 3, &p.to_gray().iter().flat_map(|v| [*v; 3]).collect::<Vec<u8>>(), &o)?,
+        Format::Webp(o) => webp(w, h, 3, &rgb(p), &o)?,
         Format::Png if p.alpha && colors == Colors::Rgb => encode_png(w, h, 4, &p.to_rgba(), level),
         Format::Png => match if colors == Colors::Gray { Some(p.to_gray()) } else { plain_gray(p) } {
             Some(g) => encode_png(w, h, 1, &g, level),
@@ -178,6 +182,15 @@ pub fn encode(p: &Pixmap, format: Format, colors: Colors, level: u8) -> Result<V
         _ if colors == Colors::Gray => with(format!("P5\n{w} {h}\n255\n"), &p.to_gray()),
         _ => with(format!("P6\n{w} {h}\n255\n"), &rgb(p)),
     })
+}
+
+/// Rows of bits as bytes, black being 0.
+fn shades(bits: &[u8], w: usize) -> Vec<u8> {
+    bits.chunks(w.div_ceil(8).max(1)).flat_map(|r| (0..w).map(|x| if r[x / 8] >> (7 - x % 8) & 1 == 1 { 0 } else { 255 })).collect()
+}
+
+fn webp(w: u32, h: u32, n: usize, px: &[u8], o: &webp::EncodeOptions) -> Result<Vec<u8>> {
+    webp::encode(w as usize, h as usize, n, px, o).ok_or_else(|| Error::Other(format!("WebP files have from 1 to {} pixels each way", webp::LARGEST)))
 }
 
 fn jpeg(w: u32, h: u32, n: usize, px: &[u8], o: &EncodeOptions) -> Result<Vec<u8>> {

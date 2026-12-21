@@ -7,6 +7,7 @@ use crate::formats::AnyDocument;
 use crate::geom::Matrix;
 use crate::js::{native, new_array, new_obj, throw_str, Interp, Kind, Value};
 use crate::codec::jpeg::encode::EncodeOptions;
+use crate::codec::webp;
 use crate::output::raster::{encode, Colors, Format};
 use crate::pdf::writer::{SaveMode, WriteOptions};
 use crate::raster::pixmap::Pixmap;
@@ -242,14 +243,17 @@ fn pixmap(it: &mut Interp, p: Rc<Pixmap>, colors: Colors) -> Value {
             Err(e) => fail(e),
         });
     }
-    let q = p.clone();
-    method(it, &o, "saveAsJPEG", move |_, _, a| {
-        let quality = number(&a, 1).unwrap_or(90.0) as u8;
-        match encode(&q, Format::Jpeg(EncodeOptions { quality, ..Default::default() }), colors, 0) {
-            Ok(d) => write(&text(&a, 0), &d),
-            Err(e) => fail(e),
-        }
-    });
+    for (name, usual) in [("saveAsJPEG", 90.0), ("saveAsWebP", 80.0)] {
+        let p = p.clone();
+        method(it, &o, name, move |_, _, a| {
+            let quality = number(&a, 1).unwrap_or(usual) as u8;
+            let format = if name == "saveAsJPEG" { Format::Jpeg(EncodeOptions { quality, ..Default::default() }) } else { Format::Webp(webp::EncodeOptions { quality, lossless: false }) };
+            match encode(&p, format, colors, 0) {
+                Ok(d) => write(&text(&a, 0), &d),
+                Err(e) => fail(e),
+            }
+        });
+    }
     let q = p.clone();
     method(it, &o, "getSample", move |_, _, a| {
         let (x, y, k) = (number(&a, 0).unwrap_or(0.0) as i32, number(&a, 1).unwrap_or(0.0) as i32, number(&a, 2).unwrap_or(0.0) as usize);

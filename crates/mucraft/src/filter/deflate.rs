@@ -224,7 +224,7 @@ pub(crate) fn build_lengths(freq: &[u32], max_len: u32, lens: &mut [u8]) {
 }
 
 /// Canonical codes (RFC 1951 §3.2.2), bit-reversed for LSB-first output.
-fn gen_codes(lens: &[u8], codes: &mut [u16]) {
+pub(crate) fn gen_codes(lens: &[u8], codes: &mut [u16]) {
     let mut bl_count = [0u32; 16];
     for &l in lens {
         bl_count[l as usize & 15] += 1;
@@ -275,7 +275,7 @@ fn fixed_codes() -> &'static FixedCodes {
 }
 
 /// Run-length encodes code lengths into precode symbols (sym, extra value).
-fn rle_lengths(lens: &[u8], out: &mut Vec<(u8, u8)>) {
+pub(crate) fn rle_lengths(lens: &[u8], out: &mut Vec<(u8, u8)>) {
     let mut i = 0;
     while i < lens.len() {
         let v = lens[i];

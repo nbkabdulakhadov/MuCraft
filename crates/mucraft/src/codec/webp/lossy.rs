@@ -84,10 +84,10 @@ pub struct Planes {
     pub half: usize,
 }
 
-const BANDS: [usize; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0];
-const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+pub(super) const BANDS: [usize; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0];
+pub(super) const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 
-type Probs = [[[[u8; 11]; 3]; 8]; 4];
+pub(super) type Probs = [[[[u8; 11]; 3]; 8]; 4];
 
 /// Reads the coefficients of a block from `first` on; the place after the
 /// last one, zero for none.
@@ -136,7 +136,7 @@ fn block(b: &mut Bools, p: &[[[u8; 11]; 3]; 8], ctx: usize, steps: [i32; 2], fir
 }
 
 /// The inverse transform of a block, added to what was predicted.
-fn add_block(c: &[i16; 16], d: &mut [u8], at: usize, step: usize) {
+pub(super) fn add_block(c: &[i16; 16], d: &mut [u8], at: usize, step: usize) {
     let m1 = |v: i32| v + (v * 20091 >> 16);
     let m2 = |v: i32| v * 35468 >> 16;
     let mut t = [0i32; 16];
@@ -157,7 +157,7 @@ fn add_block(c: &[i16; 16], d: &mut [u8], at: usize, step: usize) {
     }
 }
 
-fn add_flat(dc: i16, d: &mut [u8], at: usize, step: usize) {
+pub(super) fn add_flat(dc: i16, d: &mut [u8], at: usize, step: usize) {
     let v = dc as i32 + 4 >> 3;
     for i in 0..4 {
         for p in &mut d[at + i * step..][..4] {
@@ -167,7 +167,7 @@ fn add_flat(dc: i16, d: &mut [u8], at: usize, step: usize) {
 }
 
 /// The transform of the first coefficients of the sixteen luma blocks.
-fn spread(c: &[i16; 16]) -> [i16; 16] {
+pub(super) fn spread(c: &[i16; 16]) -> [i16; 16] {
     let mut t = [0i32; 16];
     for i in 0..4 {
         let v = |k: usize| c[i + 4 * k] as i32;
@@ -185,20 +185,20 @@ fn spread(c: &[i16; 16]) -> [i16; 16] {
     out
 }
 
-const DC_PRED: u8 = 0;
-const TM_PRED: u8 = 1;
-const V_PRED: u8 = 2;
-const H_PRED: u8 = 3;
+pub(super) const DC_PRED: u8 = 0;
+pub(super) const TM_PRED: u8 = 1;
+pub(super) const V_PRED: u8 = 2;
+pub(super) const H_PRED: u8 = 3;
 
 /// A plane with a row above and a column to the left of the picture.
-struct Plane {
-    d: Vec<u8>,
-    step: usize,
+pub(super) struct Plane {
+    pub d: Vec<u8>,
+    pub step: usize,
 }
 
 impl Plane {
     /// `extra` pixels follow each row, for what lies up and to the right.
-    fn new(w: usize, h: usize, extra: usize) -> Plane {
+    pub(super) fn new(w: usize, h: usize, extra: usize) -> Plane {
         let step = w + 1 + extra;
         let mut d = vec![0; step * (h + 1)];
         d[..step].fill(127);
@@ -207,12 +207,12 @@ impl Plane {
         }
         Plane { d, step }
     }
-    fn at(&self, x: usize, y: usize) -> usize {
+    pub(super) fn at(&self, x: usize, y: usize) -> usize {
         (y + 1) * self.step + x + 1
     }
 
     /// A square predicted from the pixels around it.
-    fn square(&mut self, x: usize, y: usize, n: usize, mode: u8) {
+    pub(super) fn square(&mut self, x: usize, y: usize, n: usize, mode: u8) {
         let (at, step) = (self.at(x, y), self.step);
         let (before, rows) = self.d.split_at_mut(at - 1);
         let top = at - step;
@@ -254,7 +254,7 @@ impl Plane {
     }
 
     /// A block of four by four; `right` are the pixels up and to the right.
-    fn small(&mut self, at: usize, mode: u8, right: [u8; 4]) {
+    pub(super) fn small(&mut self, at: usize, mode: u8, right: [u8; 4]) {
         let (d, step) = (&mut self.d, self.step);
         let t = at - step;
         // Along the edge: the left side from below, the corner, the top.
@@ -356,9 +356,19 @@ impl Plane {
     }
 }
 
+/// The pixels up and to the right of the small blocks at the right side of a
+/// macroblock: for all four, those of the row above it.
+pub(super) fn corner(y: &Plane, px: usize, py: usize, last: bool) -> [u8; 4] {
+    let top = y.at(px, py) - y.step;
+    if py > 0 && last {
+        return [y.d[top + 15]; 4];
+    }
+    y.d[top + 16..top + 20].try_into().unwrap()
+}
+
 /// How strong the filter is for a macroblock.
 #[derive(Clone, Copy, Default)]
-struct Strength {
+pub(super) struct Strength {
     /// Limits for the outer and inner edges, and inside of them.
     outer: i32,
     inner: i32,
@@ -432,6 +442,65 @@ fn plain(d: &mut [u8], mut at: usize, along: usize, k: usize, limit: i32) {
             common(d, at, k, &[0, 0, p[0], p[1], p[2], p[3], 0, 0], true);
         }
         at += along;
+    }
+}
+
+/// How strong the filter is at a level from 0 to 63.
+pub(super) fn settings(v: i32, sharpness: i32, all: bool) -> Strength {
+    if v == 0 {
+        return Strength::default();
+    }
+    let mut within = v >> if sharpness > 4 { 2 } else { (sharpness > 0) as i32 };
+    if sharpness > 0 {
+        within = within.min(9 - sharpness);
+    }
+    let within = within.max(1);
+    let inner = 2 * v + within;
+    Strength { outer: inner + 4, inner, within, sharp: if v >= 40 { 2 } else { (v >= 15) as i32 }, all }
+}
+
+/// Filters the edges of all blocks; `mw` macroblocks are in a row.
+pub(super) fn soften(y: &mut Plane, uv: &mut [Plane], filters: &[Strength], mw: usize, simple: bool) {
+    for (my, row) in filters.chunks_exact(mw).enumerate() {
+        for (mx, s) in row.iter().enumerate() {
+            if s.outer == 0 {
+                continue;
+            }
+            let (at, step) = (y.at(mx * 16, my * 16), y.step);
+            let d = &mut y.d;
+            if simple {
+                if mx > 0 {
+                    plain(d, at, step, 1, s.outer);
+                }
+                for i in [4, 8, 12].into_iter().filter(|_| s.all) {
+                    plain(d, at + i, step, 1, s.inner);
+                }
+                if my > 0 {
+                    plain(d, at, 1, step, s.outer);
+                }
+                for i in [4, 8, 12].into_iter().filter(|_| s.all) {
+                    plain(d, at + i * step, 1, step, s.inner);
+                }
+                continue;
+            }
+            for (d, at, step, n) in std::iter::once((d, at, step, 16)).chain(uv.iter_mut().map(|p| {
+                let at = p.at(mx * 8, my * 8);
+                (&mut p.d, at, p.step, 8)
+            })) {
+                if mx > 0 {
+                    edge(d, at, step, 1, n, s.outer, s, true);
+                }
+                for i in (4..n).step_by(4).filter(|_| s.all) {
+                    edge(d, at + i, step, 1, n, s.inner, s, false);
+                }
+                if my > 0 {
+                    edge(d, at, 1, step, n, s.outer, s, true);
+                }
+                for i in (4..n).step_by(4).filter(|_| s.all) {
+                    edge(d, at + i * step, 1, step, n, s.inner, s, false);
+                }
+            }
+        }
     }
 }
 
@@ -615,12 +684,7 @@ pub fn decode(d: &[u8]) -> Option<Planes> {
                     put(&mut y, at, i);
                 }
             } else {
-                // Those at the right side have the row above the macroblock.
-                let top = y.at(px, py) - y.step;
-                let mut right: [u8; 4] = y.d[top + 16..top + 20].try_into().unwrap();
-                if my > 0 && mx + 1 == mw {
-                    right = [y.d[top + 15]; 4];
-                }
+                let right = corner(&y, px, py, mx + 1 == mw);
                 for i in 0..16 {
                     let at = y.at(px + (i & 3) * 4, py + (i >> 2) * 4);
                     let t = at - y.step;
@@ -639,60 +703,11 @@ pub fn decode(d: &[u8]) -> Option<Planes> {
 
             let mut v = if !segments { strength } else if fixed { level[seg] } else { strength + level[seg] };
             v = (v + by_frame + if whole.is_none() { by_mode } else { 0 }).clamp(0, 63);
-            if v > 0 {
-                let mut within = v >> if sharpness > 4 { 2 } else { (sharpness > 0) as i32 };
-                if sharpness > 0 {
-                    within = within.min(9 - sharpness);
-                }
-                let within = within.max(1);
-                let inner = 2 * v + within;
-                filters[my * mw + mx] = Strength { outer: inner + 4, inner, within, sharp: if v >= 40 { 2 } else { (v >= 15) as i32 }, all: some || whole.is_none() };
-            }
+            filters[my * mw + mx] = settings(v, sharpness, some || whole.is_none());
         }
     }
 
-    for my in 0..mh {
-        for mx in 0..mw {
-            let s = &filters[my * mw + mx];
-            if s.outer == 0 {
-                continue;
-            }
-            let (at, step) = (y.at(mx * 16, my * 16), y.step);
-            let d = &mut y.d;
-            if simple {
-                if mx > 0 {
-                    plain(d, at, step, 1, s.outer);
-                }
-                for i in [4, 8, 12].into_iter().filter(|_| s.all) {
-                    plain(d, at + i, step, 1, s.inner);
-                }
-                if my > 0 {
-                    plain(d, at, 1, step, s.outer);
-                }
-                for i in [4, 8, 12].into_iter().filter(|_| s.all) {
-                    plain(d, at + i * step, 1, step, s.inner);
-                }
-                continue;
-            }
-            for (d, at, step, n) in std::iter::once((d, at, step, 16)).chain(uv.iter_mut().map(|p| {
-                let at = p.at(mx * 8, my * 8);
-                (&mut p.d, at, p.step, 8)
-            })) {
-                if mx > 0 {
-                    edge(d, at, step, 1, n, s.outer, s, true);
-                }
-                for i in (4..n).step_by(4).filter(|_| s.all) {
-                    edge(d, at + i, step, 1, n, s.inner, s, false);
-                }
-                if my > 0 {
-                    edge(d, at, 1, step, n, s.outer, s, true);
-                }
-                for i in (4..n).step_by(4).filter(|_| s.all) {
-                    edge(d, at + i * step, 1, step, n, s.inner, s, false);
-                }
-            }
-        }
-    }
+    soften(&mut y, &mut uv, &filters, mw, simple);
     let [u, v] = uv;
     Some(Planes { w, h, step: y.step, half: u.step, y: y.d, u: u.d, v: v.d })
 }

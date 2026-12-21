@@ -1,5 +1,7 @@
 //! WebP images: lossy and lossless ones, opacity, animations.
 
+mod encode_lossless;
+mod encode_lossy;
 mod lossless;
 mod lossy;
 mod tables;
@@ -19,6 +21,57 @@ pub fn is_webp(d: &[u8]) -> bool {
 
 /// Pixels of at most this many frames together.
 const MOST: usize = 1 << 30;
+
+/// The most pixels that a file has each way.
+pub const LARGEST: usize = 16383;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EncodeOptions {
+    /// 0 to 100.
+    pub quality: u8,
+    /// Every pixel as it is.
+    pub lossless: bool,
+}
+
+impl Default for EncodeOptions {
+    fn default() -> Self {
+        EncodeOptions { quality: 80, lossless: false }
+    }
+}
+
+/// Encodes RGB pixels, or with `n` of 4 those with opacity.
+pub fn encode(w: usize, h: usize, n: usize, px: &[u8], o: &EncodeOptions) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || w > LARGEST || h > LARGEST || !matches!(n, 3 | 4) || px.len() < w * h * n {
+        return None;
+    }
+    let mut out = b"RIFF\0\0\0\0WEBP".to_vec();
+    let mut chunk = |name: &[u8; 4], d: &[u8]| {
+        out.extend(name);
+        out.extend((d.len() as u32).to_le_bytes());
+        out.extend(d);
+        out.resize(out.len().next_multiple_of(2), 0);
+    };
+    let clear = n == 4 && px[..w * h * 4].iter().skip(3).step_by(4).any(|a| *a < 255);
+    if o.lossless {
+        let p: Vec<u32> = px[..w * h * n].chunks_exact(n).map(|c| u32::from_be_bytes([if n == 4 { c[3] } else { 255 }, c[0], c[1], c[2]])).collect();
+        chunk(b"VP8L", &encode_lossless::encode(w, h, &p, clear));
+    } else {
+        if clear {
+            // The size once more, saying that there is opacity.
+            let side = |n: usize| (n as u32 - 1).to_le_bytes();
+            let ([a, b, c, _], [d, e, f, _]) = (side(w), side(h));
+            chunk(b"VP8X", &[16, 0, 0, 0, a, b, c, d, e, f]);
+            let a: Vec<u8> = px[..w * h * 4].iter().skip(3).step_by(4).copied().collect();
+            let mut d = vec![1];
+            d.extend(encode_lossless::opacity(w, &a));
+            chunk(b"ALPH", &d);
+        }
+        chunk(b"VP8 ", &encode_lossy::encode(w, h, n, px, o.quality));
+    }
+    let size = out.len() as u32 - 8;
+    out[4..8].copy_from_slice(&size.to_le_bytes());
+    Some(out)
+}
 
 /// The chunks of a file or of a frame.
 fn chunks(d: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
@@ -242,6 +295,76 @@ mod tests {
         assert_eq!((w.width, w.height, w.channels, size(&d)), (11, 9, channels, Some((11, 9))));
         assert_eq!(crate::filter::checksum::crc32(&w.frames[0]), sum);
         d
+    }
+
+    /// Soft shades, hard edges and noise; the opacity falls to the right.
+    fn picture(w: usize, h: usize, n: usize, noise: u32) -> Vec<u8> {
+        let mut seed = 7u32;
+        let mut out = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..n {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    let soft = 128.0 + 90.0 * ((x as f32 / 17.0).sin() * (y as f32 / 23.0).cos());
+                    out.push(match c {
+                        3 => 255 - (x * 40 / w) as u8 * 6,
+                        _ if (x / 24 + y / 24) % 5 == 0 => 255 * (c == 0) as u8,
+                        _ if noise == 0 => soft as u8 & 0xE0,
+                        _ => soft as u8 + (seed >> 24) as u8 % noise as u8,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn lossless_ones_come_back() {
+        for n in [3, 4] {
+            for noise in [0, 1, 9] {
+                for (w, h) in [(1, 1), (2, 1), (1, 7), (5, 3), (17, 40), (200, 130)] {
+                    let px = picture(w, h, n, noise);
+                    let file = encode(w, h, n, &px, &EncodeOptions { quality: 0, lossless: true }).unwrap();
+                    let back = decode(&file, false).unwrap();
+                    assert_eq!((back.width as usize, back.height as usize), (w, h));
+                    let k = back.channels as usize;
+                    assert!(k == n || px.chunks_exact(4).all(|c| c[3] == 255));
+                    assert!(back.frames[0].chunks_exact(k).zip(px.chunks_exact(n)).all(|(a, b)| a == &b[..k]), "{w}x{h}x{n}, {noise}");
+                    assert!(w < 200 || file.len() < [2000, 12_000, 60_000][(noise as usize).min(2)] * (n - 2), "{noise}: {}", file.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lossy_ones_look_alike() {
+        for n in [3, 4] {
+            let mut last = f32::INFINITY;
+            for quality in [20, 60, 95, 100] {
+                for (w, h) in [(1, 1), (16, 16), (17, 40), (200, 130)] {
+                    let px = picture(w, h, n, 9);
+                    let file = encode(w, h, n, &px, &EncodeOptions { quality, lossless: false }).unwrap();
+                    assert_eq!(size(&file), Some((w as u32, h as u32)));
+                    let back = decode(&file, false).unwrap();
+                    assert_eq!((back.width as usize, back.height as usize), (w, h));
+                    let k = back.channels as usize;
+                    let (mut off, mut count) = (0.0, 0.0);
+                    for (a, b) in back.frames[0].chunks_exact(k).zip(px.chunks_exact(n)) {
+                        let light = |c: &[u8]| 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
+                        off += (light(a) - light(b)).powi(2);
+                        count += 1.0;
+                        assert!(k == 3 || a[3] == b[3]);
+                    }
+                    if w == 200 {
+                        assert!(off / count < last, "{quality}: {}", off / count);
+                        last = off / count;
+                    }
+                }
+            }
+            assert!(last < 12.0, "{last}");
+        }
+        assert!(encode(0, 1, 3, &[], &EncodeOptions::default()).is_none());
+        assert!(encode(20_000, 1, 3, &vec![0; 60_000], &EncodeOptions::default()).is_none());
     }
 
     #[test]

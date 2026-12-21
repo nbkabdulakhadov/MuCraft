@@ -98,7 +98,7 @@ Tayyor: korpusda o'rtacha farq ≤ 1,5/255, mutool buyruqlarining barchasiga muq
 Avval poydevor:
 
 - ☑ JPEG encoder (baseline va progressive; hajm va sifat libjpeg-turbo bilan teng, sahifalarda 2 marta tez), ZIP writer
-- ☐ WebP encoder
+- ☑ WebP encoder: lossy (libwebp'dan o'rtacha 10 % kichik, bir xil PSNR'da) va lossless (libwebp bilan teng yoki kichik), shaffoflik bilan
 
 Keyin amallar (CLI nomi = stage nomi = route nomi):
 

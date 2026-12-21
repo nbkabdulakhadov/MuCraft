@@ -25,7 +25,7 @@ static ALLOC: alloc::Alloc = alloc::Alloc;
 fn usage() -> ! {
     eprintln!(
         "MuCraft {} — fast MIT-licensed PDF/XPS/EPUB/SVG/CBZ toolkit\n\n\
-usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft show  [-b|-e] FILE [trailer|xref|pages|outline|grep|NUMBER|PATH]...   (objects; -b: only the data of streams, -e: as it is in the file)\n  mucraft pages FILE                 (boxes and rotation of the pages)\n  mucraft run   SCRIPT.js [ARGS]     (JavaScript that opens, draws, changes and saves documents)\n  mucraft draw  [-r DPI] [-o OUT] [-F FORMAT] [-w WIDTH] [-h HEIGHT] [-R DEGREES] [-c gray|mono] [-I] [-z LEVEL] [-q QUALITY]\n                [--progressive] [-A] [-a] [--[no-]overprint] [-T THREADS] [-p PASSWORD] FILE [PAGES]\n                (FORMAT: png, jpg, ppm, pgm, pbm, pam, cbz; svg, pdf, trace; txt, html, xhtml, stext, stext.json)\n  \
+usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft show  [-b|-e] FILE [trailer|xref|pages|outline|grep|NUMBER|PATH]...   (objects; -b: only the data of streams, -e: as it is in the file)\n  mucraft pages FILE                 (boxes and rotation of the pages)\n  mucraft run   SCRIPT.js [ARGS]     (JavaScript that opens, draws, changes and saves documents)\n  mucraft draw  [-r DPI] [-o OUT] [-F FORMAT] [-w WIDTH] [-h HEIGHT] [-R DEGREES] [-c gray|mono] [-I] [-z LEVEL] [-q QUALITY]\n                [--progressive] [--lossless] [-A] [-a] [--[no-]overprint] [-T THREADS] [-p PASSWORD] FILE [PAGES]\n                (FORMAT: png, jpg, webp, ppm, pgm, pbm, pam, cbz; svg, pdf, trace; txt, html, xhtml, stext, stext.json)\n  \
 mucraft convert [-o OUT.pdf] [-T THREADS] [-p PASSWORD] FILE [PAGES]   (a document of any kind as a PDF file)\n  mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft extract [-o DIR] FILE [PAGES]   (images and fonts)\n  mucraft overlay -o OUT.pdf [-u] [-z] FILE STAMP.pdf [PAGES]   (STAMP over the pages; -u: under them)\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n  \
 mucraft clean [-s] [-O] [-d] [-z] [-L] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -s the smallest file, -O small and quick, -d decompress, -z compress,\n                -L linearize; drops encryption)\n  \
 mucraft merge [-z] [-O] [-L] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft poster [-x 2] [-y 2] [-m OVERLAP] IN OUT [PAGES]   (pages cut into pieces)\n  mucraft form  FILE                 (list form fields)\n  \
@@ -61,9 +61,10 @@ struct Args {
     colors: mucraft::output::raster::Colors,
     invert: bool,
     level: u8,
-    /// Of JPEG, 1 to 100.
+    /// Of JPEG and WebP, 1 to 100.
     quality: Option<u8>,
     progressive: bool,
+    lossless: bool,
     flow: mucraft::Flow,
 }
 
@@ -92,6 +93,7 @@ fn parse_args(v: &[String]) -> Args {
         level: draw::LEVEL,
         quality: None,
         progressive: false,
+        lossless: false,
         flow: Default::default(),
     };
     let mut paper = (None, None);
@@ -134,6 +136,7 @@ fn parse_args(v: &[String]) -> Args {
             "-z" => a.level = val().parse().ok().filter(|l| *l < 10).unwrap_or_else(|| usage()),
             "-q" => a.quality = Some(val().parse().ok().filter(|q| (1..=100).contains(q)).unwrap_or_else(|| usage())),
             "--progressive" => a.progressive = true,
+            "--lossless" => a.lossless = true,
             "-c" => {
                 a.colors = match val().as_str() {
                     "gray" | "grey" => mucraft::output::raster::Colors::Gray,

@@ -413,12 +413,12 @@ fn pixels(b: &mut Bits, full: usize, h: usize) -> Option<Vec<u32>> {
 
 /// Each channel added to the other's.
 #[inline(always)]
-fn plus(a: u32, b: u32) -> u32 {
+pub(super) fn plus(a: u32, b: u32) -> u32 {
     (a & 0xFF00_FF00).wrapping_add(b & 0xFF00_FF00) & 0xFF00_FF00 | (a & 0x00FF_00FF).wrapping_add(b & 0x00FF_00FF) & 0x00FF_00FF
 }
 
 #[inline(always)]
-fn mean(a: u32, b: u32) -> u32 {
+pub(super) fn mean(a: u32, b: u32) -> u32 {
     ((a ^ b) & 0xFEFE_FEFE) / 2 + (a & b)
 }
 

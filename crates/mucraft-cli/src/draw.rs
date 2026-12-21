@@ -2,6 +2,7 @@
 
 use crate::{cmd_convert, open_other, open_pages, parse_pages, tell, Args};
 use mucraft::codec::jpeg::encode::EncodeOptions;
+use mucraft::codec::webp;
 use mucraft::formats::zip::ZipWriter;
 use mucraft::output::raster::{encode, Format};
 use mucraft::text::page::{read, Form};
@@ -30,11 +31,12 @@ pub fn cmd_draw(a: &Args) {
     let raster = if fmt == "cbz" { Some(Format::Png) } else { Format::of(&fmt) };
     let raster = raster.map(|f| match f {
         Format::Jpeg(o) => Format::Jpeg(EncodeOptions { quality: a.quality.unwrap_or(o.quality), progressive: a.progressive, dpi: if a.fit == (None, None) { a.dpi.round() as u16 } else { 0 }, ..o }),
+        Format::Webp(o) => Format::Webp(webp::EncodeOptions { quality: a.quality.unwrap_or(o.quality), lossless: a.lossless }),
         f => f,
     });
     let plain = matches!(fmt.as_str(), "txt" | "text");
     if form.is_none() && raster.is_none() && !plain && !matches!(fmt.as_str(), "svg" | "trace") {
-        eprintln!("error: unknown output format '{fmt}' (png, jpg, ppm, pgm, pbm, pam, cbz, svg, pdf, trace, txt, html, xhtml, stext or stext.json)");
+        eprintln!("error: unknown output format '{fmt}' (png, jpg, webp, ppm, pgm, pbm, pam, cbz, svg, pdf, trace, txt, html, xhtml, stext or stext.json)");
         exit(1)
     }
     let doc = open_other(a).unwrap_or_else(|| AnyDocument::Pdf(open_pages(a)));
