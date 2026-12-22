@@ -148,9 +148,9 @@ Izoh: ba'zi saytlar hali faqat TLS 1.2 bilan ishlaydi; topshiriqda faqat 1.3 so'
 - ☑ fetch, XMLHttpRequest, modullar, timer'lar (virtual soat bor)
 - ☑ Canvas 2D → vektor device
 - ☑ `waitDelay`, `waitForSelector`, `waitForExpression`, `waitForWindowStatus`, `skipNetwork*`, `failOnConsole*`
-- ☐ Tezlik: hozirgi interpretator daraxt bo'ylab yuradi. React kabi kutubxonalarda sekin chiqsa, bytecode VM kerak bo'ladi
+- ☑ Tezlik: sahifa skriptlari bytecode VM'da ishlaydi. Namunalar PDF bo'lguncha: React 0,04 s, D3 0,07 s, Chart.js 0,13 s
 
-Tayyor: Chart.js, D3 va bitta React SPA namunasi Chromium natijasiga mos chiqadi; WPT print test'lari.
+Tayyor: Chart.js, D3 va bitta React SPA namunasi Chromium natijasiga mos chiqadi; WPT print test'lari (340 tadan 274 tasi o'tadi; qolganining ko'pi — vertikal yozuv, `<iframe>` va qutilarning kam uchraydigan bo'linishlari).
 
 ### 6. Markdown eksporti
 

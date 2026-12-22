@@ -246,32 +246,97 @@ fn whole(f: &Frag) -> bool {
     match f.what {
         What::Box => {
             let o = &f.style.own;
-            o.break_inside == Break::Avoid || o.sized || o.display == Display::Row || o.scrolls || !o.steps.is_empty()
+            o.break_inside == Break::Avoid || o.sized || o.scrolls || !o.steps.is_empty()
         }
         What::Line => f.kids.iter().all(|k| !matches!(k.frag.what, What::Box) || k.frag.style.own.display.inline()),
         _ => true,
     }
 }
 
-/// How much of a box has to be on the page that it starts on.
-fn lead(f: &Frag, depth: u32) -> f32 {
+/// How much of a box has to be on the page that it starts on, and whether
+/// that is something that is not cut.
+fn lead(f: &Frag, depth: u32) -> (f32, bool) {
     if whole(f) || depth > 200 {
-        return f.h;
+        return (f.h, true);
     }
     let lines = f.kids.iter().filter(|k| matches!(k.frag.what, What::Line)).count();
     if lines > 0 {
         let need = (f.style.text.orphans as usize).min(lines);
         let k = f.kids.iter().filter(|k| matches!(k.frag.what, What::Line)).nth(need - 1).unwrap();
-        return k.y + k.frag.h;
+        return (k.y - lift(f) + k.frag.h, false);
+    }
+    if f.style.own.display == Display::Row && matches!(f.what, What::Box) {
+        // Something of each cell.
+        return f.kids.iter().map(|k| (k.y, lead(&k.frag, depth + 1))).fold((0.0, false), |v, (y, l)| if y + l.0 > v.0 { (y + l.0, l.1) } else { v });
     }
     let flows = |k: &&Kid| is_box(&k.frag) && !is_placed(&k.frag) && k.frag.style.own.float == Side::None;
     let first = f.kids.iter().filter(flows).min_by(|a, b| a.y.total_cmp(&b.y));
     match first {
         // After one that takes no room a page may end, too.
-        Some(k) if k.frag.h <= 0.0 && f.kids.iter().filter(flows).any(|k| k.frag.h > 0.0) => k.y,
-        Some(k) => k.y + lead(&k.frag, depth + 1),
-        None => f.h.min(f.frame[0] + f.frame[2] + 1.0),
+        Some(k) if k.frag.h <= 0.0 && f.kids.iter().filter(flows).any(|k| k.frag.h > 0.0) => (k.y, false),
+        Some(k) => {
+            let l = lead(&k.frag, depth + 1);
+            (k.y - lift(f) + l.0, l.1)
+        }
+        None => (f.h.min(f.frame[0] + f.frame[2] + 1.0), false),
     }
+}
+
+/// How far what is in a cell is from its top, which it is not when the cell
+/// is cut.
+fn lift(f: &Frag) -> f32 {
+    if f.style.own.display != Display::Cell || !matches!(f.what, What::Box) {
+        return 0.0;
+    }
+    let top = f.kids.iter().filter(|k| flows(&k.frag)).map(|k| k.y).fold(f32::MAX, f32::min);
+    if top < f32::MAX { (top - f.frame[0]).max(0.0) } else { 0.0 }
+}
+
+/// How much of a box is before the first break in it that has to be.
+fn unbroken(f: &Frag, p: &Pages, depth: u32) -> Option<f32> {
+    if depth > 100 || !matches!(f.what, What::Box) {
+        return None;
+    }
+    let last = f.kids.len();
+    let of = |(i, k): (usize, &Kid)| {
+        let o = &k.frag.style.own;
+        let before = (i > 0 && forced(o.break_before, p)).then_some(k.y);
+        let after = (i + 1 < last && forced(o.break_after, p)).then_some(k.y + k.frag.h);
+        before.or_else(|| unbroken(&k.frag, p, depth + 1).map(|h| k.y + h)).or(after)
+    };
+    f.kids.iter().enumerate().filter(|k| is_box(&k.1.frag)).filter_map(of).min_by(f32::total_cmp)
+}
+
+/// Whether the boxes in it are in lines beside each other.
+fn in_lines(f: &Frag) -> bool {
+    matches!(f.what, What::Box) && matches!(f.style.own.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)
+}
+
+/// Which boxes of a grid or a flexible box begin a page: a break by one of a
+/// line is for all of it.
+fn begin(f: &Frag, order: &[usize], p: &Pages) -> Option<Vec<bool>> {
+    if !in_lines(f) {
+        return None;
+    }
+    let mut v = vec![false; f.kids.len()];
+    let (mut line, mut end, mut after) = (Vec::new(), f32::MIN, false);
+    let mut close = |line: &mut Vec<usize>, after: bool| {
+        let edges = |before: bool| line.iter().any(|i: &usize| forced(edge(&f.kids[*i].frag, before, 0), p));
+        let (before, next) = (edges(true) || after, edges(false));
+        line.drain(..).for_each(|i| v[i] = before);
+        next
+    };
+    for &i in order.iter().filter(|i| is_box(&f.kids[**i].frag) && !is_placed(&f.kids[**i].frag)) {
+        let k = &f.kids[i];
+        if !line.is_empty() && k.y >= end - TINY {
+            after = close(&mut line, after);
+            end = f32::MIN;
+        }
+        line.push(i);
+        end = end.max(k.y + k.frag.h);
+    }
+    close(&mut line, after);
+    Some(v)
 }
 
 /// The break before or after a box: its own, or that of the first or last box
@@ -279,12 +344,21 @@ fn lead(f: &Frag, depth: u32) -> f32 {
 fn edge(f: &Frag, before: bool, depth: u32) -> Break {
     let o = &f.style.own;
     let own = if before { o.break_before } else { o.break_after };
-    if depth > 100 || !matches!(own, Break::Auto | Break::Avoid) || !stacks(f) || !matches!(f.what, What::Box) {
+    let lines = in_lines(f);
+    if depth > 100 || !matches!(own, Break::Auto | Break::Avoid) || !(lines || stacks(f)) || !matches!(f.what, What::Box) {
         return own;
     }
     let mut kids = f.kids.iter().filter(|k| flows(&k.frag));
-    let kid = if before { kids.next() } else { kids.next_back() };
-    match kid.filter(|k| is_box(&k.frag)).map(|k| edge(&k.frag, before, depth + 1)) {
+    let found = if lines {
+        // Any box of the first or the last line.
+        let first = kids.clone().map(|k| k.y + k.frag.h).fold(f32::MAX, f32::min);
+        let last = kids.clone().map(|k| k.y).fold(f32::MIN, f32::max);
+        kids.filter(|k| is_box(&k.frag) && if before { k.y < first - TINY } else { k.y + k.frag.h > last + TINY }).map(|k| edge(&k.frag, before, depth + 1)).find(|b| !matches!(b, Break::Auto | Break::Avoid))
+    } else {
+        let kid = if before { kids.next() } else { kids.next_back() };
+        kid.filter(|k| is_box(&k.frag)).map(|k| edge(&k.frag, before, depth + 1))
+    };
+    match found {
         Some(b) if !matches!(b, Break::Auto | Break::Avoid) => b,
         _ => own,
     }
@@ -329,8 +403,9 @@ fn set_in(f: &Rc<Frag>, x: f32, mut y: f32, p: &Pages, depth: u32, fresh: bool, 
         y = y.max(p.start(page) + p.head);
     }
     if depth > 0 && !is_placed(f) && !p.at_start(y) {
-        let need = if whole(f) && fits { f.h } else { lead(f, 0) };
-        if y + need > p.end(y) + TINY && need <= room + TINY {
+        // What is not cut goes to the next page even when that is too small.
+        let (need, firm) = if whole(f) { (unbroken(f, p, 0).unwrap_or(f.h), true) } else { lead(f, 0) };
+        if y + need > p.end(y) + TINY && (need <= room + TINY || firm && !fresh && y > p.start(page) + p.head + TINY) {
             y = p.next(y);
         }
     }
@@ -358,6 +433,9 @@ fn set_in(f: &Rc<Frag>, x: f32, mut y: f32, p: &Pages, depth: u32, fresh: bool, 
     let mut name: Option<Rc<str>> = None;
     let (mut began, mut flow_end) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
     let stacks = p.named && stacks(f);
+    let begins = begin(f, &order, p);
+    // The text of a cell that is cut starts at its top.
+    let lift = lift(f);
     let mut made: Vec<(usize, Placed)> = Vec::with_capacity(f.kids.len());
     for (n, &i) in order.iter().enumerate() {
         let k = &f.kids[i];
@@ -368,7 +446,7 @@ fn set_in(f: &Rc<Frag>, x: f32, mut y: f32, p: &Pages, depth: u32, fresh: bool, 
             }
             !done
         });
-        let mut shift = above.map_or(0.0, |a| a.1 - a.0);
+        let mut shift = above.map_or(-lift, |a| a.1 - a.0);
         let own = is_box(&k.frag);
         let o = &k.frag.style.own;
         if is_placed(&k.frag) && o.inset[0] != super::value::Size::Auto {
@@ -394,7 +472,11 @@ fn set_in(f: &Rc<Frag>, x: f32, mut y: f32, p: &Pages, depth: u32, fresh: bool, 
                 }
             }
             let before = if own { edge(&k.frag, true, 0) } else { Break::Auto };
-            let must = broken || forced(before, p) || turn;
+            let must = begins.as_ref().map_or(broken || forced(before, p) || turn, |b| b[i]);
+            if begins.is_some() {
+                // What is beside it does not count.
+                (flow_end, began) = (above.map_or(f32::NEG_INFINITY, |a| y + a.1), f32::NEG_INFINITY);
+            }
             let here = p.number(at);
             if must && !(fresh && flow_end == f32::NEG_INFINITY && here == p.number(y)) {
                 // After the page where what is before ends; what has no
@@ -415,7 +497,7 @@ fn set_in(f: &Rc<Frag>, x: f32, mut y: f32, p: &Pages, depth: u32, fresh: bool, 
                 while m + 1 < order.len() && f.kids[order[m]].frag.style.own.break_after == Break::Avoid || m + 1 < order.len() && is_box(&f.kids[order[m + 1]].frag) && f.kids[order[m + 1]].frag.style.own.break_before == Break::Avoid {
                     m += 1;
                     let next = &f.kids[order[m]];
-                    need = Some(next.y + lead(&next.frag, 0) - k.y);
+                    need = Some(next.y + lead(&next.frag, 0).0 - k.y);
                     if m - n > 8 {
                         break;
                     }
@@ -466,7 +548,18 @@ fn set_in(f: &Rc<Frag>, x: f32, mut y: f32, p: &Pages, depth: u32, fresh: bool, 
     made.sort_by_key(|m| m.0);
     out.kids = made.into_iter().map(|m| m.1).collect();
     let most = if old_end > f32::NEG_INFINITY { new_end - y - old_end } else { 0.0 };
+    // A cell can have room for more.
+    let most = if f.style.own.display == Display::Cell && old_end > f32::NEG_INFINITY { (new_end - y + f.frame[2] - f.h).max(0.0) } else { most };
     out.h = (f.h + most).max(0.0);
+    if f.style.own.display == Display::Row {
+        // All cells end with the row.
+        let end = out.y + out.h;
+        for (k, o) in out.kids.iter_mut().zip(&f.kids).filter(|(_, o)| o.y + o.frag.h >= f.h - TINY) {
+            k.h = end - k.y;
+            let _ = o;
+            extent(k);
+        }
+    }
     repeat(&mut out, p);
     extent(&mut out);
     (out, most)

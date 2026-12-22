@@ -1039,6 +1039,27 @@ mod tests {
         assert_eq!(page("", "<div style='height: 500px; margin-bottom: 900px'></div>").pages.len(), 1);
     }
 
+    /// Rows of tables and lines of flexible boxes over the end of a page.
+    #[test]
+    fn rows_over_pages() {
+        // The lines of a cell go on; what was in the middle begins at the top.
+        let css = "table { border-spacing: 0 } td { padding: 0; vertical-align: middle } p { margin: 0; height: 500px } b, i { display: block; height: 200px; background: red } i { background: lime }";
+        let d = page(css, "<p></p><table width=100%><tr><td><b></b><b></b><td><i></i></table>");
+        let wide = |v: Vec<[i32; 4]>| v.into_iter().map(|r| (r[1], r[3])).collect::<Vec<_>>();
+        assert_eq!((d.pages.len(), wide(fills(&d, 0, RED)), wide(fills(&d, 1, RED)), wide(fills(&d, 0, LIME))), (2, vec![(500, 200), (700, 200)], vec![(-100, 200)], vec![(500, 200)]));
+        // One that is not to be cut goes to the next page, a forced break
+        // after it or not.
+        let d = page(css, "<p></p><table width=100%><tr style='break-inside: avoid'><td><b></b><b></b><tr style='break-before: page'><td><i></i></table>");
+        assert_eq!((d.pages.len(), fills(&d, 0, RED).len(), fills(&d, 1, RED).len(), fills(&d, 2, LIME).len()), (3, 0, 2, 1));
+        // What is taller than a page begins on one of its own, but not after
+        // the border of what it is in.
+        let tall = "<div style='contain: size; height: 1000px; background: red'></div>";
+        assert_eq!((page(css, &format!("<i></i>{tall}")).pages.len(), page("", &format!("<div style='border-top: 9px solid'>{tall}</div>")).pages.len()), (3, 2));
+        // A break by one box is for its whole line.
+        let d = page(&format!("{css} div {{ display: flex; flex-wrap: wrap }} b, i {{ width: 50% }}"), "<div><b></b><b></b><i></i><i style='break-before: page'></i></div>");
+        assert_eq!((fills(&d, 0, LIME), fills(&d, 1, LIME)), (vec![], vec![[0, 0, 300, 200], [300, 0, 300, 200]]));
+    }
+
     /// The boxes in the margins share their side by what they need.
     #[test]
     fn boxes_in_margins() {
