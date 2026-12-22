@@ -310,6 +310,12 @@ impl<'a> El<'a> {
         self.attrs().iter().filter(move |a| e.slice(a.name + a.prefix as u32, (a.name_len - a.prefix) as u32) == name).map(move |a| (e.slice(a.name, a.prefix.saturating_sub(1) as u32), e.slice(a.value, a.value_len)))
     }
 
+    /// All attributes: their local names and their values as written.
+    pub fn all_attrs(&self) -> impl Iterator<Item = (&'a str, &'a str)> {
+        let e = *self;
+        self.attrs().iter().map(move |a| (e.slice(a.name + a.prefix as u32, (a.name_len - a.prefix) as u32), e.slice(a.value, a.value_len)))
+    }
+
     pub fn num<T: std::str::FromStr>(&self, name: &str) -> Option<T> {
         self.attr(name)?.trim().parse().ok()
     }

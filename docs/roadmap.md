@@ -162,7 +162,9 @@ Tayyor: Chart.js, D3 va bitta React SPA namunasi Chromium natijasiga mos chiqadi
 - ☑ ClarisWorks `.cwk` (4 namuna: 2 ta jadval, 2 ta baza, 5- va 6-versiya; matn va chizma hujjatlarining namunasi yo'q, ular aniq xato beradi)
 - ☑ Pocket Excel `.pxl` (namunalar OpenOffice'ning ochiq xmerge konvertori bilan yasalgan)
 - ☐ MacWrite `.mw/.mcw` — namuna topilmagan
-- ☐ StarOffice `.vor/.sgl/.smf` tekshirilmagan; UOF 2
+- ☑ UOF 2 (ochiq sxemasi va bitta ochiq namuna bo'yicha; diagramma va formulalar ko'rsatilmaydi)
+- ☑ StarOffice `.vor`, `.sgl` (`.sdw/.sdc/.sda` bilan bir xil o'qiladi)
+- ☐ StarOffice `.smf`
 - ◐ CorelDRAW: pattern va texture fill, 6–10 versiyalar; Publisher: rasm atrofida matn, WordArt, 97–2000
 - ◐ iWork: izohlar, jadval kategoriyalari; Office'dagi murakkab yozuvlar uchun shaper
 - Qilinmaydi: `.swf` — LibreOffice'ning o'zi ham import qila olmaydi

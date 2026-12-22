@@ -307,6 +307,9 @@ impl AnyDocument {
             if office::is_hwpx(&z) {
                 return Ok(AnyDocument::Other(office::open_hwpx(z, flow)?));
             }
+            if office::is_uof2(&z) {
+                return Ok(AnyDocument::Other(office::open_uof2(z, flow)?));
+            }
             if office::is_cdr(&z) {
                 return Ok(AnyDocument::Other(office::open_cdr(z, flow)?));
             }

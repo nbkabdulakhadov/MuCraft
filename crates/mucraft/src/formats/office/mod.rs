@@ -46,6 +46,7 @@ mod table;
 mod tabular;
 mod text;
 mod uof;
+mod uof2;
 mod vector;
 mod visio;
 mod vsd;
@@ -188,6 +189,15 @@ pub fn open_uof(d: &[u8], flow: &Flow) -> Result<Box<dyn PagedDocument>> {
         Some(uof::Made::Slides(p)) => Ok(Box::new(slides::open(p, "ppt/presentation.xml", "UOP", flow)?)),
         None => Err(Error::Unsupported("this document of the Unified Office Format".into())),
     }
+}
+
+/// Whether a zip archive is a document of version 2 of that format.
+pub fn is_uof2(z: &Zip) -> bool {
+    uof2::is_uof(z)
+}
+
+pub fn open_uof2(z: Zip, flow: &Flow) -> Result<Box<dyn PagedDocument>> {
+    open_uof(&uof2::flat(&z), flow)
 }
 
 /// Whether a zip archive is a document of Apple Pages, Numbers or Keynote.
