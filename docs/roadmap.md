@@ -154,7 +154,7 @@ Tayyor: Chart.js, D3 va bitta React SPA namunasi Chromium natijasiga mos chiqadi
 
 ### 6. Markdown eksporti
 
-- ◐ `draw -F md` — hozir faqat txt; sarlavha, ro'yxat, ustun va jadvalni aniqlash kerak.
+- ☑ `draw -F md` va `extract-text` (`format: markdown`): sarlavha, ro'yxat, ustun, jadval, kod va havolalar aniqlanadi; takrorlanadigan kolontitullar tushirib qoldiriladi
 
 ### 7. Formatlar qoldig'i
 

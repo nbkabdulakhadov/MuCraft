@@ -35,8 +35,9 @@ pub fn cmd_draw(a: &Args) {
         f => f,
     });
     let plain = matches!(fmt.as_str(), "txt" | "text");
-    if form.is_none() && raster.is_none() && !plain && !matches!(fmt.as_str(), "svg" | "trace") {
-        eprintln!("error: unknown output format '{fmt}' (png, jpg, webp, ppm, pgm, pbm, pam, cbz, svg, pdf, trace, txt, html, xhtml, stext or stext.json)");
+    let marked = matches!(fmt.as_str(), "md" | "markdown");
+    if form.is_none() && raster.is_none() && !plain && !marked && !matches!(fmt.as_str(), "svg" | "trace") {
+        eprintln!("error: unknown output format '{fmt}' (png, jpg, webp, ppm, pgm, pbm, pam, cbz, svg, pdf, trace, txt, md, html, xhtml, stext or stext.json)");
         exit(1)
     }
     let doc = open_other(a).unwrap_or_else(|| AnyDocument::Pdf(open_pages(a)));
@@ -50,6 +51,11 @@ pub fn cmd_draw(a: &Args) {
     };
     if plain {
         write_texts(&pages, a, "", &|p| Some(doc.text(p) + "\u{c}"), "");
+        done(0)
+    }
+    if marked {
+        // Pages need each other: what is a heading shows in all of them.
+        write_texts(&[], a, &mucraft::text::markdown::markdown(&doc, &pages, a.threads), &|_| None, "");
         done(0)
     }
     if fmt == "trace" {

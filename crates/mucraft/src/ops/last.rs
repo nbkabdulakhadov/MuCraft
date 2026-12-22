@@ -9,6 +9,7 @@ use crate::pdf::redact::{redact as take_out, rect_quad, Area, ImageMode, LineArt
 use crate::pdf::sign::{sign as sign_document, timestamp as stamp_document, SignOptions};
 use crate::pdf::writer::SaveMode;
 use crate::pdf::forms;
+use crate::text::markdown::Which;
 use crate::text::{arrange_text, TextDevice};
 
 pub const OPS: &[Op] = &[
@@ -32,7 +33,7 @@ pub const OPS: &[Op] = &[
         effect: Reads,
         opts: &[
             opt("pages", Kind::Pages, "the pages to read (all)"),
-            opt("format", Kind::Text, "text"),
+            opt("format", Kind::Text, "text or markdown (text)"),
             opt("invisible", Kind::Flag, "also text that does not show, as under scans"),
             opt("artifacts", Kind::Flag, "also headers, footers and stamps that the file marks as such"),
             opt("annotations", Kind::Flag, "also the text of annotations"),
@@ -119,13 +120,16 @@ fn redact(t: &Task) -> Res<Vec<File>> {
 }
 
 fn extract_text(t: &Task) -> Res<Vec<File>> {
-    match t.text("format").unwrap_or("text") {
-        "text" | "" => {}
-        "markdown" => return Err("\"format\": markdown is not available yet".into()),
-        f => return Err(format!("\"format\" must be text, got \"{f}\"")),
-    }
     let (invisible, artifacts, notes) = (t.flag("invisible"), t.flag("artifacts"), t.flag("annotations"));
     let pages = t.pages("pages")?;
+    match t.text("format").unwrap_or("text") {
+        "text" | "" => {}
+        "markdown" => {
+            let text = crate::text::markdown::of_pdf(&t.doc, &pages, 0, Which { invisible, artifacts, annotations: notes });
+            return Ok(vec![File::new(format!("{}.md", t.file.stem()), text.into_bytes())]);
+        }
+        f => return Err(format!("\"format\" must be text or markdown, got \"{f}\"")),
+    }
     let texts = crate::codec::par_map(&pages, |p| {
         let Ok(page) = t.doc.page(*p) else { return String::new() };
         let mut dev = TextDevice::default();
@@ -192,6 +196,7 @@ mod tests {
 
         let text = |s: Stage, data: &[u8]| String::from_utf8(one(s, data).data.to_vec()).unwrap();
         assert_eq!(text(Stage::new("extract-text"), &data), "page 0\n\u{c}page 1\n\u{c}");
+        assert_eq!(text(Stage::new("extract-text").with("format", "markdown"), &data), "# page 0\n\n# page 1\n");
         assert_eq!(text(Stage::new("extract-text").with("pages", "2,1"), &data), "page 1\n\u{c}page 0\n\u{c}");
         let stamped = one(Stage::new("stamp-text").with("text", "SEAL").with("y", 50), &data);
         assert!(!text(Stage::new("extract-text"), &stamped.data).contains("SEAL"));

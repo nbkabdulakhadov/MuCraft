@@ -1,6 +1,7 @@
 //! Text extraction: a device that collects positioned characters and a
 //! simple layout analysis into lines and blocks (like MuPDF's stext).
 
+pub mod markdown;
 pub mod page;
 
 use crate::geom::{Matrix, Rect};

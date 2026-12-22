@@ -9,6 +9,7 @@ mucraft draw  --lossless -o p%d.webp file.pdf   # WebP; without --lossless at qu
 mucraft draw  -o book.cbz file.pdf           # pages as a comic book; also ppm, pgm, pbm, pam
 mucraft draw  -o page%d.svg file.pdf         # vectors: text, paths, gradients, masks and groups as they are
 mucraft draw  -F txt file.pdf               # text to stdout
+mucraft draw  -F md -o file.md file.pdf      # Markdown: headings, paragraphs, lists, tables, code and links
 mucraft draw  -F stext file.pdf              # every character with its place, font and colour, as XML; stext.json: lines
 mucraft draw  -o file.html file.pdf          # pages that look like the original; xhtml: paragraphs and headings
 mucraft draw  -T 8 -r 300 -o p%d.png big.pdf   # on 8 threads (default: all cores)

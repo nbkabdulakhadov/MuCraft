@@ -6,7 +6,7 @@ use crate::error::Result;
 use crate::formats::AnyDocument;
 use crate::geom::{Matrix, Rect};
 use crate::output::svg::{encoded, kept};
-use crate::raster::path::Path;
+use crate::raster::path::{Path, Verb};
 use crate::raster::pixmap::BlendMode;
 use crate::raster::stroke::StrokeState;
 use crate::render::device::{Device, Paint, PaintState, TextRun};
@@ -128,20 +128,36 @@ pub fn read(doc: &AnyDocument, page: usize, images: bool) -> Result<TextPage> {
 /// Collects characters with their looks, and images with how many
 /// characters came before each.
 #[derive(Default)]
-struct Reader {
-    chars: Vec<TextChar>,
+pub(super) struct Reader {
+    pub(super) chars: Vec<TextChar>,
     /// For each character its look, its way up, and whether it runs down.
-    more: Vec<(u32, (f32, f32), bool)>,
-    looks: Vec<Look>,
+    pub(super) more: Vec<(u32, (f32, f32), bool)>,
+    pub(super) looks: Vec<Look>,
     /// The kinds of the fonts, by their numbers.
     fonts: FxHashMap<usize, SubstKey>,
     images: bool,
     pictures: Vec<(usize, Block)>,
     filled: super::Filled,
+    /// Thin areas and straight lines, when they are asked for.
+    pub(super) rules: Option<Vec<Rect>>,
+    /// Small areas, about as wide as high, such as the marks of lists.
+    pub(super) dots: Vec<Rect>,
+    /// Text that does not show is left out, and what is marked as belonging
+    /// to the page only; how much of that is open.
+    hidden: (bool, bool),
+    artifacts: u32,
 }
 
 impl Reader {
+    /// One that notes straight lines, too.
+    pub(super) fn with_rules(invisible: bool, artifacts: bool) -> Reader {
+        Reader { rules: Some(Vec::new()), hidden: (!invisible, !artifacts), ..Default::default() }
+    }
+
     fn record(&mut self, run: &TextRun, color: [u8; 3], alpha: f32) {
+        if self.hidden.1 && self.artifacts > 0 {
+            return;
+        }
         let f = &run.font;
         let kind = *self.fonts.entry(f.id).or_insert_with(|| f.kind());
         for g in &run.glyphs {
@@ -195,6 +211,57 @@ impl Reader {
         Some(l)
     }
 
+    /// Notes the straight lines of a path: its parts that are thin, or its
+    /// edges when it is drawn as a line.
+    fn rule(&mut self, p: &Path, m: &Matrix, edges: bool) {
+        let Some(rules) = self.rules.as_mut().filter(|r| r.len() < 100_000) else { return };
+        if p.pts.len() > 3 && p.pts.len() < 40 {
+            let r = p.transformed_bounds(m);
+            let (w, h) = (r.width(), r.height());
+            if w > 1.2 && w < 12.0 && h > 1.2 && h < 12.0 && w < h * 1.5 && h < w * 1.5 {
+                self.dots.push(r);
+            }
+        }
+        let mut at = 0;
+        let mut part: Vec<(f32, f32)> = Vec::new();
+        let mut close = |part: &mut Vec<(f32, f32)>, closed: bool| {
+            if closed && part.len() > 2 {
+                part.push(part[0]);
+            }
+            if edges {
+                rules.extend(part.windows(2).map(|w| Rect::from_corners(w[0].0, w[0].1, w[1].0, w[1].1)).filter(|r| r.width() < 0.5 || r.height() < 0.5));
+            } else if part.len() > 3 && part.len() < 7 {
+                let r = part.iter().fold(Rect::EMPTY, |mut r, p| {
+                    r.include_point(p.0, p.1);
+                    r
+                });
+                if r.width() <= 3.0 || r.height() <= 3.0 {
+                    rules.push(r);
+                }
+            }
+            part.clear();
+        };
+        for v in &p.verbs {
+            let n = match v {
+                Verb::Move | Verb::Line => 1,
+                Verb::Quad => 2,
+                Verb::Cubic => 3,
+                Verb::Close => 0,
+            };
+            if *v == Verb::Move {
+                close(&mut part, false);
+            }
+            match (v, p.pts.get(at + n.max(1) - 1)) {
+                (Verb::Close, _) => close(&mut part, true),
+                (Verb::Move | Verb::Line, Some(q)) => part.push(m.transform_xy(q.x, q.y)),
+                // Nothing that is bent.
+                _ => part.clear(),
+            }
+            at += n;
+        }
+        close(&mut part, false);
+    }
+
     fn picture(&mut self, m: &Matrix, href: impl FnOnce() -> Option<String>) -> bool {
         if !self.images || !m.is_finite() {
             return false;
@@ -213,8 +280,12 @@ fn solid(p: &Paint) -> [u8; 3] {
 }
 
 impl Device for Reader {
-    fn fill_path(&mut self, _: &Path, _: bool, _: &Matrix, _: &PaintState) {}
-    fn stroke_path(&mut self, _: &Path, _: &StrokeState, _: &Matrix, _: &PaintState) {}
+    fn fill_path(&mut self, p: &Path, _: bool, m: &Matrix, _: &PaintState) {
+        self.rule(p, m, false)
+    }
+    fn stroke_path(&mut self, p: &Path, _: &StrokeState, m: &Matrix, _: &PaintState) {
+        self.rule(p, m, true)
+    }
     fn clip_path(&mut self, _: &Path, _: bool, _: &Matrix) {}
     fn clip_stroke_path(&mut self, _: &Path, _: &StrokeState, _: &Matrix) {}
     fn fill_text(&mut self, run: &TextRun, ps: &PaintState) {
@@ -240,7 +311,13 @@ impl Device for Reader {
     }
     fn clip_text(&mut self, _: &[TextRun]) {}
     fn ignore_text(&mut self, run: &TextRun) {
-        self.record(run, [0; 3], 0.0)
+        // The glyphs of Type 3 fonts are drawn on their own.
+        if !self.hidden.0 || run.font.is_type3() {
+            self.record(run, [0; 3], 0.0)
+        }
+    }
+    fn marked(&mut self, artifact: bool) {
+        self.artifacts = if artifact { self.artifacts + 1 } else { self.artifacts.saturating_sub(1) };
     }
     fn fill_image(&mut self, img: &Image, ctm: &Matrix, _: f32, _: BlendMode) {
         self.picture(ctm, || (img.w > 0 && img.h > 0).then(|| encoded(img, [0; 3])));
