@@ -7,6 +7,7 @@ mod body;
 mod book;
 mod cfb;
 mod chart;
+mod claris;
 mod corel;
 mod deck;
 mod doc;
@@ -152,6 +153,9 @@ pub fn open_old(d: &[u8], ext: &str, flow: &Flow) -> Option<Result<Box<dyn Paged
             None => c.stream("MN0").and_then(|s| tabular::read(&s, "")),
         };
         return p.map(|(kind, p)| xlsx::open(p, "xl/workbook.xml", kind, flow));
+    }
+    if claris::is_claris(d) {
+        return Some(claris::read(d).and_then(|p| xlsx::open(p, "xl/workbook.xml", "CWK", flow)));
     }
     if let Some((kind, p)) = quattro::read(d).or_else(|| tabular::read(d, ext)) {
         return Some(xlsx::open(p, "xl/workbook.xml", kind, flow));
