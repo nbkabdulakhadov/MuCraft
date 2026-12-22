@@ -1,6 +1,6 @@
-//! A minimal HTTP/1.1 client over `std::net` for the plain-HTTP services
-//! signatures use (RFC 3161 time-stamp authorities, OCSP responders, CRL
-//! distribution points): GET and POST, Content-Length and chunked bodies,
+//! A minimal HTTP/1.1 client over `std::net` for the services signatures use
+//! (RFC 3161 time-stamp authorities, OCSP responders, CRL distribution
+//! points): http and https, GET and POST, Content-Length and chunked bodies,
 //! redirects and timeouts.
 
 use std::io::{Read, Write};
@@ -13,32 +13,55 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
-fn split_url(url: &str) -> Result<(String, u16, String), String> {
-    let rest = url.strip_prefix("http://").ok_or_else(|| {
-        if url.starts_with("https://") {
-            format!("{url}: only http:// is supported (TSA, OCSP and CRL services normally offer plain HTTP)")
-        } else {
-            format!("{url}: not an http URL")
-        }
-    })?;
+/// Whether the URL is https, its host, port and path.
+fn split_url(url: &str) -> Result<(bool, String, u16, String), String> {
+    let (tls, rest) = match (url.strip_prefix("http://"), url.strip_prefix("https://")) {
+        (Some(r), _) => (false, r),
+        (_, Some(r)) => (true, r),
+        _ => return Err(format!("{url}: not an http URL")),
+    };
     let (hostport, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
     let (host, port) = match hostport.rsplit_once(':') {
         Some((h, p)) if !h.contains(']') || h.ends_with(']') => (h.to_string(), p.parse().map_err(|_| format!("bad port in {url}"))?),
-        _ => (hostport.to_string(), 80),
+        _ => (hostport.to_string(), default_port(tls)),
     };
-    Ok((host, port, path.to_string()))
+    Ok((tls, host, port, path.to_string()))
 }
 
+fn default_port(tls: bool) -> u16 {
+    if tls {
+        443
+    } else {
+        80
+    }
+}
+
+/// Whether an answer with a Content-Length is all there.
+fn whole(raw: &[u8]) -> bool {
+    let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
+    let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+    let length = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok());
+    length.is_some_and(|n| raw.len() - end - 4 >= n)
+}
+
+trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+
 fn request_once(method: &str, url: &str, content_type: Option<&str>, body: &[u8]) -> Result<(Response, Option<String>), String> {
-    let (host, port, path) = split_url(url)?;
+    let (tls, host, port, path) = split_url(url)?;
     let addr = (host.trim_matches(|c| c == '[' || c == ']'), port).to_socket_addrs().map_err(|e| format!("{host}: {e}"))?.next().ok_or(format!("{host}: no address"))?;
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(15)).map_err(|e| format!("{url}: {e}"))?;
+    let s = TcpStream::connect_timeout(&addr, Duration::from_secs(15)).map_err(|e| format!("{url}: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(30))).ok();
     s.set_write_timeout(Some(Duration::from_secs(30))).ok();
-    let host_hdr = if port == 80 { host.clone() } else { format!("{host}:{port}") };
+    let mut s: Box<dyn Stream> = if tls {
+        Box::new(crate::crypt::tls::connect(s, &host, crate::crypt::x509::anchors()).map_err(|e| format!("{url}: {e}"))?)
+    } else {
+        Box::new(s)
+    };
+    let host_hdr = if port == default_port(tls) { host.clone() } else { format!("{host}:{port}") };
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: MuCraft\r\nAccept: */*\r\nConnection: close\r\n");
     if let Some(ct) = content_type {
         req.push_str(&format!("Content-Type: {ct}\r\n"));
@@ -55,6 +78,9 @@ fn request_once(method: &str, url: &str, content_type: Option<&str>, body: &[u8]
             Ok(0) => break,
             Ok(n) => {
                 raw.extend_from_slice(&buf[..n]);
+                if whole(&raw) {
+                    break;
+                }
                 if raw.len() > 64 << 20 {
                     return Err(format!("{url}: response too large"));
                 }
@@ -115,8 +141,8 @@ pub fn request(method: &str, url: &str, content_type: Option<&str>, body: &[u8])
                 url = if l.starts_with("http") {
                     l
                 } else {
-                    let (h, p, _) = split_url(&url)?;
-                    format!("http://{h}:{p}{l}")
+                    let (tls, h, p, _) = split_url(&url)?;
+                    format!("{}://{h}:{p}{l}", if tls { "https" } else { "http" })
                 };
             }
             (200..=299, _) => return Ok(r),
@@ -140,9 +166,10 @@ mod tests {
 
     #[test]
     fn urls() {
-        assert_eq!(split_url("http://tsa.example:8080/ts?x=1").unwrap(), ("tsa.example".into(), 8080, "/ts?x=1".into()));
-        assert_eq!(split_url("http://ocsp.example").unwrap(), ("ocsp.example".into(), 80, "/".into()));
-        assert!(split_url("https://x/").is_err());
+        assert_eq!(split_url("http://tsa.example:8080/ts?x=1").unwrap(), (false, "tsa.example".into(), 8080, "/ts?x=1".into()));
+        assert_eq!(split_url("http://ocsp.example").unwrap(), (false, "ocsp.example".into(), 80, "/".into()));
+        assert_eq!(split_url("https://x/").unwrap(), (true, "x".into(), 443, "/".into()));
+        assert!(split_url("ftp://x/").is_err());
     }
 
     #[test]

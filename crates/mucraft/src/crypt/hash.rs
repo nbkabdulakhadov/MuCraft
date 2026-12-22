@@ -131,6 +131,23 @@ pub fn hmac(alg: HashAlg, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
     alg.digest(&[&opad, &ih])
 }
 
+/// HKDF-Extract (RFC 5869).
+pub fn hkdf_extract(alg: HashAlg, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
+    hmac(alg, salt, &[ikm])
+}
+
+/// HKDF-Expand (RFC 5869): `len` bytes, at most 255 times the hash's length.
+pub fn hkdf_expand(alg: HashAlg, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len + alg.output_len());
+    let mut t = Vec::new();
+    for i in 1..=len.div_ceil(alg.output_len()) {
+        t = hmac(alg, prk, &[&t, info, &[i as u8]]);
+        out.extend_from_slice(&t);
+    }
+    out.truncate(len);
+    out
+}
+
 pub fn pbkdf2(alg: HashAlg, password: &[u8], salt: &[u8], iterations: u32, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     let mut block = 1u32;
@@ -202,6 +219,19 @@ mod tests {
 
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// Test cases 1 and 3 of RFC 5869.
+    #[test]
+    fn hkdf() {
+        use crate::crypt::aead::tests::hex;
+        let ikm = [0x0b; 22];
+        let prk = hkdf_extract(HashAlg::Sha256, &hex("000102030405060708090a0b0c"), &ikm);
+        assert_eq!(prk, hex("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"));
+        let okm = hkdf_expand(HashAlg::Sha256, &prk, &hex("f0f1f2f3f4f5f6f7f8f9"), 42);
+        assert_eq!(okm, hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"));
+        let okm = hkdf_expand(HashAlg::Sha256, &hkdf_extract(HashAlg::Sha256, &[], &ikm), &[], 42);
+        assert_eq!(okm, hex("8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"));
     }
 
     #[test]

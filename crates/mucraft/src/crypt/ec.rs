@@ -303,10 +303,15 @@ impl Curve {
     /// k·G with a Montgomery ladder over complete formulas: the same
     /// sequence of field operations for every scalar of the curve's size.
     pub fn mul_base_ct(&self, k: &BigUint) -> Option<(BigUint, BigUint)> {
+        self.mul_ct(k, &self.g)
+    }
+
+    /// k·q in the same way, for a point of the curve.
+    pub fn mul_ct(&self, k: &BigUint, q: &(BigUint, BigUint)) -> Option<(BigUint, BigUint)> {
         let f = Field::new(&self.p);
         let b = f.from_big(&self.b);
         let mut r0 = [f.zero(), f.one(), f.zero()];
-        let mut r1 = [f.from_big(&self.g.0), f.from_big(&self.g.1), f.one()];
+        let mut r1 = [f.from_big(&q.0), f.from_big(&q.1), f.one()];
         let bits = self.n.bits();
         for i in (0..bits).rev() {
             let bit = k.bit(i) as u32;

@@ -7,6 +7,7 @@ cargo test --release --test golden                   # documents of all kinds lo
 tools/pixeldiff.py --known tools/corpus/known.tsv out/corpus/pdfjs out/corpus/pdfium \
     out/corpus/pdfium-tests out/corpus/govdocs out/corpus/commoncrawl   # pages against MuPDF and PDFium
 tools/fuzz.py -t 60                                  # every fuzz target for a minute (nightly compiler, cargo-fuzz)
+tools/tlstest.py                                     # the TLS client against OpenSSL's server (cargo build --release --example fetch)
 python3 tools/bench.py                                       # speed against mutool
 ```
 

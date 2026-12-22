@@ -202,6 +202,17 @@ impl Aes {
         Aes::new(&k[..size]).expect("valid AES key size")
     }
 
+    /// Hands every round key to `f` in the byte order of the standard and
+    /// returns the number of rounds.
+    pub fn round_keys(&self, mut f: impl FnMut(usize, &[u8; 16])) -> usize {
+        for r in 0..=self.rounds {
+            let mut k = [0u8; 16];
+            store(self.ek[4 * r..4 * r + 4].try_into().unwrap(), &mut k);
+            f(r, &k);
+        }
+        self.rounds
+    }
+
     #[inline(always)]
     fn encrypt_words(&self, s: [u32; 4]) -> [u32; 4] {
         let rk = &self.ek;

@@ -192,6 +192,17 @@ pub struct Certificate {
     pub is_ca: bool,
     /// keyUsage keyCertSign, when the extension is present.
     pub key_cert_sign: Option<bool>,
+    /// keyUsage digitalSignature, when the extension is present.
+    pub digital_signature: Option<bool>,
+    /// basicConstraints pathLenConstraint.
+    pub path_len: Option<usize>,
+    /// Host names and addresses of subjectAltName.
+    pub dns_names: Vec<String>,
+    pub ip_names: Vec<Vec<u8>>,
+    /// The nameConstraints extension: (permitted, excluded).
+    pub constraints: Option<(Subtrees, Subtrees)>,
+    /// A critical extension this module does not know.
+    pub unknown_critical: bool,
     /// The subjectPublicKey bits (for OCSP issuer key hashes).
     pub key_bits: Vec<u8>,
     /// OCSP responders and CA issuer URLs (authorityInfoAccess).
@@ -251,6 +262,12 @@ impl Certificate {
             signature,
             is_ca: false,
             key_cert_sign: None,
+            digital_signature: None,
+            path_len: None,
+            dns_names: Vec::new(),
+            ip_names: Vec::new(),
+            constraints: None,
+            unknown_critical: false,
             key_bits: children(spki.value).get(1).and_then(|b| b.value.get(1..)).unwrap_or(&[]).to_vec(),
             ocsp_urls: Vec::new(),
             ca_issuer_urls: Vec::new(),
@@ -270,11 +287,13 @@ impl Certificate {
                     "2.5.29.19" => {
                         let bc = read(val.value).map(|(s, _)| children(s.value)).unwrap_or_default();
                         c.is_ca = bc.first().map(|b| b.tag == 0x01 && b.value.first() == Some(&0xFF)).unwrap_or(false);
+                        c.path_len = bc.iter().find(|t| t.tag == 0x02).map(|t| t.value.iter().fold(0usize, |a, &b| a << 8 | b as usize));
                     }
                     "2.5.29.15" => {
                         if let Some((bits, _)) = read(val.value) {
                             // Bit 5 (keyCertSign) of the first content byte.
                             c.key_cert_sign = Some(bits.value.get(1).map(|b| b & 0x04 != 0).unwrap_or(false));
+                            c.digital_signature = Some(bits.value.get(1).map(|b| b & 0x80 != 0).unwrap_or(false));
                         }
                     }
                     "1.3.6.1.5.5.7.1.1" => {
@@ -295,8 +314,24 @@ impl Certificate {
                     "2.5.29.31" => uris(val.value, &mut c.crl_urls, 0),
                     "2.5.29.37" => c.eku = read(val.value).map(|(s, _)| children(s.value).iter().map(|o| oid(o.value)).collect()).unwrap_or_default(),
                     "1.3.6.1.5.5.7.48.1.5" => c.ocsp_nocheck = true,
+                    "2.5.29.17" => {
+                        for n in read(val.value).map(|(s, _)| children(s.value)).unwrap_or_default() {
+                            match n.tag {
+                                0x82 => c.dns_names.push(String::from_utf8_lossy(n.value).to_ascii_lowercase()),
+                                0x87 => c.ip_names.push(n.value.to_vec()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    "2.5.29.30" => {
+                        let parts = read(val.value).map(|(s, _)| children(s.value)).unwrap_or_default();
+                        let of = |tag: u8| parts.iter().find(|t| t.tag == tag).map(|t| Subtrees::parse(t.value)).unwrap_or_default();
+                        c.constraints = Some((of(0xA0), of(0xA1)));
+                    }
                     "2.5.29.14" => c.subject_key_id = read(val.value).map(|(t, _)| t.value.to_vec()),
-                    _ => {}
+                    // Certificate policies and what goes with them.
+                    "2.5.29.32" | "2.5.29.33" | "2.5.29.36" | "2.5.29.54" => {}
+                    _ => c.unknown_critical |= f.len() > 2 && f[1].value.first().is_some_and(|b| *b != 0),
                 }
             }
         }
@@ -392,6 +427,142 @@ fn evaluate_inner(leaf: &Certificate, pool: &[Certificate], anchors: &[Certifica
     Trust::Untrusted("certificate path too long".into())
 }
 
+/// Host names and address ranges of a name constraint.
+#[derive(Clone, Debug, Default)]
+pub struct Subtrees {
+    dns: Vec<String>,
+    /// Addresses with their masks.
+    ip: Vec<Vec<u8>>,
+}
+
+impl Subtrees {
+    fn parse(d: &[u8]) -> Subtrees {
+        let mut s = Subtrees::default();
+        for t in children(d) {
+            match children(t.value).first() {
+                Some(n) if n.tag == 0x82 => s.dns.push(String::from_utf8_lossy(n.value).to_ascii_lowercase()),
+                Some(n) if n.tag == 0x87 => s.ip.push(n.value.to_vec()),
+                _ => {}
+            }
+        }
+        s
+    }
+
+    fn has_name(&self, name: &str) -> bool {
+        self.dns.iter().any(|d| {
+            let d = d.trim_start_matches('.');
+            d.is_empty() || name == d || name.strip_suffix(d).is_some_and(|r| r.ends_with('.'))
+        })
+    }
+
+    fn has_address(&self, a: &[u8]) -> bool {
+        self.ip.iter().any(|r| r.len() == 2 * a.len() && (0..a.len()).all(|i| a[i] & r[a.len() + i] == r[i] & r[a.len() + i]))
+    }
+}
+
+/// What a TLS client asks of a server's certificate `chain`, which has the
+/// server's own first: that it is for `host` and leads to one of `anchors`
+/// through certificates that are valid at `at` (Unix time).
+pub fn check_server(chain: &[Certificate], host: &str, anchors: &[Certificate], at: i64) -> Result<(), String> {
+    let leaf = chain.first().ok_or("the server sent no certificate")?;
+    if !leaf.is_for(host) {
+        let names = leaf.dns_names.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        return Err(format!("the certificate is not for {host} but for {}", if names.is_empty() { &leaf.subject } else { &names }));
+    }
+    if leaf.digital_signature == Some(false) || !leaf.may_serve() {
+        return Err("the certificate is not for TLS servers".into());
+    }
+    climb(&mut vec![leaf], &chain[1..], anchors, at)
+}
+
+/// Looks for a way from the last certificate of `path` to an anchor.
+fn climb<'a>(path: &mut Vec<&'a Certificate>, pool: &'a [Certificate], anchors: &'a [Certificate], at: i64) -> Result<(), String> {
+    let cur = path[path.len() - 1];
+    if at < cur.not_before {
+        return Err(format!("the certificate of {} is valid only from {}", cur.subject, format_time(cur.not_before)));
+    }
+    if at > cur.not_after {
+        return Err(format!("the certificate of {} expired at {}", cur.subject, format_time(cur.not_after)));
+    }
+    if anchors.iter().any(|a| a.raw == cur.raw) {
+        return Ok(());
+    }
+    if cur.unknown_critical {
+        return Err(format!("the certificate of {} has an unknown critical extension", cur.subject));
+    }
+    if cur.is_weak() {
+        return Err(format!("the certificate of {} has a weak signature or key", cur.subject));
+    }
+    let issues = |c: &Certificate, path: &[&Certificate]| {
+        names_match(&c.subject_raw, &cur.issuer_raw)
+            && c.key_cert_sign != Some(false)
+            && c.may_serve()
+            && c.path_len.is_none_or(|n| path[1..].iter().filter(|p| !p.is_self_issued()).count() <= n)
+            && c.allows(path[0])
+            && cur.signed_by(c)
+    };
+    if anchors.iter().any(|a| at <= a.not_after && issues(a, path)) {
+        return Ok(());
+    }
+    let mut why = format!("the certificate of {} is issued by {}, which is not trusted here", cur.subject, cur.issuer);
+    if path.len() < 8 {
+        for c in pool {
+            if c.is_ca && !path.iter().any(|p| p.raw == c.raw) && issues(c, path) {
+                path.push(c);
+                match climb(path, pool, anchors, at) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => why = e,
+                }
+                path.pop();
+            }
+        }
+    }
+    Err(why)
+}
+
+impl Certificate {
+    /// Whether subjectAltName has a host name or an address.
+    pub fn is_for(&self, host: &str) -> bool {
+        let host = host.trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_ascii_lowercase();
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            let b = match ip {
+                std::net::IpAddr::V4(a) => a.octets().to_vec(),
+                std::net::IpAddr::V6(a) => a.octets().to_vec(),
+            };
+            return self.ip_names.contains(&b);
+        }
+        self.dns_names.iter().any(|n| match n.strip_prefix("*.") {
+            // A star stands for one label, never right under a top domain.
+            Some(rest) => rest.contains('.') && host.split_once('.').is_some_and(|(first, r)| !first.is_empty() && r == rest),
+            None => *n == host,
+        })
+    }
+
+    /// extendedKeyUsage, when present, has serverAuth or any use.
+    fn may_serve(&self) -> bool {
+        self.eku.is_empty() || self.eku.iter().any(|e| e == "1.3.6.1.5.5.7.3.1" || e == "2.5.29.37.0")
+    }
+
+    /// Whether the name constraints leave the names of `leaf` alone.
+    fn allows(&self, leaf: &Certificate) -> bool {
+        let Some((yes, no)) = &self.constraints else { return true };
+        leaf.dns_names.iter().all(|n| {
+            let n = n.trim_start_matches("*.");
+            (yes.dns.is_empty() || yes.has_name(n)) && !no.has_name(n)
+        }) && leaf.ip_names.iter().all(|a| (yes.ip.is_empty() || yes.has_address(a)) && !no.has_address(a))
+    }
+
+    fn is_weak(&self) -> bool {
+        let hash = match self.sig_alg.as_str() {
+            "1.2.840.113549.1.1.10" => pss_params(&self.sig_alg_params).ok().map(|p| p.0),
+            "1.3.101.112" => Some(HashAlg::Sha512),
+            a => HashAlg::from_oid(a),
+        };
+        let small = matches!(&self.key, PublicKey::Rsa { n, .. } if BigUint::from_be(n).bits() < 2048);
+        small || matches!(hash, None | Some(HashAlg::Sha1))
+    }
+}
+
 /// Reads certificates from PEM (any number) or DER data.
 pub fn load_certificates(data: &[u8]) -> Vec<Certificate> {
     let pem = pem_blocks(data, "CERTIFICATE");
@@ -418,8 +589,18 @@ pub fn pem_blocks(data: &[u8], label: &str) -> Vec<Vec<u8>> {
     out
 }
 
-/// Trust anchors from the operating system's CA bundle.
+/// The trust anchors of [`system_anchors`], read once.
+pub fn anchors() -> &'static [Certificate] {
+    static ANCHORS: std::sync::OnceLock<Vec<Certificate>> = std::sync::OnceLock::new();
+    ANCHORS.get_or_init(system_anchors)
+}
+
+/// Trust anchors from the file named by `SSL_CERT_FILE`, or from the
+/// operating system's CA bundle.
 pub fn system_anchors() -> Vec<Certificate> {
+    if let Some(d) = std::env::var_os("SSL_CERT_FILE").and_then(|p| std::fs::read(p).ok()) {
+        return load_certificates(&d);
+    }
     const BUNDLES: &[&str] = &[
         "/etc/ssl/certs/ca-certificates.crt",
         "/etc/pki/tls/certs/ca-bundle.crt",
