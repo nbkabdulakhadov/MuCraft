@@ -13,6 +13,7 @@ pub mod inline;
 pub mod layout;
 pub mod page;
 pub mod paint;
+pub mod script;
 pub mod style;
 pub mod table;
 pub mod tree;
@@ -78,6 +79,8 @@ pub struct Options<'a> {
     pub quirks: u8,
     /// What the reader wants.
     pub flow: &'a Flow,
+    /// What scripts drew, by the numbers of the elements.
+    pub drawings: Option<&'a HashMap<u32, Arc<dyn PagedDocument>>>,
 }
 
 impl Options<'_> {
@@ -381,16 +384,28 @@ pub fn open_html(data: &[u8], dir: Option<std::path::PathBuf>, flow: &Flow) -> c
     let html = super::html::parse_html(&text);
     let quirks = quirks_of(&super::html::decode(&data[..data.len().min(4096)]));
     let load = move |p: &str| -> Option<Vec<u8>> { std::fs::read(dir.as_ref()?.join(p)).ok() };
-    Ok(WebDocument::open(&html, "index.html", &load, &Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks, flow }))
+    if !script::has_scripts(&html) {
+        return Ok(WebDocument::open(&html, "index.html", &load, &Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks, flow, drawings: None }));
+    }
+    let fetch = |a: &script::Ask| load(&a.url).map(|body| script::Reply { status: 200, headers: Vec::new(), body, url: a.url.clone() });
+    Ok(open_live(data, "index.html", &load, &fetch, flow, &script::Rules::default(), &|_| {}).0)
 }
 
 /// The same with `load` reading the files that it names, seen from `path`,
-/// which can be an http address. `first` gets the page before that.
-pub fn open_page(data: &[u8], path: &str, load: Load, flow: &Flow, first: &dyn Fn(&Element)) -> WebDocument {
-    let html = super::html::parse_html(&super::html::decode(data));
+/// which can be an http address, and `fetch` asking servers for its
+/// scripts; with what became of these. `first` gets the page before that.
+pub fn open_live(data: &[u8], path: &str, load: Load, fetch: script::Fetch, flow: &Flow, rules: &script::Rules, first: &dyn Fn(&Element)) -> (WebDocument, script::Outcome) {
+    let text = super::html::decode(data);
     let quirks = quirks_of(&super::html::decode(&data[..data.len().min(4096)]));
+    let html = super::html::parse_html(&text);
     first(&html);
-    WebDocument::open(&html, path, load, &Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks, flow })
+    let shared = Arc::default();
+    let idle = !script::has_scripts(&html) && rules.selector.is_none() && rules.expression.is_none() && rules.status.is_none();
+    let o = Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks, flow, drawings: None };
+    match (!idle).then(|| script::run(&text, path, load, fetch, quirks, flow, rules, &shared)).flatten() {
+        Some(m) => (WebDocument::open_with(&m.html, path, load, &Options { drawings: Some(&m.drawings), ..o }, &shared), m.outcome),
+        None => (WebDocument::open_with(&html, path, load, &o, &shared), script::Outcome::default()),
+    }
 }
 
 /// `11/1/26, 5:55 PM`, as browsers write the time of a print.
@@ -429,7 +444,7 @@ fn strip(template: &Element, bottom: bool, values: &[(&str, String)], size: (f32
     let html = make("html", "font-size: 10px; margin: 0", vec![Part::Element(make("head", "", head)), Part::Element(make("body", "margin: 0", vec![Part::Element(strip)]))]);
     // As high as the page, of which the strip has the top or the bottom.
     let flow = Flow { size: Some(size), margin: [Some(0.0); 4], screen: !media.print, features: media.features.to_vec(), ..Flow::default() };
-    let o = Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks: 0, flow: &flow };
+    let o = Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks: 0, flow: &flow, drawings: None };
     lay_out(&html, "header.html", &|_| None, &o, shared).into_iter().next().map(|p| p.items).unwrap_or_default()
 }
 
@@ -465,6 +480,10 @@ pub fn formula(e: &Element, s: &Style) -> Option<Pic> {
 impl WebDocument {
     /// Lays out one file of HTML; `load` reads those that it names.
     pub fn open(html: &Element, path: &str, load: Load, o: &Options) -> WebDocument {
+        WebDocument::open_with(html, path, load, o, &Arc::default())
+    }
+
+    fn open_with(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fonts::Shared>) -> WebDocument {
         let mut d = WebDocument { kind: o.kind, pages: Vec::new(), info: Info::default(), no_outline: o.flow.no_outline, places: OnceLock::new() };
         d.info.title = html.find("title").map(|t| t.text().split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
         fn metas(e: &Element, info: &mut Info) {
@@ -481,7 +500,7 @@ impl WebDocument {
             e.elements().filter(|e| matches!(e.tag(), "head" | "meta")).for_each(|c| metas(c, info));
         }
         metas(html, &mut d.info);
-        d.pages = pages_of(html, path, load, o, &Arc::default());
+        d.pages = pages_of(html, path, load, o, shared);
         d
     }
 
@@ -541,7 +560,7 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
         }
     }
     let read = |u: &str| data_uri(u).or_else(|| load(&resolve(&base, u)));
-    let mut fonts = Fonts::new(shared.clone(), &base, &read);
+    let mut fonts = Fonts::new(shared.clone(), &base, read);
     fonts.serif = !o.print;
     for f in &sheet.faces {
         fonts.add(f);
@@ -557,6 +576,7 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
     let dom = Dom::new(html);
     let mut maker = Maker::new(&dom, &o.first_rules(), sheet, text, &fonts, load, &base, media.clone(), o.quirks);
     maker.plain = o.flow.plain;
+    maker.drawings = o.drawings;
     maker.pick = css::selectors(&o.flow.pick).iter().find_map(|s| (0..dom.len()).find(|e| dom.matches(s, *e)));
     let mut root = maker.make();
     boxes::arrange(&mut root);
@@ -636,6 +656,80 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
         }
     }
     pages_out
+}
+
+/// Where an element is, for the scripts of its page, in pixels.
+#[derive(Clone)]
+pub struct Spot {
+    /// Before anything turns it.
+    pub flat: Rect,
+    /// Its boxes as they are seen: several for text over several lines.
+    pub seen: Vec<Rect>,
+    /// Its border and padding.
+    pub frame: [f32; 4],
+    /// How far what is in it reaches, from its corner.
+    pub reach: (f32, f32),
+    pub fixed: bool,
+}
+
+/// A page laid out for its scripts.
+pub struct Places {
+    pub spots: HashMap<u32, Spot>,
+    pub styles: HashMap<u32, Rc<Style>>,
+    pub view: (f32, f32),
+    pub height: f32,
+}
+
+/// Lays a page out as on a screen of this size, for its scripts.
+pub fn places(html: &Element, path: &str, load: Load, view: (f32, f32), quirks: u8, flow: &Flow, shared: &Arc<fonts::Shared>) -> Places {
+    let base = base_of(html, path);
+    let media = Media { width: view.0, height: view.1, print: !flow.screen, features: Rc::new(flow.features.clone()) };
+    let (sheet, text) = sheets(html, &base, load, &media, flow);
+    let read = |u: &str| data_uri(u).or_else(|| load(&resolve(&base, u)));
+    let mut fonts = Fonts::new(shared.clone(), &base, read);
+    for f in &sheet.faces {
+        fonts.add(f);
+    }
+    let dom = Dom::new(html);
+    let mut maker = Maker::new(&dom, "", sheet, text, &fonts, load, &base, media, quirks);
+    maker.marks = Some(HashMap::new());
+    let mut root = maker.make();
+    boxes::arrange(&mut root);
+    if quirks > 1 {
+        boxes::quirks(&mut root, false);
+        if let Some(b) = root.kids.iter_mut().find(|k| matches!(k.kind, Kind::Box)) {
+            boxes::quirks(b, true);
+        }
+    }
+    let mut engine = Engine::new(&fonts, view);
+    engine.sheet = view;
+    engine.quirks = quirks > 0;
+    let (flowing, fixed) = engine.run(&root);
+    let endless = page::Pages::endless();
+    let placed = page::set(&flowing, 0.0, 0.0, &endless).0;
+    let mut spots = HashMap::new();
+    fn walk(p: &page::Placed, m: &Matrix, fixed: bool, out: &mut HashMap<u32, Spot>) {
+        let s = &p.frag.style;
+        let inner = if matches!(p.frag.what, layout::What::Box | layout::What::Picture(..)) && (!s.own.steps.is_empty() || s.own.own_steps.iter().any(|s| s.is_some())) { paint::transform(s, p.x, p.y, p.frag.w, p.h).concat(m) } else { *m };
+        for n in p.frag.names.iter().filter_map(|n| n.strip_prefix(tree::MARK)).filter_map(|n| n.parse().ok()) {
+            let flat = Rect::new(p.x, p.y, p.x + p.frag.w, p.y + p.h);
+            let seen = inner.transform_rect(&flat);
+            let frame = if matches!(p.frag.what, layout::What::Span(..)) { [0.0; 4] } else { p.frag.frame };
+            let new = Spot { flat, seen: Vec::new(), frame, reach: (p.right - p.x, content_end(p, 0) - p.y), fixed };
+            let s = out.entry(n).or_insert(new);
+            s.flat = s.flat.union(&flat);
+            s.seen.push(seen);
+        }
+        if let layout::What::Columns(f, _) = &p.frag.what {
+            walk(f, &Matrix::translate(p.x, p.y).concat(&inner), fixed, out);
+        }
+        p.kids.iter().for_each(|k| walk(k, &inner, fixed, out));
+    }
+    walk(&placed, &Matrix::IDENTITY, false, &mut spots);
+    for k in &fixed {
+        walk(&page::set(&k.frag, k.x, k.y, &endless).0, &Matrix::IDENTITY, true, &mut spots);
+    }
+    Places { spots, styles: maker.marks.take().unwrap_or_default(), view, height: placed.h.max(content_end(&placed, 0)) }
 }
 
 /// What `@page` rules put in the margins.
@@ -1079,7 +1173,7 @@ mod tests {
     #[test]
     fn printed_as_asked() {
         let html = "<!doctype html><title>The title</title><style>@page { size: 400px 300px; margin: 40px } body { margin: 0; background: lime } #b { background: red; width: 100px; height: 50px; margin-top: 20px } @media screen { #b { width: 50px } } @media (prefers-color-scheme: dark) { #b { height: 10px } }</style><div id=b></div><h1>Head</h1>";
-        let with = |f: Flow| open_page(html.as_bytes(), "", &|_| None, &f, &|_| {});
+        let with = |f: Flow| open_live(html.as_bytes(), "", &|_| None, &|_| None, &f, &script::Rules::default(), &|_| {}).0;
         let base = Flow { size: Some((300.0, 225.0)), ..Flow::default() };
         let plain = with(base.clone());
         assert_eq!((fills(&plain, 0, RED), plain.headings().len()), (vec![[40, 60, 100, 50]], 1));
@@ -1091,7 +1185,7 @@ mod tests {
         assert_eq!(with(Flow { size: Some((225.0, 300.0)), ..base.clone() }).page_size(0), (225.0, 300.0));
         assert_eq!(with(Flow { size: Some((225.0, 300.0)), css_turns: true, ..base.clone() }).page_size(0), (300.0, 225.0));
         let long = format!("{html}<div style='height: 2000px'></div>");
-        let one = open_page(long.as_bytes(), "", &|_| None, &Flow { one_page: Some(0.0), ..base.clone() }, &|_| {});
+        let one = open_live(long.as_bytes(), "", &|_| None, &|_| None, &Flow { one_page: Some(0.0), ..base.clone() }, &script::Rules::default(), &|_| {}).0;
         assert!(one.page_count() == 1 && one.page_size(0).1 > 1500.0);
         let picked = with(Flow { pick: "div, h1".into(), ..base.clone() }).picked().unwrap();
         assert_eq!((picked.0, picked.1), (0, Rect::new(30.0, 45.0, 105.0, 82.5)));

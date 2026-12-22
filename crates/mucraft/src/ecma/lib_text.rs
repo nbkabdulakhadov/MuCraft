@@ -1430,7 +1430,7 @@ fn clip(t: f64) -> f64 {
 
 impl Interp {
     pub fn now(&self) -> f64 {
-        self.clock.unwrap_or_else(date::now_ms)
+        (date::now_ms() + self.ahead).floor()
     }
 
     /// Year, month, day and so on as arguments.

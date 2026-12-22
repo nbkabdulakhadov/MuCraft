@@ -9,6 +9,7 @@ enum Token {
     Start { name: String, attrs: Vec<(String, String)>, closed: bool },
     End(String),
     Text(String),
+    Comment(String),
 }
 
 struct Tokens<'a> {
@@ -17,6 +18,8 @@ struct Tokens<'a> {
     /// Text up to the end tag of this element is not markup.
     raw: Option<(String, bool)>,
     plain: bool,
+    /// Whether comments are part of the tree.
+    keep: bool,
 }
 
 fn find(s: &str, from: usize, what: &str) -> Option<usize> {
@@ -82,6 +85,10 @@ impl Tokens<'_> {
             if let Some(r) = rest.strip_prefix("<!--") {
                 let end = if r.starts_with('>') { 1 } else if r.starts_with("->") { 2 } else { [r.find("-->").map(|i| i + 3), r.find("--!>").map(|i| i + 4)].into_iter().flatten().min().unwrap_or(r.len()) };
                 self.p = start + 4 + end;
+                if self.keep {
+                    let t = r[..end].trim_end_matches('>').trim_end_matches('!');
+                    return Some(Token::Comment(t.strip_suffix("--").unwrap_or(t).into()));
+                }
                 continue;
             }
             if foreign && rest.starts_with("<![CDATA[") {
@@ -95,7 +102,12 @@ impl Tokens<'_> {
                 Some(c) if c.is_ascii_alphabetic() => {}
                 // What is no tag: a comment of some kind, or a sign.
                 Some(b'!' | b'?') if !close => {
-                    self.p = find(self.s, start, ">").map_or(b.len(), |i| i + 1);
+                    let end = find(self.s, start, ">").unwrap_or(b.len());
+                    self.p = (end + 1).min(b.len());
+                    let t = &self.s[at..end.max(at)];
+                    if self.keep && !t.get(..8).is_some_and(|t| t.eq_ignore_ascii_case("!doctype")) {
+                        return Some(Token::Comment(t.strip_prefix('!').unwrap_or(t).into()));
+                    }
                     continue;
                 }
                 Some(c) if close => {
@@ -219,17 +231,21 @@ enum Mode {
     Row,
     Cell,
     Frames,
+    /// In a template: what comes first says as what the rest is read.
+    Template,
 }
 
-enum Item {
+pub enum Item {
     Element { name: String, attrs: Vec<(String, String)>, foreign: bool },
     Text(String),
+    Comment(String),
 }
 
-struct Slot {
-    item: Item,
+/// A part of the tree: an element, a text or a comment.
+pub struct Slot {
+    pub item: Item,
     parent: usize,
-    kids: Vec<usize>,
+    pub kids: Vec<usize>,
 }
 
 const NONE: usize = usize::MAX;
@@ -263,13 +279,52 @@ struct Tree<'a> {
     /// Text goes before the table that it is in.
     foster: bool,
     newline: bool,
+    /// How it goes on after each of the templates that are open.
+    outer: Vec<Mode>,
 }
 
 /// The tree of a text, with `html` at its root.
 pub fn parse(s: &str) -> Element {
+    let mut t = Tree::new(s, false);
+    t.run();
+    t.build(0)
+}
+
+/// The same as a list of its parts, the first being `html`, with comments.
+pub fn parts(s: &str) -> Vec<Slot> {
+    let mut t = Tree::new(s, true);
+    t.run();
+    t.n
+}
+
+/// What a text makes within an element of this name: the parts, and which
+/// of them has them all.
+pub fn within(s: &str, name: &str, foreign: bool) -> (Vec<Slot>, usize) {
+    let mut t = Tree::new(s, true);
+    (t.head, t.body) = (0, 0);
+    t.mode = Mode::Body;
+    let i = t.push_in(name, Vec::new(), foreign);
+    match name {
+        "template" => t.mode = Mode::Template,
+        "title" | "textarea" => t.t.raw = Some((name.into(), false)),
+        "style" | "xmp" | "iframe" | "noembed" | "noframes" | "script" | "noscript" => t.t.raw = Some((name.into(), true)),
+        "head" => t.mode = Mode::Body,
+        _ if !foreign => t.reset(),
+        _ => {}
+    }
+    while let Some(tok) = t.t.next(t.current_foreign()) {
+        t.token(tok);
+        if t.open.len() < 2 {
+            t.open.push(i);
+        }
+    }
+    (t.n, i)
+}
+
+fn start(s: &str, keep: bool) -> Tree<'_> {
     let root = Slot { item: Item::Element { name: "html".into(), attrs: Vec::new(), foreign: false }, parent: NONE, kids: Vec::new() };
-    let mut t = Tree {
-        t: Tokens { s, p: 0, raw: None, plain: false },
+    Tree {
+        t: Tokens { s, p: 0, raw: None, plain: false, keep },
         n: vec![root],
         open: vec![0],
         active: Vec::new(),
@@ -279,12 +334,15 @@ pub fn parse(s: &str) -> Element {
         form: false,
         foster: false,
         newline: false,
-    };
-    t.run();
-    t.build(0)
+        outer: Vec::new(),
+    }
 }
 
-impl Tree<'_> {
+impl<'a> Tree<'a> {
+    fn new(s: &'a str, keep: bool) -> Tree<'a> {
+        start(s, keep)
+    }
+
     fn run(&mut self) {
         loop {
             let foreign = self.current_foreign();
@@ -305,7 +363,7 @@ impl Tree<'_> {
         fn one(n: &mut [Slot], i: usize, depth: u32) -> Node {
             let kids = std::mem::take(&mut n[i].kids);
             match std::mem::replace(&mut n[i].item, Item::Text(String::new())) {
-                Item::Text(t) => Node::Text(t),
+                Item::Text(t) | Item::Comment(t) => Node::Text(t),
                 Item::Element { name, attrs, .. } => {
                     let children = if depth < 512 { kids.into_iter().map(|k| one(n, k, depth + 1)).collect() } else { Vec::new() };
                     Node::Element(Element { name, attrs, children })
@@ -321,7 +379,7 @@ impl Tree<'_> {
     fn name(&self, i: usize) -> &str {
         match &self.n[i].item {
             Item::Element { name, .. } => name,
-            Item::Text(_) => "",
+            _ => "",
         }
     }
 
@@ -430,7 +488,7 @@ impl Tree<'_> {
     }
 
     fn clear_to(&mut self, names: &[&str]) {
-        while self.open.len() > 1 && !self.is(names) {
+        while self.open.len() > 1 && !self.is(names) && !self.is(&["template"]) {
             self.open.pop();
         }
     }
@@ -555,6 +613,7 @@ impl Tree<'_> {
         let item = match &self.n[i].item {
             Item::Element { name, attrs, foreign } => Item::Element { name: name.clone(), attrs: attrs.clone(), foreign: *foreign },
             Item::Text(t) => Item::Text(t.clone()),
+            Item::Comment(t) => Item::Comment(t.clone()),
         };
         self.n.push(Slot { item, parent, kids: Vec::new() });
         self.n.len() - 1
@@ -607,8 +666,40 @@ impl Tree<'_> {
             Token::Text(s) if skip && s.starts_with('\n') => Token::Text(s[1..].into()),
             t => t,
         };
+        if let Token::Comment(c) = t {
+            let place = self.place(self.current());
+            self.put(Item::Comment(c), place);
+            return;
+        }
         if self.current_foreign() && self.foreign(&t) {
             return;
+        }
+        if matches!(&t, Token::End(n) if n == "template") {
+            if let Some(m) = self.outer.pop() {
+                self.pop_to(&["template"]);
+                self.clear_active();
+                self.mode = m;
+            }
+            return;
+        }
+        if self.mode == Mode::Template {
+            match &t {
+                Token::Start { name, .. } => {
+                    self.mode = match &name[..] {
+                        "td" | "th" => Mode::Row,
+                        "tr" => Mode::Rows,
+                        "caption" | "colgroup" | "tbody" | "tfoot" | "thead" => Mode::Table,
+                        "col" => Mode::Columns,
+                        "base" | "link" | "meta" | "script" | "style" | "title" | "template" => return self.in_any(t),
+                        _ => Mode::Body,
+                    }
+                }
+                Token::Text(s) => {
+                    let s = s.clone();
+                    return self.text(&s);
+                }
+                _ => return,
+            }
         }
         match self.mode {
             Mode::BeforeHead | Mode::InHead | Mode::AfterHead => self.head(t),
@@ -635,6 +726,7 @@ impl Tree<'_> {
     /// Drawings and formulas, whose tags are all their own.
     fn foreign(&mut self, t: &Token) -> bool {
         match t {
+            Token::Comment(_) => true,
             Token::Text(s) => {
                 self.text(s);
                 true
@@ -694,6 +786,7 @@ impl Tree<'_> {
             return self.body(Token::Text(rest));
         }
         match &t {
+            Token::Comment(_) => return,
             Token::Start { name, attrs, .. } => match &name[..] {
                 "html" => {
                     self.more_attrs(0, attrs);
@@ -791,7 +884,12 @@ impl Tree<'_> {
         match &name[..] {
             "title" | "textarea" => self.t.raw = Some((name, false)),
             "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" => self.t.raw = Some((name, true)),
-            "noscript" | "template" => {}
+            "noscript" => {}
+            "template" => {
+                self.outer.push(self.mode);
+                self.active.push(NONE);
+                self.mode = Mode::Template;
+            }
             _ => {
                 self.open.pop();
             }
@@ -800,6 +898,7 @@ impl Tree<'_> {
 
     fn body(&mut self, t: Token) {
         let (name, attrs, closed) = match t {
+            Token::Comment(_) => return,
             Token::Text(s) => {
                 self.reopen();
                 self.text(&s);
@@ -1067,7 +1166,7 @@ impl Tree<'_> {
                 "caption" => Mode::Caption,
                 "colgroup" => Mode::Columns,
                 "table" => Mode::Table,
-                "body" | "html" => Mode::Body,
+                "body" | "html" | "template" => Mode::Body,
                 _ => continue,
             };
             return;
@@ -1085,6 +1184,7 @@ impl Tree<'_> {
         // Other elements in a cell: as in the body until it ends.
         let inner = matches!(self.mode, Mode::Cell | Mode::Caption);
         match &t {
+            Token::Comment(_) => {}
             Token::Text(s) => {
                 if inner {
                     return self.body(t);

@@ -5,7 +5,7 @@ use super::breaks::{may_break, TAG};
 use super::fonts::{Fonts, Set};
 use super::layout::{Engine, Floats, Frag, Kid, What};
 use super::style::*;
-use super::tree::{Kind, Node};
+use super::tree::{Kind, Node, MARK};
 use super::value::Size;
 use crate::font::shape::{is_ignored, is_mark, script_of, Tag};
 use crate::formats::office::bidi;
@@ -1026,6 +1026,8 @@ impl<'n> Engine<'n> {
             let mut f = Frag::new(b - a, h, n.style.clone(), What::Span(left, right));
             if first {
                 f.names = n.names.clone();
+            } else {
+                f.names = n.names.iter().filter(|n| n.starts_with(MARK)).cloned().collect();
             }
             kids.push(Kid { x: a, y: by - set.ascent - pad_top, frag: Rc::new(f) });
         }

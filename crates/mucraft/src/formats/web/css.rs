@@ -396,7 +396,7 @@ pub fn selectors(s: &str) -> Vec<Selector> {
 }
 
 /// Cuts text at a character that is not in brackets or quotes.
-fn parts(s: &str, at: char) -> Vec<&str> {
+pub fn parts(s: &str, at: char) -> Vec<&str> {
     let (mut depth, mut quote, mut start) = (0i32, None, 0);
     let mut v = Vec::new();
     let mut skip = false;

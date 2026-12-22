@@ -159,8 +159,9 @@ fn color(out: &mut Vec<u8>, c: [u8; 3], ops: [&[u8]; 2]) {
     out.extend_from_slice(ops[!gray as usize]);
 }
 
-fn path(out: &mut Vec<u8>, p: &Path, m: &Matrix) {
-    if let (Some(r), true) = (p.as_rect(), m.is_rectilinear()) {
+fn path(out: &mut Vec<u8>, p: &Path, m: &Matrix, line: bool) {
+    // A line along three sides of a rectangle does not close it.
+    if let (Some(r), true) = (p.as_rect(), m.is_rectilinear() && (!line || p.verbs.last() == Some(&Verb::Close))) {
         let r = m.transform_rect(&r);
         // Corners are rounded, not sizes, so that neighbours still meet.
         let f = |v: f32| (v * 1000.0).round() / 1000.0;
@@ -612,7 +613,7 @@ impl Device for PdfDevice<'_> {
         self.end_text();
         self.paint(ps.alpha, ps.blend);
         self.fill_color(c);
-        path(self.out(), p, ctm);
+        path(self.out(), p, ctm, false);
         self.op(if even_odd { b"f*\n" } else { b"f\n" });
     }
 
@@ -627,7 +628,7 @@ impl Device for PdfDevice<'_> {
         match similarity(ctm) {
             Some(k) => {
                 self.pen(stroke, k);
-                path(self.out(), p, ctm);
+                path(self.out(), p, ctm, true);
                 self.op(b"S\n");
             }
             None => {
@@ -635,7 +636,7 @@ impl Device for PdfDevice<'_> {
                 matrix(self.out(), ctm);
                 self.op(b"cm\n");
                 self.pen(stroke, 1.0);
-                path(self.out(), p, &Matrix::IDENTITY);
+                path(self.out(), p, &Matrix::IDENTITY, true);
                 self.op(b"S\n");
                 self.restore();
             }
@@ -647,7 +648,7 @@ impl Device for PdfDevice<'_> {
         if p.is_empty() {
             self.op(b"0 0 0 0 re\n");
         } else {
-            path(self.out(), p, ctm);
+            path(self.out(), p, ctm, false);
         }
         self.op(if even_odd { b"W* n\n" } else { b"W n\n" });
         self.push_clip(p.transformed_bounds(ctm));

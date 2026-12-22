@@ -1,0 +1,43 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Basic</title>
+<style>.b { color: red; width: 200px; padding: 10px; border: 3px solid blue } #x { margin-top: 7px }</style>
+<script type="importmap">{"imports": {"lib": "./lib.js"}}</script>
+<script type="module">import { hi } from 'lib'; import d from './lib.js'; out.push(hi('module') + d + import.meta.url); const m = await import('./two.js'); out.push(m.two);</script>
+<script defer src="defer.js"></script></head>
+<body><div id="x" class="a b" data-foo-bar="q">Hello <b>bold</b></div><ul id="l"><li>1<li>2</ul><canvas id="c" width="100" height="60"></canvas>
+<script>
+var out = [], count = 0;
+const same = (name, a, b) => { count++; if (JSON.stringify(a) !== JSON.stringify(b)) console.error(name + ': ' + JSON.stringify(a) + ' is not ' + JSON.stringify(b)); };
+const x = document.getElementById('x');
+same('tag', x.tagName, 'DIV'); same('classes', [...x.classList], ['a', 'b']); same('data', x.dataset.fooBar, 'q');
+same('selectors', [document.querySelectorAll('#l li').length, x.matches('.a.b'), x.querySelector(':scope > b').textContent, document.querySelector('li:last-child').textContent], [2, true, 'bold', '2']);
+same('classes of objects', [x instanceof HTMLDivElement, x instanceof HTMLElement, x instanceof Node, x instanceof EventTarget, document instanceof Document, window instanceof Window], [true, true, true, true, true, true]);
+same('tags of objects', [Object.prototype.toString.call(x), String(window)], ['[object HTMLDivElement]', '[object Window]']);
+const r = x.getBoundingClientRect(); same('places', [r.left, r.top, r.width, x.offsetWidth, x.clientWidth, x.offsetLeft], [8, 8, 226, 226, 220, 8]);
+same('computed', [getComputedStyle(x).color, getComputedStyle(x).width, getComputedStyle(x).display, getComputedStyle(x).borderTopWidth], ['rgb(255, 0, 0)', '200px', 'block', '3px']);
+x.style.color = 'green'; same('style', [x.getAttribute('style'), x.style.color, getComputedStyle(x).color], ['color: green;', 'green', 'rgb(0, 128, 0)']);
+x.classList.add('c'); x.classList.toggle('a'); same('changed classes', x.className, 'b c');
+const li = document.createElement('li'); li.innerHTML = '<i>3</i> &amp; more'; document.querySelector('ul').appendChild(li);
+same('innerHTML', document.querySelector('ul').innerHTML, '<li>1</li><li>2</li><li><i>3</i> &amp; more</li>');
+const heard = []; document.body.addEventListener('click', e => heard.push('body ' + e.target.tagName)); li.addEventListener('click', e => heard.push('li')); document.addEventListener('click', () => heard.push('document'), true); li.click();
+same('events', heard, ['document', 'li', 'body LI']);
+const p = document.createElement('p');
+new MutationObserver((l, o) => { o.disconnect(); same('mutations', l.map(m => m.type + m.addedNodes.length + m.attributeName), ['childList1null', 'attributes0id']) }).observe(document.body, { childList: true, attributes: true, subtree: true });
+document.body.append(p); p.id = 'par';
+same('window', [innerWidth, innerHeight, location.protocol, window.par === p, document.readyState, matchMedia('(min-width: 600px)').matches, matchMedia('print').matches], [800, 600, 'file:', true, 'loading', true, false]);
+same('addresses', [new URL('../a?b=1#c', 'http://x.com/d/e/f').href, new URLSearchParams({ a: '1 2', b: '&' }).toString()], ['http://x.com/d/a?b=1#c', 'a=1+2&b=%26']);
+same('failures', (() => { try { document.querySelector('a[') } catch (e) { return [e.name, e.code, e instanceof DOMException] } })(), ['SyntaxError', 12, true]);
+const t = document.createElement('template'); t.innerHTML = '<tr><td>1</td></tr>'; same('template', [t.content.firstChild.tagName, t.innerHTML], ['TR', '<tr><td>1</td></tr>']);
+same('copies', [x.cloneNode(true).outerHTML === x.outerHTML, structuredClone({ a: [1, new Date(5)] }).a[1].getTime(), btoa('hello'), atob('aGVsbG8=')], [true, 5, 'aGVsbG8=', 'hello']);
+class My extends HTMLElement { static observedAttributes = ['v']; constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<b>[<slot></slot>]</b>' } connectedCallback() { out.push('connected') } attributeChangedCallback(n, a, b) { out.push(n + a + b) } }
+customElements.define('my-el', My);
+const c = document.getElementById('c').getContext('2d'); c.fillStyle = '#0a0'; c.fillRect(10, 10, 30, 20); c.font = '10px sans-serif'; c.fillText('drawn', 50, 30);
+same('canvas', [[...c.getImageData(12, 12, 1, 1).data], [...c.getImageData(1, 1, 1, 1).data], c.fillStyle, c.measureText('').width], [[0, 170, 0, 255], [0, 0, 0, 0], '#00aa00', 0]);
+document.addEventListener('DOMContentLoaded', () => out.push('content'));
+addEventListener('load', () => {
+  out.push('load ' + document.readyState);
+  document.body.insertAdjacentHTML('beforeend', '<my-el v=2>slotted</my-el>');
+  setTimeout(() => { p.textContent = out.join(' ') + ' ' + count; console.log('end'); }, 5000);
+});
+fetch('data.json').then(r => r.json()).then(j => out.push('fetched' + j.n));
+const q = new XMLHttpRequest(); q.open('GET', 'none'); q.onerror = () => out.push('none'); q.send();
+</script></body></html>

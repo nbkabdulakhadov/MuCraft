@@ -379,7 +379,7 @@ impl Interp {
                     }
                     _ => {}
                 },
-                Kind::Plain | Kind::Func(_) | Kind::Native(_) | Kind::Error | Kind::RegExp(_) => {
+                Kind::Plain | Kind::Func(_) | Kind::Native(_) | Kind::Error | Kind::RegExp(_) | Kind::Own(_) => {
                     if let Some(i) = b.props.at(k) {
                         let (f, old) = b.props.slot(i);
                         if *f & WRITE != 0 && !matches!(old, Value::Pair(_)) {

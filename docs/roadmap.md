@@ -138,16 +138,16 @@ Tayyor: chromiumly test to'plami JS va URL talab qilmaydigan qismda o'zgarishsiz
 - ☑ `convert/url`, `screenshot/url`, `downloadFrom`
 - ☑ Webhook (4 marta retry, sync rejim), S3 SigV4 (`--s3-bucket`, `MuCraft-Bucket-Key` header'i; imzo AWS hujjatidagi namunalar bilan tekshirilgan)
 - ☑ Basic auth, OIDC (JWT: RS/PS/ES 256–512, EdDSA; kalitlar provayderdan)
-- ☑ Xato shartlari: `failOnHttpStatusCodes`, `failOnResourceLoadingFailed` va boshqalar (`failOnConsole*` JS bilan, 5-bosqichda)
+- ☑ Xato shartlari: `failOnHttpStatusCodes`, `failOnResourceLoadingFailed` va boshqalar
 
 Izoh: ba'zi saytlar hali faqat TLS 1.2 bilan ishlaydi; topshiriqda faqat 1.3 so'ralgan.
 
 ### 5. JavaScript, DOM va Canvas
 
-- ☐ DOM: document, selector'lar, element yasash va o'zgartirish, event'lar, MutationObserver; layout'dan o'lcham so'rash (`getBoundingClientRect`, `getComputedStyle`)
-- ☐ fetch, XMLHttpRequest, modullar, timer'lar (virtual soat bor)
-- ☐ Canvas 2D → vektor device
-- ☐ `waitDelay`, `waitForSelector`, `waitForExpression`, `waitForWindowStatus`, `skipNetwork*`, `failOnConsole*`
+- ☑ DOM: document, selector'lar, element yasash va o'zgartirish, event'lar, MutationObserver; layout'dan o'lcham so'rash (`getBoundingClientRect`, `getComputedStyle`)
+- ☑ fetch, XMLHttpRequest, modullar, timer'lar (virtual soat bor)
+- ☑ Canvas 2D → vektor device
+- ☑ `waitDelay`, `waitForSelector`, `waitForExpression`, `waitForWindowStatus`, `skipNetwork*`, `failOnConsole*`
 - ☐ Tezlik: hozirgi interpretator daraxt bo'ylab yuradi. React kabi kutubxonalarda sekin chiqsa, bytecode VM kerak bo'ladi
 
 Tayyor: Chart.js, D3 va bitta React SPA namunasi Chromium natijasiga mos chiqadi; WPT print test'lari.

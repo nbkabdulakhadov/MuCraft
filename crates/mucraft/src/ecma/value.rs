@@ -1031,6 +1031,39 @@ impl Obj {
     }
 }
 
+thread_local! {
+    /// Below this address of the stack objects are not taken apart at once:
+    /// long chains of them would use it up.
+    static LOW: Cell<usize> = const { Cell::new(0) };
+    static LATER: RefCell<Vec<(Kind, Props, Option<ObjRc>)>> = const { RefCell::new(Vec::new()) };
+}
+
+impl Drop for Obj {
+    fn drop(&mut self) {
+        let here = 0u8;
+        if (std::ptr::from_ref(&here) as usize) < LOW.get() {
+            let all = (std::mem::replace(&mut self.kind, Kind::Plain), std::mem::take(&mut self.props), self.proto.take());
+            LATER.with_borrow_mut(|l| l.push(all));
+        }
+    }
+}
+
+/// Says from where on that is so, and what it was.
+pub fn put_off(low: usize) -> usize {
+    LOW.replace(low)
+}
+
+/// Takes apart what was put off.
+pub fn drop_later() {
+    loop {
+        let l = LATER.with_borrow_mut(std::mem::take);
+        if l.is_empty() {
+            return;
+        }
+        drop(l);
+    }
+}
+
 /// The objects of the machines of this thread. They hold each other in
 /// circles, which counting never frees; so the last machine to go empties
 /// them all.

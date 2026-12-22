@@ -12,7 +12,7 @@ mod value;
 mod vm;
 
 pub use object::R;
-pub use value::{key, Elem, Host, Key, Kind, ObjRc, Str, Value};
+pub use value::{key, make, Elem, Host, Key, Kind, ObjRc, Str, Value, CHANGE, LIST, WRITE};
 pub use vm::{Interp, Loader};
 
 #[cfg(test)]

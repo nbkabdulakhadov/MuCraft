@@ -104,6 +104,8 @@ pub struct Protos {
 pub type Loader = Rc<dyn Fn(&mut Interp, &str, &str) -> Result<(String, String), String>>;
 
 pub struct Interp {
+    /// Goes first: it empties what the others hold.
+    _alive: Alive,
     pub global: ObjRc,
     pub p: Protos,
     /// `let`, `const` and `class` of scripts; those with 0 are constant.
@@ -116,6 +118,9 @@ pub struct Interp {
     fuel: u32,
     /// When a script has to have ended.
     pub until: Option<Instant>,
+    /// How much memory the process may have.
+    pub most: usize,
+    looks: u32,
     pub stopped: bool,
     /// What `new` was used with, for functions of the program.
     pub new_target: Value,
@@ -128,9 +133,9 @@ pub struct Interp {
     /// What `console` tells.
     pub log: Option<Rc<dyn Fn(&mut Interp, &str, &[Value])>>,
     pub random: Cell<u64>,
-    /// The time that scripts see, when it is not that of the clock.
-    pub clock: Option<f64>,
-    _alive: Alive,
+    /// How far the time that scripts see is before that of the clock, in
+    /// milliseconds.
+    pub ahead: f64,
 }
 
 #[derive(Default)]
@@ -202,7 +207,7 @@ impl Interp {
             object: object.clone(),
         };
         let global = make(Kind::Plain, "global", Some(object));
-        let mut it = Interp { global, p, lets: Props::default(), jobs: VecDeque::new(), pool: Vec::new(), base: 0, room: 700 << 10, fuel: STEPS, until: None, stopped: false, new_target: Value::Undef, regexes: HashMap::default(), templates: HashMap::new(), unheard: Vec::new(), modules: HashMap::new(), loader: None, log: None, random: Cell::new(0), clock: None, _alive: alive };
+        let mut it = Interp { global, p, lets: Props::default(), jobs: VecDeque::new(), pool: Vec::new(), base: 0, room: 700 << 10, fuel: STEPS, until: None, most: usize::MAX, looks: 0, stopped: false, new_target: Value::Undef, regexes: HashMap::default(), templates: HashMap::new(), unheard: Vec::new(), modules: HashMap::new(), loader: None, log: None, random: Cell::new(0), ahead: 0.0, _alive: alive };
         super::lib_core::setup(&mut it);
         super::lib_text::setup(&mut it);
         super::lib_data::setup(&mut it);
@@ -245,8 +250,13 @@ impl Interp {
         let old = self.base;
         if old == 0 {
             self.base = std::ptr::from_ref(&here) as usize;
+            put_off(self.base.saturating_sub(self.room / 2));
         }
         let r = f(self);
+        if old == 0 {
+            drop_later();
+            put_off(0);
+        }
         self.base = old;
         r
     }
@@ -328,9 +338,14 @@ impl Interp {
             if self.until.is_some_and(|t| Instant::now() > t) {
                 self.stopped = true;
             }
+            drop_later();
+            self.looks += 1;
+            if self.looks % 8 == 0 && self.most != usize::MAX && crate::util::memory() > self.most {
+                self.stopped = true;
+            }
         }
         if self.stopped {
-            return Err(self.error("RangeError", "The script ran for too long"));
+            return Err(self.error("RangeError", "The script ran for too long or took too much memory"));
         }
         Ok(())
     }

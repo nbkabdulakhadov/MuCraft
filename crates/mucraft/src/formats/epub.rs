@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 const PLAIN: &str = "body { margin: 0 }";
 
 fn options<'a>(kind: &'static str, css: &'a str, flow: &'a Flow) -> Options<'a> {
-    Options { kind, paper: BOOK, print: false, css, quirks: 0, flow }
+    Options { kind, paper: BOOK, print: false, css, quirks: 0, flow, drawings: None }
 }
 
 /// Opens an EPUB package.

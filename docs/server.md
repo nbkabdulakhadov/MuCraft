@@ -41,9 +41,13 @@ Without a setting, everybody who reaches the port. With one of these, a request 
 
 The server speaks HTTP only; put something that speaks HTTPS in front of it when others can listen.
 
+## Scripts of pages
+
+Pages run their JavaScript before they are printed: until they are loaded and nothing has been asked for during two seconds, but no longer than five seconds after they were loaded (`skipNetworkIdleEvent=false`: twenty). Time that nobody uses is skipped, so `waitDelay=10s` takes no ten seconds. Then `waitForWindowStatus`, `waitForExpression`, `waitForSelector` and `waitDelay` are waited for, in this order; what does not come answers 503, as soon as it is certain. `failOnConsoleExceptions` and `failOnConsoleMessageTypes` answer 409 with what the scripts said.
+
 ## Files from the network
 
-Pages load their stylesheets, pictures and fonts over http and https, with `userAgent`, `cookies` and `extraHttpHeaders` of the form. A header can be for some addresses only: `{"X-Key": "1;scope=^https://example\\.com/"}`. A page from the network cannot read files of the form, and no page reads files of the machine.
+Pages load their stylesheets, scripts, pictures and fonts over http and https, with `userAgent`, `cookies` and `extraHttpHeaders` of the form. A header can be for some addresses only: `{"X-Key": "1;scope=^https://example\\.com/"}`. A page from the network cannot read files of the form, and no page reads files of the machine.
 
 `downloadFrom` loads files before the operation, as if they had been sent: `[{"url": "https://example.com/a.pdf", "extraHttpHeaders": {"X-Key": "1"}}]`.
 
@@ -81,7 +85,7 @@ The server can have a bucket on S3, or on a server that speaks its language such
 | 413 | more than `--api-body-limit` |
 | 429 | the queue is full (`--…-max-queue-size`) |
 | 502 | the bucket did not take the result |
-| 503 | longer than `--api-timeout`, or the server is about to end |
+| 503 | longer than `--api-timeout`, or the page never had what is waited for, or the server is about to end |
 
 `Gotenberg-Trace` names a request: it is in the answer and in the log. A request without it gets one. The log has a line for each request, as JSON or text; `--log-format gcp` gives fields the names that Google Cloud reads.
 
@@ -90,7 +94,7 @@ On SIGTERM or SIGINT the server takes no more requests and ends when those that 
 ## Not available
 
 - Servers that have TLS 1.2 only.
-- JavaScript: `waitForExpression` and `waitForWindowStatus` answer 400.
+- WebGL, WebSockets and workers in web pages.
 - PDF/A, PDF/UA and tags: `nativePdfa` and `nativePdfua` answer 400, `nativeTaggedPdf` has no effect.
 - Of office documents: comments of `.doc`, `.rtf`, `.xls` and `.ppt` files; protected OpenDocument files that need Argon2 or Blowfish, workbooks of Excel 95, and the pictures of protected `.ppt` files.
 - `exportPlaceholders`, `exportLinksRelativeFsys`, `downscaleImagesTo` and `pagesPerExport` are taken and change nothing: links stay as they are in the document, and there is no office program whose memory has to be spared.

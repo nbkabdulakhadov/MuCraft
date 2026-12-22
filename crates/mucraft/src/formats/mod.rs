@@ -56,6 +56,9 @@ pub struct Flow {
     pub scale: Option<f32>,
     /// Rules for screens apply, not those for paper.
     pub screen: bool,
+    /// Those for paper apply while scripts run, too, which see a screen
+    /// otherwise.
+    pub paper_scripts: bool,
     /// What media rules find: `prefers-color-scheme` and `dark`, say.
     pub features: Vec<(String, String)>,
     /// The background of the page itself is left out.

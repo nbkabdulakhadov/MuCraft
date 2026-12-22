@@ -56,13 +56,13 @@ pub struct Shared {
 }
 
 /// Reads a file that the page names.
-pub type Read<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+pub type Read<'a> = Box<dyn Fn(&str) -> Option<Vec<u8>> + 'a>;
 
 pub struct Fonts<'a> {
     /// Characters that fonts lack are shown in one with serifs.
     pub serif: bool,
     shared: Arc<Shared>,
-    base: &'a str,
+    base: String,
     read: Read<'a>,
     own: Vec<Own>,
     /// By their styles, which are shared; and by what they say.
@@ -87,8 +87,8 @@ fn ranges(text: &str) -> Vec<(u32, u32)> {
 
 impl<'a> Fonts<'a> {
     /// `read` reads a file, whose name is seen from `base`.
-    pub fn new(shared: Arc<Shared>, base: &'a str, read: Read<'a>) -> Fonts<'a> {
-        Fonts { serif: false, shared, base, read, own: Vec::new(), sets: RefCell::default(), by_font: RefCell::default() }
+    pub fn new(shared: Arc<Shared>, base: &str, read: impl Fn(&str) -> Option<Vec<u8>> + 'a) -> Fonts<'a> {
+        Fonts { serif: false, shared, base: base.into(), read: Box::new(read), own: Vec::new(), sets: RefCell::default(), by_font: RefCell::default() }
     }
 
     /// Adds what an `@font-face` rule describes.
@@ -275,6 +275,15 @@ impl<'a> Fonts<'a> {
         Some((over, a + d + g - over))
     }
 
+    /// The parts over and under the baseline of a square as high as the size.
+    pub fn em(&self, f: &Rc<Font>) -> (f32, f32) {
+        let face = self.set(f).first.clone();
+        let m = measures(&face);
+        let said = |o: usize| Some(i16::from_be_bytes(face.sfnt()?.table(b"OS/2")?.get(o..o + 2)?.try_into().ok()?) as f32);
+        let (a, d) = said(68).zip(said(70)).filter(|v| v.0 > 0.0 && v.1 < 0.0).map_or((m.ascent, m.descent), |(a, d)| (a, -d));
+        (f.size * a / (a + d).max(1e-3), f.size * d / (a + d).max(1e-3))
+    }
+
     /// Widths of an x and a zero, as parts of the size.
     pub fn units(&self, f: &Font) -> (f32, f32) {
         let s = self.set(&Rc::new(f.clone()));
@@ -342,7 +351,7 @@ mod tests {
             read.borrow_mut().push(u.to_string());
             None
         };
-        let mut fonts = Fonts::new(Arc::default(), "", &load);
+        let mut fonts = Fonts::new(Arc::default(), "", load);
         for r in ["U+0000-00FF", "U+1E00-1EFF", "U+0400-04FF"] {
             fonts.add(&sheet(r)).unwrap();
         }

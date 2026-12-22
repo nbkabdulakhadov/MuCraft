@@ -366,7 +366,16 @@ pub struct Maker<'a> {
     pub plain: bool,
     /// The element whose place is asked for.
     pub pick: Option<usize>,
+    /// Elements get names that say which node of a script each is, and
+    /// their styles are kept.
+    pub marks: Option<HashMap<u32, Rc<Style>>>,
+    /// What scripts have drawn, by the nodes.
+    pub drawings: Option<&'a HashMap<u32, Arc<dyn PagedDocument>>>,
 }
+
+/// The attribute that says which node of a script an element is; names of
+/// boxes with that number start with it, too.
+pub const MARK: char = '\u{1}';
 
 /// The sheet of the browser itself.
 const BROWSER: &str = include_str!("html.css");
@@ -385,7 +394,7 @@ impl<'a> Maker<'a> {
             let x = Index::new(&s);
             (s, x)
         });
-        Maker { dom, sheets, fonts, load, path: path.into(), media, rem: 16.0, counters: Vec::new(), level: 0, quotes: 0, pics: RefCell::default(), css, depth: 0, old: quirks > 1, plain: false, pick: None }
+        Maker { dom, sheets, fonts, load, path: path.into(), media, rem: 16.0, counters: Vec::new(), level: 0, quotes: 0, pics: RefCell::default(), css, depth: 0, old: quirks > 1, plain: false, pick: None, marks: None, drawings: None }
     }
 
     /// The declarations for an element (or for a part that rules add to
@@ -564,6 +573,11 @@ impl<'a> Maker<'a> {
             return;
         }
         let Some(mut s) = self.style(e, None, parent, e == 0) else { return };
+        if let Some(m) = &mut self.marks {
+            if let Some(id) = self.dom.items[e].el.attr("\u{1}").and_then(|i| i.parse().ok()) {
+                m.insert(id, Rc::new(s.clone()));
+            }
+        }
         if s.own.display == Display::None {
             return;
         }
@@ -607,6 +621,11 @@ impl<'a> Maker<'a> {
         let id = it.id.or_else(|| el.attr("name").filter(|_| it.tag == "a"));
         if let Some(id) = id.filter(|i| !i.is_empty()) {
             n.names.push(format!("{}#{id}", self.path).into());
+        }
+        if self.marks.is_some() {
+            if let Some(id) = el.attr("\u{1}") {
+                n.names.push(format!("{MARK}{id}").into());
+            }
         }
         if self.pick == Some(e) {
             n.names.push(super::paint::PICK.into());
@@ -753,9 +772,10 @@ impl<'a> Maker<'a> {
             "canvas" | "iframe" | "audio" => {
                 let len = |a: &str, d: f32| el.attr(a).and_then(|v| v.trim().trim_end_matches("px").parse().ok()).unwrap_or(d);
                 if it.tag == "canvas" {
-                    let image = Arc::new(crate::formats::image_from_pixels(1, 1, 4, vec![0; 4]));
+                    let drawn = self.drawings.zip(el.attr("\u{1}")).and_then(|(d, id)| d.get(&id.parse().ok()?));
+                    let what = drawn.map_or_else(|| Picture::Raster(Arc::new(crate::formats::image_from_pixels(1, 1, 4, vec![0; 4]))), |d| Picture::Drawing(d.clone()));
                     let (w, h) = (len("width", 300.0), len("height", 150.0));
-                    n.kind = Kind::Picture(Some(Rc::new(Pic { what: Picture::Raster(image), w: Some(w), h: Some(h), ratio: Some(w / h.max(1.0)), depth: 0.0 })));
+                    n.kind = Kind::Picture(Some(Rc::new(Pic { what, w: Some(w), h: Some(h), ratio: Some(w / h.max(1.0)), depth: 0.0 })));
                 }
                 return;
             }
@@ -1130,25 +1150,32 @@ fn first_letter(kids: &mut Vec<Node>, style: &Rc<Style>) -> bool {
     false
 }
 
+const NAMES: &[&str] = &[
+    "viewBox", "preserveAspectRatio", "gradientUnits", "gradientTransform", "patternUnits", "patternContentUnits", "patternTransform", "clipPathUnits", "maskUnits", "maskContentUnits", "markerWidth", "markerHeight",
+    "markerUnits", "refX", "refY", "spreadMethod", "stdDeviation", "textLength", "lengthAdjust", "startOffset", "pathLength", "primitiveUnits", "filterUnits", "tableValues", "baseFrequency", "numOctaves", "edgeMode",
+    "kernelMatrix", "surfaceScale", "specularConstant", "specularExponent", "diffuseConstant", "xChannelSelector", "yChannelSelector", "attributeName", "repeatCount",
+];
+const TAGS: &[&str] = &[
+    "linearGradient", "radialGradient", "clipPath", "textPath", "foreignObject", "feBlend", "feColorMatrix", "feComponentTransfer", "feComposite", "feConvolveMatrix", "feDiffuseLighting", "feDisplacementMap",
+    "feDistantLight", "feDropShadow", "feFlood", "feFuncA", "feFuncB", "feFuncG", "feFuncR", "feGaussianBlur", "feImage", "feMerge", "feMergeNode", "feMorphology", "feOffset", "fePointLight", "feSpecularLighting",
+    "feSpotLight", "feTile", "feTurbulence",
+];
+
+/// The name of an element of a drawing with its capitals, which HTML does
+/// not keep.
+pub fn proper_tag(n: &str) -> &str {
+    TAGS.iter().find(|t| t.eq_ignore_ascii_case(n)).copied().unwrap_or(n)
+}
+
+pub fn proper_attr(n: &str) -> &str {
+    NAMES.iter().find(|t| t.eq_ignore_ascii_case(n)).copied().unwrap_or(n)
+}
+
 /// Names in drawings as they are written there; HTML makes them small.
 fn recase(e: &mut Element) {
-    const NAMES: &[&str] = &[
-        "viewBox", "preserveAspectRatio", "gradientUnits", "gradientTransform", "patternUnits", "patternContentUnits", "patternTransform", "clipPathUnits", "maskUnits", "maskContentUnits", "markerWidth", "markerHeight",
-        "markerUnits", "refX", "refY", "spreadMethod", "stdDeviation", "textLength", "lengthAdjust", "startOffset", "pathLength", "primitiveUnits", "filterUnits", "tableValues", "baseFrequency", "numOctaves", "edgeMode",
-        "kernelMatrix", "surfaceScale", "specularConstant", "specularExponent", "diffuseConstant", "xChannelSelector", "yChannelSelector", "attributeName", "repeatCount",
-    ];
-    const TAGS: &[&str] = &[
-        "linearGradient", "radialGradient", "clipPath", "textPath", "foreignObject", "feBlend", "feColorMatrix", "feComponentTransfer", "feComposite", "feConvolveMatrix", "feDiffuseLighting", "feDisplacementMap",
-        "feDistantLight", "feDropShadow", "feFlood", "feFuncA", "feFuncB", "feFuncG", "feFuncR", "feGaussianBlur", "feImage", "feMerge", "feMergeNode", "feMorphology", "feOffset", "fePointLight", "feSpecularLighting",
-        "feSpotLight", "feTile", "feTurbulence",
-    ];
-    if let Some(t) = TAGS.iter().find(|t| t.eq_ignore_ascii_case(&e.name)) {
-        e.name = t.to_string();
-    }
+    e.name = proper_tag(&e.name).to_string();
     for a in &mut e.attrs {
-        if let Some(n) = NAMES.iter().find(|n| n.eq_ignore_ascii_case(&a.0)) {
-            a.0 = n.to_string();
-        }
+        a.0 = proper_attr(&a.0).to_string();
     }
     for c in &mut e.children {
         if let xml::Node::Element(c) = c {

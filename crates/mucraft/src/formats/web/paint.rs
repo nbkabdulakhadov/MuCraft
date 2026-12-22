@@ -677,7 +677,8 @@ impl<'a> Painter<'a> {
 
     // --- Text -------------------------------------------------------------
 
-    fn run(r: &Run, x: f32, y: f32) -> TextRun {
+    /// A run of text with its start at a point.
+    pub fn run(r: &Run, x: f32, y: f32) -> TextRun {
         let skew = if r.face.fake_italic { r.size * 0.2 } else { 0.0 };
         let m = Matrix::new(r.size * r.face.squeeze, 0.0, skew, -r.size, 0.0, 0.0);
         let glyphs = r.glyphs.iter().map(|&(gid, dx, dy, code)| GlyphPos { code, gid, len: 1, trm: Matrix { e: x + dx, f: y - dy, ..m }, adv: 0.0 }).collect();

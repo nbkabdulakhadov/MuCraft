@@ -197,6 +197,14 @@ impl Path {
         self.pts.extend_from_slice(&other.pts);
     }
 
+    /// Takes the first point away, for a piece that goes on from another.
+    pub fn drop_start(&mut self) {
+        if let Some(Verb::Move) = self.verbs.first() {
+            self.verbs.remove(0);
+            self.pts.remove(0);
+        }
+    }
+
     /// Flattens the path (transformed by `m`) into polylines. `tol` is the
     /// maximum deviation in output units. Calls `sink(points, closed)` per
     /// subpath; points of curve interiors are flagged `smooth`.

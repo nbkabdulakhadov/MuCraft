@@ -454,7 +454,7 @@ fn buffers(it: &mut Interp) {
     let c = it.class("ArrayBuffer", 1, &p, |it, _, a| {
         it.need_new("ArrayBuffer")?;
         let n = it.to_int(&arg(a, 0))?;
-        if n < 0.0 || n > (1u64 << 31) as f64 {
+        if n < 0.0 || n > (1u64 << 29) as f64 {
             return Err(it.error("RangeError", "Array buffer allocation failed"));
         }
         Ok(it.buffer(Rc::new(RefCell::new(vec![0; n as usize]))))

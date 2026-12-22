@@ -141,3 +141,47 @@ pub fn base64_decode(s: &str) -> Vec<u8> {
 
 pub mod codepage;
 pub mod net;
+
+/// How many bytes of memory this process has, or 0 when nobody says.
+pub fn memory() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        let s = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+        s.split(' ').nth(1).and_then(|p| p.parse::<usize>().ok()).unwrap_or(0) * 4096
+    }
+    #[cfg(all(unix, target_pointer_width = "64", not(target_os = "linux")))]
+    {
+        // The most that it ever had is all that is easily known.
+        extern "C" {
+            fn getrusage(who: i32, out: *mut [i64; 18]) -> i32;
+        }
+        let mut r = [0i64; 18];
+        // SAFETY: the structure is two times of 16 bytes and 14 numbers.
+        let ok = unsafe { getrusage(0, &mut r) } == 0;
+        if ok { r[4].max(0) as usize * if cfg!(target_vendor = "apple") { 1 } else { 1024 } } else { 0 }
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Counters {
+            size: u32,
+            faults: u32,
+            most: usize,
+            now: usize,
+            rest: [usize; 6],
+        }
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn K32GetProcessMemoryInfo(process: isize, out: *mut Counters, size: u32) -> i32;
+        }
+        let size = std::mem::size_of::<Counters>() as u32;
+        let mut c = Counters { size, faults: 0, most: 0, now: 0, rest: [0; 6] };
+        // SAFETY: the structure is as Windows defines it, and says its size.
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, size) } != 0;
+        if ok { c.now } else { 0 }
+    }
+    #[cfg(not(any(windows, target_os = "linux", all(unix, target_pointer_width = "64"))))]
+    {
+        0
+    }
+}
