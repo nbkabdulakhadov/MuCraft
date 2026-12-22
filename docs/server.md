@@ -32,6 +32,15 @@ curl http://localhost:3000/forms/pdf/info -F files=@a.pdf
 
 One file is answered as it is, more of them in a ZIP file. Files are taken in the order of their names, `2.pdf` before `10.pdf`. ZIP files under `archives` are unpacked. `stages` works after a conversion too.
 
+## Who may ask
+
+Without a setting, everybody who reaches the port. With one of these, a request without the right credentials is answered with 401, and only `/health` is open:
+
+- `--api-enable-basic-auth`: the name and the word that `GOTENBERG_API_BASIC_AUTH_USERNAME` and `GOTENBERG_API_BASIC_AUTH_PASSWORD` have in the environment.
+- `--api-enable-oidc-auth`: bearer tokens of the OpenID provider `--api-oidc-issuer` for `--api-oidc-audience`. They are signed with RSA (RS256 to PS512), ECDSA (ES256 to ES512) or Ed25519; the keys come from the provider, or from `--api-oidc-jwks-url`, and are asked for again when a token names one that is not known.
+
+The server speaks HTTP only; put something that speaks HTTPS in front of it when others can listen.
+
 ## Files from the network
 
 Pages load their stylesheets, pictures and fonts over http and https, with `userAgent`, `cookies` and `extraHttpHeaders` of the form. A header can be for some addresses only: `{"X-Key": "1;scope=^https://example\\.com/"}`. A page from the network cannot read files of the form, and no page reads files of the machine.
@@ -65,6 +74,7 @@ The server can have a bucket on S3, or on a server that speaks its language such
 | Status | |
 |---|---|
 | 400 | a field or a file is wrong; the text says which one, what it has and what it may have |
+| 401 | the credentials are missing or wrong |
 | 403 | the address is not allowed |
 | 404, 405 | no such route, or not with this method |
 | 409 | the page answered with 400 or more (`failOnHttpStatusCodes`), or it or the document lacks something and a `failOn…` field is set |
@@ -79,7 +89,6 @@ On SIGTERM or SIGINT the server takes no more requests and ends when those that 
 
 ## Not available
 
-- Sign-in.
 - Servers that have TLS 1.2 only.
 - JavaScript: `waitForExpression` and `waitForWindowStatus` answer 400.
 - PDF/A, PDF/UA and tags: `nativePdfa` and `nativePdfua` answer 400, `nativeTaggedPdf` has no effect.
