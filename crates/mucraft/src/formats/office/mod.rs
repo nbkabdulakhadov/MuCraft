@@ -17,11 +17,14 @@ mod draw;
 mod drawing;
 mod escher;
 mod flow;
+mod extras;
 pub mod fonts;
 mod formula;
 mod hwp;
 mod iwork;
 mod legacy;
+pub mod locale;
+mod locked;
 mod math;
 mod metafile;
 mod numfmt;
@@ -50,7 +53,7 @@ mod xlsb;
 mod xlsx;
 
 use super::zip::Zip;
-use super::PagedDocument;
+use super::{Flow, PagedDocument};
 use crate::error::{Error, Result};
 
 /// The letter that a joining form stands for, other characters as they are.
@@ -70,8 +73,8 @@ pub fn open_drawing(d: &[u8], ext: &str) -> Option<Box<dyn PagedDocument>> {
 
 /// Opens an older document that is not a zip archive by its contents;
 /// `None` when it is of no known kind.
-pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
-    let word = |p, kind| Some(docx::open_made(p, kind).map(|d| Box::new(d) as Box<dyn PagedDocument>));
+pub fn open_old(d: &[u8], ext: &str, flow: &Flow) -> Option<Result<Box<dyn PagedDocument>>> {
+    let word = |p, kind| Some(docx::open_made(p, kind, flow).map(|d| Box::new(d) as Box<dyn PagedDocument>));
     if rtf::is_rtf(d) {
         return word(rtf::read(d), "RTF");
     }
@@ -82,13 +85,13 @@ pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
         return word(abw::read(plain.to_vec()), "ABW");
     }
     if visio::is_vdx(&String::from_utf8_lossy(&d[..d.len().min(2048)])) {
-        return Some(visio::read(d.to_vec()).and_then(|p| slides::open(p, "ppt/presentation.xml", "VDX")).map(|d| Box::new(d) as Box<dyn PagedDocument>));
+        return Some(visio::read(d.to_vec()).and_then(|p| slides::open(p, "ppt/presentation.xml", "VDX", flow)).map(|d| Box::new(d) as Box<dyn PagedDocument>));
     }
     if xls::is_bare(d) {
-        return Some(xls::read(d, Default::default()).and_then(|p| xlsx::open(p, "xl/workbook.xml", "XLS")));
+        return Some(xls::read(d, Default::default()).and_then(|p| xlsx::open(p, "xl/workbook.xml", "XLS", flow)));
     }
     if let Some((kind, p)) = corel::read(d) {
-        return Some(p.and_then(|p| slides::open(p, "ppt/presentation.xml", kind)).map(|d| Box::new(d) as Box<dyn PagedDocument>));
+        return Some(p.and_then(|p| slides::open(p, "ppt/presentation.xml", kind, flow)).map(|d| Box::new(d) as Box<dyn PagedDocument>));
     }
     if hwp::is_hwp3(d) {
         return match hwp::read_hwp3(d) {
@@ -101,14 +104,19 @@ pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
     }
     if cfb::is_cfb(d) {
         let c = cfb::Cfb::open(d)?;
+        if let Some(p) = locked::package(&c, &flow.password) {
+            let zip = |d: Vec<u8>| Zip::open(d.into()).ok_or_else(|| Error::Syntax("bad zip archive".into()));
+            return Some(p.and_then(zip).and_then(|z| open(z, flow)));
+        }
         if c.has("WordDocument") {
-            return match doc::read(&c) {
+            return match doc::read(&c, &flow.password) {
                 Ok(p) => word(p, "DOC"),
                 Err(e) => Some(Err(e)),
             };
         }
         if let Some(s) = c.stream("Workbook").or_else(|| c.stream("Book")) {
-            return Some(xls::read(&s, c.summary()).and_then(|p| xlsx::open(p, "xl/workbook.xml", "XLS")));
+            let open = locked::workbook(&s, &flow.password);
+            return Some(open.and_then(|o| xls::read(o.as_deref().unwrap_or(&s), c.summary())).and_then(|p| xlsx::open(p, "xl/workbook.xml", "XLS", flow)));
         }
         if c.stream("FileHeader").is_some_and(|h| h.starts_with(b"HWP Document File")) {
             return match hwp::read_hwp(&c) {
@@ -120,33 +128,33 @@ pub fn open_old(d: &[u8], ext: &str) -> Option<Result<Box<dyn PagedDocument>>> {
             return star::writer(&c).and_then(|p| word(p, "SDW"));
         }
         if c.has("StarDrawDocument3") {
-            return star::draw(&c).map(|p| slides::open(p, "ppt/presentation.xml", "SDA").map(|d| Box::new(d) as Box<dyn PagedDocument>));
+            return star::draw(&c).map(|p| slides::open(p, "ppt/presentation.xml", "SDA", flow).map(|d| Box::new(d) as Box<dyn PagedDocument>));
         }
         if c.has("StarCalcDocument") {
-            return star::calc(&c).map(|p| xlsx::open(p, "xl/workbook.xml", "SDC"));
+            return star::calc(&c).map(|p| xlsx::open(p, "xl/workbook.xml", "SDC", flow));
         }
         if let Some(p) = legacy::works::read_cfb(&c) {
             return word(p, "WPS");
         }
         if publisher::is_publisher(&c) {
-            return Some(publisher::read(&c).and_then(|p| slides::open(p, "ppt/presentation.xml", "PUB")).map(|d| Box::new(d) as Box<dyn PagedDocument>));
+            return Some(publisher::read(&c).and_then(|p| slides::open(p, "ppt/presentation.xml", "PUB", flow)).map(|d| Box::new(d) as Box<dyn PagedDocument>));
         }
         if c.has("VisioDocument") {
-            return Some(vsd::open(&c).and_then(|p| slides::open(p, "ppt/presentation.xml", "VSD")).map(|d| Box::new(d) as Box<dyn PagedDocument>));
+            return Some(vsd::open(&c).and_then(|p| slides::open(p, "ppt/presentation.xml", "VSD", flow)).map(|d| Box::new(d) as Box<dyn PagedDocument>));
         }
         if let Some(s) = c.stream("PowerPoint Document") {
-            let p = if ppt95::is_old(&s) { ppt95::read(&c, &s) } else { ppt::read(&c) };
-            return Some(p.and_then(|p| slides::open(p, "ppt/presentation.xml", "PPT")).map(|d| Box::new(d) as Box<dyn PagedDocument>));
+            let p = if ppt95::is_old(&s) { ppt95::read(&c, &s) } else { ppt::read(&c, flow.hidden_slides, &flow.password) };
+            return Some(p.and_then(|p| slides::open(p, "ppt/presentation.xml", "PPT", flow)).map(|d| Box::new(d) as Box<dyn PagedDocument>));
         }
         // Quattro Pro 7 and later, and Works 4.
         let p = match c.stream("PerfectOffice_MAIN").or_else(|| c.stream("NativeContent_MAIN")) {
             Some(s) => quattro::read(&s),
             None => c.stream("MN0").and_then(|s| tabular::read(&s, "")),
         };
-        return p.map(|(kind, p)| xlsx::open(p, "xl/workbook.xml", kind));
+        return p.map(|(kind, p)| xlsx::open(p, "xl/workbook.xml", kind, flow));
     }
     if let Some((kind, p)) = quattro::read(d).or_else(|| tabular::read(d, ext)) {
-        return Some(xlsx::open(p, "xl/workbook.xml", kind));
+        return Some(xlsx::open(p, "xl/workbook.xml", kind, flow));
     }
     None
 }
@@ -156,8 +164,8 @@ pub fn is_hwpx(z: &Zip) -> bool {
     hwp::is_hwpx(z)
 }
 
-pub fn open_hwpx(z: Zip) -> Result<Box<dyn PagedDocument>> {
-    Ok(Box::new(docx::open_made(hwp::read_hwpx(&z)?, "HWPX")?))
+pub fn open_hwpx(z: Zip, flow: &Flow) -> Result<Box<dyn PagedDocument>> {
+    Ok(Box::new(docx::open_made(hwp::read_hwpx(&z)?, "HWPX", flow)?))
 }
 
 /// Whether a file begins as one of the Unified Office Format.
@@ -165,11 +173,11 @@ pub fn is_uof(head: &str) -> bool {
     uof::is_uof(head)
 }
 
-pub fn open_uof(d: &[u8]) -> Result<Box<dyn PagedDocument>> {
+pub fn open_uof(d: &[u8], flow: &Flow) -> Result<Box<dyn PagedDocument>> {
     match uof::read(d.to_vec()) {
-        Some(uof::Made::Text(p)) => Ok(Box::new(docx::open_made(p, "UOT")?)),
-        Some(uof::Made::Sheets(p)) => xlsx::open(p, "xl/workbook.xml", "UOS"),
-        Some(uof::Made::Slides(p)) => Ok(Box::new(slides::open(p, "ppt/presentation.xml", "UOP")?)),
+        Some(uof::Made::Text(p)) => Ok(Box::new(docx::open_made(p, "UOT", flow)?)),
+        Some(uof::Made::Sheets(p)) => xlsx::open(p, "xl/workbook.xml", "UOS", flow),
+        Some(uof::Made::Slides(p)) => Ok(Box::new(slides::open(p, "ppt/presentation.xml", "UOP", flow)?)),
         None => Err(Error::Unsupported("this document of the Unified Office Format".into())),
     }
 }
@@ -179,8 +187,8 @@ pub fn is_iwork(z: &Zip) -> bool {
     iwork::is_iwork(z)
 }
 
-pub fn open_iwork(z: Zip) -> Result<Box<dyn PagedDocument>> {
-    iwork::open(z)
+pub fn open_iwork(z: Zip, flow: &Flow) -> Result<Box<dyn PagedDocument>> {
+    iwork::open(z, flow)
 }
 
 /// Whether a zip archive is a drawing of CorelDRAW X4 or later.
@@ -188,22 +196,22 @@ pub fn is_cdr(z: &Zip) -> bool {
     corel::main_part(z).is_some()
 }
 
-pub fn open_cdr(z: Zip) -> Result<Box<dyn PagedDocument>> {
-    Ok(Box::new(slides::open(corel::read_zip(&z)?, "ppt/presentation.xml", "CDR")?))
+pub fn open_cdr(z: Zip, flow: &Flow) -> Result<Box<dyn PagedDocument>> {
+    Ok(Box::new(slides::open(corel::read_zip(&z)?, "ppt/presentation.xml", "CDR", flow)?))
 }
 
-pub fn open(z: Zip) -> Result<Box<dyn PagedDocument>> {
+pub fn open(z: Zip, flow: &Flow) -> Result<Box<dyn PagedDocument>> {
     let p = package::Package::new(z);
     let main = p.main_part().ok_or_else(|| Error::Unsupported("Office package without a document".into()))?;
     if main.ends_with(".bin") {
-        return xlsx::open(xlsb::read(p, &main)?, "xl/workbook.xml", "XLSB");
+        return xlsx::open(xlsb::read(p, &main)?, "xl/workbook.xml", "XLSB", flow);
     }
     let root = p.xml(&main).map(|d| d.root().name().to_string()).unwrap_or_default();
     match root.as_str() {
-        "document" => Ok(Box::new(docx::open(p, &main)?)),
-        "VisioDocument" => Ok(Box::new(slides::open(visio::open(&p, &main)?, "ppt/presentation.xml", "VSDX")?)),
-        "presentation" => Ok(Box::new(slides::open(p, &main, "PPTX")?)),
-        "workbook" => xlsx::open(p, &main, "XLSX"),
+        "document" => Ok(Box::new(docx::open(p, &main, flow)?)),
+        "VisioDocument" => Ok(Box::new(slides::open(visio::open(&p, &main)?, "ppt/presentation.xml", "VSDX", flow)?)),
+        "presentation" => Ok(Box::new(slides::open(p, &main, "PPTX", flow)?)),
+        "workbook" => xlsx::open(p, &main, "XLSX", flow),
         _ => Err(Error::Unsupported("this kind of Office document".into())),
     }
 }
@@ -264,6 +272,10 @@ mod tests {
     const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
     fn docx(body: &str, more: &[(&str, &str)]) -> OfficeDocument {
+        docx_with(body, more, &Flow::default())
+    }
+
+    fn docx_with(body: &str, more: &[(&str, &str)], flow: &Flow) -> OfficeDocument {
         let doc = format!("<w:document><w:body>{body}</w:body></w:document>");
         let rels: String = more
             .iter()
@@ -274,7 +286,48 @@ mod tests {
         let names: Vec<String> = more.iter().map(|m| format!("word/{}", m.0)).collect();
         let mut files = vec![("word/document.xml", doc.as_str()), ("word/_rels/document.xml.rels", rels.as_str())];
         files.extend(names.iter().map(|n| n.as_str()).zip(more.iter().map(|m| m.1)));
-        docx::open(package::Package::new(zip(&files)), "word/document.xml").unwrap()
+        docx::open(package::Package::new(zip(&files)), "word/document.xml", flow).unwrap()
+    }
+
+    #[test]
+    fn changes_comments_and_fields_as_asked() {
+        let run = |t: &str| format!("<w:r><w:t xml:space='preserve'>{t}</w:t></w:r>");
+        let body = format!(
+            "<w:p>{}<w:del w:author='Ann'><w:r><w:delText>100</w:delText></w:r></w:del><w:ins w:author='Bob'>{}</w:ins><w:r><w:commentReference w:id='4'/></w:r></w:p>\
+             <w:p><w:pPr><w:rPr><w:del w:author='Ann'/></w:rPr></w:pPr><w:del w:author='Ann'><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>\
+             <w:p>{}<w:sdt><w:sdtPr><w:alias w:val='City'/><w:dropDownList><w:listItem w:displayText='Paris'/><w:listItem w:displayText='Rome'/></w:dropDownList></w:sdtPr><w:sdtContent>{}</w:sdtContent></w:sdt></w:p>\
+             <w:p><w:r><w:fldChar w:fldCharType='begin'><w:ffData><w:name w:val='Old'/><w:enabled/><w:textInput><w:maxLength w:val='12'/></w:textInput></w:ffData></w:fldChar></w:r><w:r><w:instrText> FORMTEXT </w:instrText></w:r><w:r><w:fldChar w:fldCharType='separate'/></w:r>{}<w:r><w:fldChar w:fldCharType='end'/></w:r></w:p>{PAGE}",
+            run("costs "), run("120"), run("in "), run("Rome"), run("typed"),
+        );
+        let more = [("comments.xml", "<w:comments><w:comment w:id='4' w:author='Eve' w:date='2026-01-02T03:04:05Z'><w:p><w:r><w:t>Too</w:t></w:r></w:p><w:p><w:r><w:t>much</w:t></w:r></w:p></w:comment></w:comments>")];
+        let text = |f: &Flow| docx_with(&body, &more, f).page_text(0);
+        assert_eq!(text(&Flow::default()).trim(), "costs 120\nin Rome\ntyped");
+        assert_eq!(text(&Flow { tracked: true, ..Default::default() }).trim(), "costs 100120\ngone\nin Rome\ntyped");
+        let d = docx_with(&body, &more, &Flow { comments: true, ..Default::default() });
+        let c = d.comments(0);
+        assert_eq!((c.len(), &c[0].1.author[..], &c[0].1.text[..]), (1, "Eve", "Too\nmuch"));
+        assert!(c[0].0.0 > 80.0 && docx(&body, &more).comments(0).is_empty());
+        // Beside the page, which gets smaller.
+        let d = docx_with(&body, &more, &Flow { margin_comments: true, ..Default::default() });
+        assert!(d.page_text(0).contains("much") && d.comments(0).is_empty());
+        // A field's text goes into the field, also when it looks as the
+        // text before it.
+        let d = docx_with(&body, &more, &Flow { fields: true, ..Default::default() });
+        assert_eq!(d.page_text(0).trim(), "costs 120\nin");
+        let f = d.fields(0);
+        assert_eq!(f.iter().map(|f| (&f.name[..], &f.value[..])).collect::<Vec<_>>(), [("City", "Rome"), ("Old", "typed")]);
+        assert_eq!((f[0].kind, &f[0].options[..], f[1].most), (crate::formats::FieldKind::Choice { edit: false }, &["Paris".to_string(), "Rome".to_string()][..], Some(12)));
+        assert!(f[0].rect.x0 > 55.0 && f[0].rect.y1 < f[1].rect.y0 + 1.0);
+    }
+
+    #[test]
+    fn paper_and_blank_pages_as_asked() {
+        let odd = |t: &str| format!("<w:p><w:pPr><w:sectPr><w:type w:val='oddPage'/></w:sectPr></w:pPr><w:r><w:t>{t}</w:t></w:r></w:p>");
+        let body = odd("one") + &odd("two") + "<w:sectPr><w:type w:val='oddPage'/></w:sectPr>";
+        let pages = |f: &Flow| docx_with(&body, &[], f).page_count();
+        assert_eq!((pages(&Flow::default()), pages(&Flow { no_blank: true, ..Default::default() })), (5, 3));
+        let d = docx_with(&body, &[], &Flow { sheet: Some((300.0, 400.0)), landscape: true, ..Default::default() });
+        assert_eq!(d.page_size(0), (400.0, 300.0));
     }
 
     /// Position of the text that starts so, on a page.
@@ -376,19 +429,26 @@ mod tests {
 
     /// Opens a presentation with one slide, its layout and its master.
     fn pptx(slide: &str, layout: &str, master: &str) -> OfficeDocument {
+        pptx_with(slide, layout, master, &Flow::default())
+    }
+
+    fn pptx_with(slide: &str, layout: &str, master: &str, flow: &Flow) -> OfficeDocument {
         let sheet = |n: &str, body: &str| format!("<p:{n}><p:cSld><p:spTree>{body}</p:spTree></p:cSld></p:{n}>");
         let rel = |kind: &str, target: &str| format!("<Relationships><Relationship Id='r1' Type='{REL}/{kind}' Target='{target}'/></Relationships>");
         let files = [
             ("ppt/presentation.xml", "<p:presentation><p:sldIdLst><p:sldId id='256' r:id='r1'/></p:sldIdLst><p:sldSz cx='5080000' cy='2540000'/></p:presentation>".to_string()),
-            ("ppt/_rels/presentation.xml.rels", rel("slide", "slides/s1.xml")),
+            ("ppt/_rels/presentation.xml.rels", rel("slide", "slides/s1.xml").replace("</Rel", &format!("<Relationship Id='a' Type='{REL}/commentAuthors' Target='a.xml'/></Rel"))),
+            ("ppt/a.xml", "<p:cmAuthorLst><p:cmAuthor id='7' name='Ann'/></p:cmAuthorLst>".into()),
             ("ppt/slides/s1.xml", sheet("sld", slide)),
-            ("ppt/slides/_rels/s1.xml.rels", rel("slideLayout", "../l1.xml")),
+            ("ppt/slides/_rels/s1.xml.rels", rel("slideLayout", "../l1.xml").replace("</Rel", &format!("<Relationship Id='n' Type='{REL}/notesSlide' Target='../n.xml'/><Relationship Id='c' Type='{REL}/comments' Target='../c.xml'/></Rel"))),
+            ("ppt/n.xml", sheet("notes", "<p:sp><p:spPr><a:xfrm><a:off x='0' y='3810000'/><a:ext cx='2540000' cy='1270000'/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:t>Say this</a:t></a:r></a:p></p:txBody></p:sp>")),
+            ("ppt/c.xml", "<p:cmLst><p:cm authorId='7' dt='2026'><p:pos x='80' y='160'/><p:text>Here</p:text></p:cm></p:cmLst>".into()),
             ("ppt/l1.xml", sheet("sldLayout", layout)),
             ("ppt/_rels/l1.xml.rels", rel("slideMaster", "m1.xml")),
             ("ppt/m1.xml", sheet("sldMaster", master).replace("</p:sldMaster>", "<p:txStyles><p:titleStyle><a:lvl1pPr algn='r'><a:defRPr sz='2000'/></a:lvl1pPr></p:titleStyle></p:txStyles></p:sldMaster>")),
         ];
         let files: Vec<(&str, &str)> = files.iter().map(|f| (f.0, f.1.as_str())).collect();
-        slides::open(package::Package::new(zip(&files)), "ppt/presentation.xml", "PPTX").unwrap()
+        slides::open(package::Package::new(zip(&files)), "ppt/presentation.xml", "PPTX", flow).unwrap()
     }
 
     #[test]
@@ -419,12 +479,42 @@ mod tests {
         assert!(d.page_text(0).contains("ii)"));
     }
 
+    #[test]
+    fn slides_with_what_belongs_to_them() {
+        let none = |f: Flow| pptx_with("", "", "", &f);
+        let d = none(Flow { notes: true, comments: true, ..Default::default() });
+        assert_eq!((d.page_count(), d.page_size(0), d.page_size(1)), (2, (400.0, 200.0), (540.0, 720.0)));
+        assert!(d.page_text(1).contains("Say this") && !d.page_text(0).contains("Say this"));
+        let c = d.comments(0);
+        assert_eq!((c.len(), c[0].0, &c[0].1.author[..], &c[0].1.text[..]), (1, (10.0, 20.0), "Ann", "Here"));
+        let d = none(Flow { notes: true, only_notes: true, ..Default::default() });
+        assert_eq!((d.page_count(), d.page_size(0), d.comments(0).len()), (1, (540.0, 720.0), 0));
+        // On other paper as large as there is room for.
+        assert_eq!(none(Flow { sheet: Some((100.0, 100.0)), ..Default::default() }).page_size(0), (100.0, 100.0));
+    }
+
     fn xlsx(sheet: &str, styles: &str) -> Box<dyn PagedDocument> {
+        xlsx_with(sheet, styles, &Flow::default())
+    }
+
+    #[test]
+    fn sheets_by_the_habits_of_a_place() {
+        let styles = "<numFmts><numFmt numFmtId='164' formatCode='dddd, d mmmm'/><numFmt numFmtId='165' formatCode='[$-409]d mmmm 0.0'/></numFmts><fonts><font><sz val='11'/></font></fonts><cellXfs><xf/><xf numFmtId='4'/><xf numFmtId='14'/><xf numFmtId='7'/><xf numFmtId='164'/><xf numFmtId='165'/></cellXfs>";
+        let row = |r: u32, s: u32, v: f64| format!("<row r='{r}'><c r='A{r}' s='{s}'><v>{v}</v></c></row>");
+        let cells = [(0, 2.5), (1, 1234567.891), (2, 46030.0), (3, -1234.5), (4, 46030.0), (5, 46030.0)];
+        let sheet = format!("<cols><col min='1' max='1' width='40'/></cols><sheetData>{}</sheetData>", cells.iter().enumerate().map(|(i, c)| row(i as u32 + 1, c.0, c.1)).collect::<String>());
+        let text = |l: &str| xlsx_with(&sheet, styles, &Flow { locale: l.into(), ..Default::default() }).page_text(0).trim().replace('\u{A0}', " ");
+        assert_eq!(text(""), "2.5\n1,234,567.89\n1/8/2026\n-$1,234.50\nThursday, 8 January\n8 January 0.0");
+        // A format in a language of its own stays as it is.
+        assert_eq!(text("de-DE"), "2,5\n1.234.567,89\n08.01.2026\n-1.234,50 €\nDonnerstag, 8 Januar\n8 January 0.0");
+    }
+
+    fn xlsx_with(sheet: &str, styles: &str, flow: &Flow) -> Box<dyn PagedDocument> {
         let book = "<workbook><sheets><sheet name='S' sheetId='1' r:id='r1'/></sheets></workbook>";
         let rels = format!("<Relationships><Relationship Id='r1' Type='{REL}/worksheet' Target='s.xml'/><Relationship Id='r2' Type='{REL}/styles' Target='st.xml'/></Relationships>");
         let sheet = format!("<worksheet>{sheet}</worksheet>");
         let styles = format!("<styleSheet>{styles}</styleSheet>");
-        xlsx::open(package::Package::new(zip(&[("xl/workbook.xml", book), ("xl/_rels/workbook.xml.rels", &rels), ("xl/s.xml", &sheet), ("xl/st.xml", &styles)])), "xl/workbook.xml", "XLSX").unwrap()
+        xlsx::open(package::Package::new(zip(&[("xl/workbook.xml", book), ("xl/_rels/workbook.xml.rels", &rels), ("xl/s.xml", &sheet), ("xl/st.xml", &styles)])), "xl/workbook.xml", "XLSX", flow).unwrap()
     }
 
     #[test]

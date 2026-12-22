@@ -2,7 +2,7 @@
 
 use super::package::Package;
 use super::text::{Frag, Line, Spot, Underline};
-use crate::formats::{Heading, Info, Link, PagedDocument, Target};
+use crate::formats::{Comment, Field, Flow, Heading, Info, Link, Motion, PagedDocument, Target};
 use crate::geom::{Matrix, Rect};
 use crate::raster::path::Path;
 use crate::raster::pixmap::BlendMode;
@@ -11,7 +11,7 @@ use crate::render::cache::DocCaches;
 use crate::render::device::{Device, GlyphPos, PaintState, TextRun};
 use crate::render::image::Image;
 use crate::render::shading::{ShadeKind, Shading};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
@@ -108,6 +108,8 @@ pub enum Draw {
     /// Nothing to see: a place at a height, and an area that is a link.
     Spot { y: f32, spot: Spot },
     Area { r: Rect, link: Arc<str> },
+    Note { x: f32, y: f32, note: Arc<Comment> },
+    Field { r: Rect, field: Arc<super::extras::Control> },
     /// Other drawings within a path.
     Clip { path: Arc<Path>, even_odd: bool, items: Arc<Vec<Draw>> },
     /// Other drawings moved, turned or clipped (in their own space).
@@ -128,6 +130,9 @@ impl Draw {
 /// Adds a line of text whose top left corner is at `(x, y)`.
 pub fn draw_line(out: &mut Vec<Draw>, mut line: Line, x: f32, y: f32) {
     let base = y + line.base;
+    if line.frags.iter().any(|f| f.style.changed) {
+        out.push(Draw::Rect { r: Rect::new(x - 10.0, y, x - 9.25, y + line.height), color: [0; 3], alpha: 1.0 });
+    }
     for f in &line.frags {
         if let Some(c) = f.style.back {
             let x = x + f.x;
@@ -292,7 +297,7 @@ impl Resources {
                         dev.pop_clip();
                     }
                 }
-                Draw::Spot { .. } | Draw::Area { .. } => {}
+                Draw::Spot { .. } | Draw::Area { .. } | Draw::Note { .. } | Draw::Field { .. } => {}
                 Draw::Clip { path, even_odd, items } => {
                     dev.clip_path(path, *even_odd, ctm);
                     self.draw(items, dev, ctm);
@@ -621,6 +626,13 @@ impl Places {
         out
     }
 
+    /// The names that people gave, not programs.
+    pub fn own(&self) -> Vec<(String, usize, f32)> {
+        let mut v: Vec<_> = self.names.iter().filter(|n| !n.0.starts_with(['_', '/']) && !n.0.contains("slides/")).map(|(n, (p, y))| (n.to_string(), *p, *y)).collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
     /// The links among the drawings of a page.
     pub fn links(&self, items: &[Draw]) -> Vec<Link> {
         fn walk(items: &[Draw], m: &Matrix, out: &mut Vec<(Rect, Arc<str>)>) {
@@ -661,6 +673,8 @@ impl Places {
 pub struct Page {
     pub size: (f32, f32),
     pub items: Vec<Draw>,
+    pub motion: Option<Motion>,
+    pub fields: Vec<Field>,
 }
 
 /// A document laid out in full.
@@ -668,12 +682,16 @@ pub struct OfficeDocument {
     pub kind: &'static str,
     pub pages: Vec<Page>,
     pub res: Resources,
+    outline: bool,
+    named: bool,
+    noted: bool,
     places: std::sync::OnceLock<Places>,
 }
 
 impl OfficeDocument {
-    pub fn new(kind: &'static str, pages: Vec<Page>, res: Resources) -> OfficeDocument {
-        OfficeDocument { kind, pages, res, places: Default::default() }
+    pub fn new(kind: &'static str, mut pages: Vec<Page>, res: Resources, asked: &Flow) -> OfficeDocument {
+        super::extras::apply(&mut pages, &res.fonts, asked);
+        OfficeDocument { kind, pages, res, outline: !asked.no_outline, named: asked.places, noted: asked.comments, places: Default::default() }
     }
 
     fn places(&self) -> &Places {
@@ -705,11 +723,31 @@ impl PagedDocument for OfficeDocument {
     }
 
     fn headings(&self) -> Vec<Heading> {
-        self.places().headings.clone()
+        if self.outline { self.places().headings.clone() } else { Vec::new() }
     }
 
     fn info(&self) -> Info {
         self.res.package.info()
+    }
+
+    fn fields(&self, i: usize) -> Vec<Field> {
+        self.pages.get(i).map(|p| p.fields.clone()).unwrap_or_default()
+    }
+
+    fn comments(&self, i: usize) -> Vec<((f32, f32), Arc<Comment>)> {
+        self.pages.get(i).filter(|_| self.noted).map(|p| super::extras::comments(&p.items)).unwrap_or_default()
+    }
+
+    fn places(&self) -> Vec<(String, usize, f32)> {
+        if self.named { self.places().own() } else { Vec::new() }
+    }
+
+    fn motion(&self, i: usize) -> Option<Motion> {
+        self.pages.get(i)?.motion.clone()
+    }
+
+    fn missing_fonts(&self) -> Vec<String> {
+        lost_fonts(self.pages.iter().map(|p| &p.items[..]))
     }
 
     fn caches(&self) -> Option<&DocCaches> {
@@ -719,6 +757,39 @@ impl PagedDocument for OfficeDocument {
     fn page_text(&self, i: usize) -> String {
         self.pages.get(i).map(|p| text_of(&p.items, &self.res)).unwrap_or_default()
     }
+}
+
+/// The names of the places among drawings.
+pub fn names(items: &[Draw]) -> Vec<String> {
+    let mut v = Vec::new();
+    for d in items {
+        match d {
+            Draw::Group { items, .. } | Draw::Clip { items, .. } => v.extend(names(items)),
+            Draw::Spot { spot: Spot::Name(n), .. } => v.push(n.to_string()),
+            _ => {}
+        }
+    }
+    v
+}
+
+/// The families that text is in without having them.
+pub fn lost_fonts<'a>(pages: impl Iterator<Item = &'a [Draw]>) -> Vec<String> {
+    fn walk(items: &[Draw], out: &mut BTreeSet<String>) {
+        for d in items {
+            match d {
+                Draw::Group { items, .. } | Draw::Clip { items, .. } => walk(items, out),
+                Draw::Text { frag, .. } => {
+                    if let Some(n) = frag.style.face.lost.as_ref().filter(|n| !out.contains(&n[..])) {
+                        out.insert(n.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    pages.for_each(|p| walk(p, &mut out));
+    out.into_iter().collect()
 }
 
 /// The text of a page.

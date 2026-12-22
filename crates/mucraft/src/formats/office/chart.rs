@@ -355,6 +355,10 @@ fn placed(e: Option<El>, (w, h): (f32, f32)) -> Option<(f32, f32, Option<f32>, O
 }
 
 /// Draws a chart in a box of the given size.
+fn number_text(fonts: &Fonts, code: &str, v: f64) -> String {
+    numfmt::format_in(code, v, false, fonts.place).text
+}
+
 pub fn draw(d: &Dom, (w, h): (f32, f32), colors: &Colors, fonts: &Fonts, rels: &Rels) -> Vec<Draw> {
     let root = d.root();
     let Some(chart) = root.child("chart") else { return Vec::new() };
@@ -424,7 +428,7 @@ pub fn draw(d: &Dom, (w, h): (f32, f32), colors: &Colors, fonts: &Fonts, rels: &
                     .map(|c| {
                         let c = c.unwrap_or_default();
                         match c.parse::<f64>() {
-                            Ok(v) if date || !cat_format.is_empty() => numfmt::format(&cat_format, v, false).text,
+                            Ok(v) if date || !cat_format.is_empty() => number_text(set.c.fonts, &cat_format, v),
                             _ => c,
                         }
                     })
@@ -700,7 +704,7 @@ fn point_pen(s: &Series, i: usize) -> Option<Pen> {
 }
 
 /// The text of a point's label, if it has one.
-fn label(g: &Group, s: &Series, i: usize, name: &str, share: f64) -> Option<String> {
+fn label(fonts: &Fonts, g: &Group, s: &Series, i: usize, name: &str, share: f64) -> Option<String> {
     let l = s.labels.or(g.labels)?;
     let own = l.elements().find(|d| d.name() == "dLbl" && d.child("idx").and_then(|x| x.num::<usize>("val")) == Some(i));
     if own.is_some_and(|o| flag(o.child("delete"))) || flag(l.child("delete")) {
@@ -720,11 +724,11 @@ fn label(g: &Group, s: &Series, i: usize, name: &str, share: f64) -> Option<Stri
     }
     if shows("showVal") {
         if let Some(v) = s.values.get(i).copied().flatten() {
-            parts.push(numfmt::format(code.as_deref().unwrap_or(&s.format), v, false).text);
+            parts.push(number_text(fonts, code.as_deref().unwrap_or(&s.format), v));
         }
     }
     if shows("showPercent") {
-        parts.push(numfmt::format(code.as_deref().filter(|c| c.contains('%')).unwrap_or("0%"), share, false).text);
+        parts.push(number_text(fonts, code.as_deref().filter(|c| c.contains('%')).unwrap_or("0%"), share));
     }
     let sep = l.child("separator").map(|s| s.text()).unwrap_or_else(|| "; ".into());
     (!parts.is_empty()).then(|| parts.join(&sep))
@@ -764,7 +768,7 @@ fn pie(set: &Setter, g: &Group, names: &[String], area: Rect, look: usize, color
             }
             p.close();
             out.push(path(p, point_fill(s, i, g.vary, look, colors), point_pen(s, i)));
-            if let Some(t) = label(g, s, i, names.get(i).map_or("", |n| n.as_str()), share) {
+            if let Some(t) = label(set.c.fonts, g, s, i, names.get(i).map_or("", |n| n.as_str()), share) {
                 let mid = a + sweep / 2.0;
                 let at = s.labels.or(g.labels).and_then(|l| l.val("dLblPos"));
                 let far = if ring { (r0 + r1) / 2.0 } else { match at {
@@ -906,7 +910,7 @@ fn plane(set: &Setter, groups: &[Group], names: &[String], (area, whole): (Rect,
         // As many as there is room for their labels.
         let one = if flat {
             let f = format_of(ax, gs.first().copied().unwrap_or(first));
-            set.measure(&numfmt::format(&f, hi.max(1.0).min(1e15).round(), false).text, &val_st).0.max(val_st.size)
+            set.measure(&number_text(set.c.fonts, &f, hi.max(1.0).min(1e15).round()), &val_st).0.max(val_st.size)
         } else {
             val_st.size * 1.15
         };
@@ -925,14 +929,14 @@ fn plane(set: &Setter, groups: &[Group], names: &[String], (area, whole): (Rect,
         let all: Vec<f64> = groups.iter().flat_map(|g| &g.series).flat_map(|s| if s.xs.iter().any(|x| x.is_some()) { s.xs.iter().flatten().copied().collect::<Vec<_>>() } else { (1..=s.values.len()).map(|i| i as f64).collect() }).collect();
         let (lo, hi) = range(all.iter());
         let f = main.0.and_then(|a| a.child("numFmt")).and_then(|f| f.attr_text("formatCode")).map(|f| f.into_owned()).unwrap_or_default();
-        let one = set.measure(&numfmt::format(&f, if hi.abs() >= 10.0 { hi.round() } else { 0.5 }, false).text, &cat_st).0.max(cat_st.size) * 1.1;
+        let one = set.measure(&number_text(set.c.fonts, &f, if hi.abs() >= 10.0 { hi.round() } else { 0.5 }), &cat_st).0.max(cat_st.size) * 1.1;
         Scale::new(main.0, lo, hi, Zero::Never, fixed.map_or(area.width() * 0.85, |f| f.width()) / one)
     });
     let vf = format_of(main.1, first);
-    let value_labels: Vec<(f64, String)> = vs.ticks().into_iter().map(|v| (v, numfmt::format(&vf, v, false).text)).collect();
+    let value_labels: Vec<(f64, String)> = vs.ticks().into_iter().map(|v| (v, number_text(set.c.fonts, &vf, v))).collect();
     let x_labels: Option<Vec<(f64, String)>> = xs.as_ref().map(|s| {
         let f = main.0.and_then(|a| a.child("numFmt")).and_then(|f| f.attr_text("formatCode")).map(|f| f.into_owned()).unwrap_or_default();
-        s.ticks().into_iter().map(|v| (v, numfmt::format(&f, v, false).text)).collect()
+        s.ticks().into_iter().map(|v| (v, number_text(set.c.fonts, &f, v))).collect()
     });
 
     // Room for labels and axis titles.
@@ -968,7 +972,7 @@ fn plane(set: &Setter, groups: &[Group], names: &[String], (area, whole): (Rect,
     }
     if vs2.is_some() {
         let f = format_of(ax2, &groups[second.unwrap()]);
-        let l: Vec<(f64, String)> = vs2.as_ref().unwrap().ticks().into_iter().map(|v| (v, numfmt::format(&f, v, false).text)).collect();
+        let l: Vec<(f64, String)> = vs2.as_ref().unwrap().ticks().into_iter().map(|v| (v, number_text(set.c.fonts, &f, v))).collect();
         r.x1 -= widest(&l, &val_st) + gap;
     }
     let line = below_st.size * 1.25;
@@ -1097,7 +1101,7 @@ fn plane(set: &Setter, groups: &[Group], names: &[String], (area, whole): (Rect,
                         let (v0, v1) = (if g.stack == Stack::No { zero } else { value(s2, *a) }, value(s2, *b));
                         let p = if flat { rect(v0, mid - off - width, v1, mid - off) } else { rect(mid + off, v0, mid + off + width, v1) };
                         out.push(path(p, point_fill(s, i, g.vary && g.series.len() == 1 && groups.len() == 1, look, colors), point_pen(s, i)));
-                        if let Some(t) = label(g, s, i, name(i), 0.0) {
+                        if let Some(t) = label(set.c.fonts, g, s, i, name(i), 0.0) {
                             let c = if flat { mid - off - width / 2.0 } else { mid + off + width / 2.0 };
                             let up = *b >= *a;
                             let (p, k) = match pos {
@@ -1136,7 +1140,7 @@ fn plane(set: &Setter, groups: &[Group], names: &[String], (area, whole): (Rect,
                         if let Some((k, size)) = s.marker {
                             mark(out, k, p.0, p.1, size, &s.marker_fill, &None);
                         }
-                        if let Some(t) = label(g, s, i, name(i), 0.0) {
+                        if let Some(t) = label(set.c.fonts, g, s, i, name(i), 0.0) {
                             texts.push(match pos {
                                 Some("b") => (t, st(), p.0, p.1 + 3.0, 0.5, 0.0),
                                 Some("ctr") => (t, st(), p.0, p.1, 0.5, 0.5),
@@ -1172,7 +1176,7 @@ fn plane(set: &Setter, groups: &[Group], names: &[String], (area, whole): (Rect,
                         } else if let Some((k, size)) = s.marker {
                             mark(out, k, p.0, p.1, size, &s.marker_fill, &None);
                         }
-                        if let Some(t) = label(g, s, i, name(i), 0.0) {
+                        if let Some(t) = label(set.c.fonts, g, s, i, name(i), 0.0) {
                             texts.push(match pos {
                                 Some("t") => (t, st(), p.0, p.1 - 4.0, 0.5, 1.0),
                                 Some("b") => (t, st(), p.0, p.1 + 4.0, 0.5, 0.0),
@@ -1311,7 +1315,7 @@ fn plane(set: &Setter, groups: &[Group], names: &[String], (area, whole): (Rect,
         for v in s.ticks() {
             let k = value(s, v);
             if !flat {
-                set.put(out, &numfmt::format(&f, v, false).text, &val_st, r.x1 + gap, k, 0.0, 0.5);
+                set.put(out, &number_text(set.c.fonts, &f, v), &val_st, r.x1 + gap, k, 0.0, 0.5);
             }
         }
     }

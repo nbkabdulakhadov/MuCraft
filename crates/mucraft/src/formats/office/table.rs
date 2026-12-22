@@ -111,7 +111,7 @@ pub fn build<'a>(doc: &Doc<'a>, e: El<'a>, width: f32, part: &DocPart<'_>, base:
     let mut rows: Vec<(El, Option<El>, Vec<CellInfo>)> = Vec::new();
     for r in table_rows(e) {
         let trp = r.child("trPr");
-        if trp.is_some_and(|p| p.child("del").is_some()) {
+        if !doc.asked.tracked && trp.is_some_and(|p| p.child("del").is_some()) {
             continue;
         }
         let mut col = trp.and_then(|p| p.child("gridBefore")).and_then(|g| g.num::<usize>("val")).unwrap_or(0).min(1000);

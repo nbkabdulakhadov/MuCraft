@@ -50,4 +50,5 @@ On SIGTERM or SIGINT the server takes no more requests and ends when those that 
 - Web pages by URL, `downloadFrom`, webhooks and sign-in.
 - JavaScript: `waitForExpression` and `waitForWindowStatus` answer 400.
 - PDF/A, PDF/UA and tags: `nativePdfa` and `nativePdfua` answer 400, `nativeTaggedPdf` has no effect.
-- These fields for office documents have no effect yet: paper size and orientation, `locale`, `password`, `singlePage`, `skipEmptyPages`, `updateIndexes`, `showTrackedChanges`, `failOnMissingFonts`, `nativeBookmarks`, all `export…` fields, `useTransitionEffects`, `convertOooTargetToPdfTarget`.
+- Of office documents: comments of `.doc`, `.rtf`, `.xls` and `.ppt` files; protected OpenDocument files that need Argon2 or Blowfish, workbooks of Excel 95, and the pictures of protected `.ppt` files.
+- `exportPlaceholders`, `exportLinksRelativeFsys`, `downscaleImagesTo` and `pagesPerExport` are taken and change nothing: links stay as they are in the document, and there is no office program whose memory has to be spared.

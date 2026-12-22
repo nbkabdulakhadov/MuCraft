@@ -76,6 +76,8 @@ pub struct Flow {
     pub pick: String,
 
     // Of documents with pages of their own:
+    /// The size of all their pages, in points.
+    pub sheet: Option<(f32, f32)>,
     /// The paper sideways.
     pub landscape: bool,
     /// What opens a protected document.
@@ -89,8 +91,35 @@ pub struct Flow {
     /// With pages for the notes to slides, or with these only.
     pub notes: bool,
     pub only_notes: bool,
+    /// With the transitions between slides.
+    pub motion: bool,
     /// Comments become annotations.
     pub comments: bool,
+    /// Comments are printed beside the page.
+    pub margin_comments: bool,
+    /// Form fields can be filled.
+    pub fields: bool,
+    /// The document's own bookmarks have their names in the PDF file, too.
+    pub places: bool,
+    /// Page numbers in tables of contents are those that the pages have.
+    pub indexes: bool,
+    /// Without the empty pages that let a section start on the right side.
+    pub no_blank: bool,
+    /// How the reader's dates and numbers look: `de-DE`, say.
+    pub locale: String,
+}
+
+impl Flow {
+    /// Whether documents that say nothing of paper are for Letter.
+    fn letter(&self) -> bool {
+        office::locale::find(&self.locale).is_some_and(|l| l.letter)
+    }
+
+    /// The size of a page that has this size of its own.
+    pub fn paper(&self, own: (f32, f32)) -> (f32, f32) {
+        let (w, h) = self.sheet.unwrap_or(own);
+        if self.landscape { (w.max(h), w.min(h)) } else { (w, h) }
+    }
 }
 
 /// A paginated non-PDF document.
@@ -116,6 +145,23 @@ pub trait PagedDocument: Send + Sync {
     fn info(&self) -> Info {
         Info::default()
     }
+    /// The form fields on a page, when it was opened to have them.
+    fn fields(&self, _page: usize) -> Vec<Field> {
+        Vec::new()
+    }
+    /// The comments on a page and where they belong.
+    fn comments(&self, _page: usize) -> Vec<((f32, f32), Arc<Comment>)> {
+        Vec::new()
+    }
+    /// The bookmarks of the document itself, when it was opened to have
+    /// them: names, pages and heights.
+    fn places(&self) -> Vec<(String, usize, f32)> {
+        Vec::new()
+    }
+    /// How a page comes up in a slide show.
+    fn motion(&self, _page: usize) -> Option<Motion> {
+        None
+    }
     /// Fonts that it asks for and that are not there, nor any that is as
     /// wide.
     fn missing_fonts(&self) -> Vec<String> {
@@ -132,6 +178,59 @@ pub trait PagedDocument: Send + Sync {
 pub struct Link {
     pub rect: Rect,
     pub target: Target,
+}
+
+/// What someone wrote about a document.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Comment {
+    pub author: String,
+    /// As ISO 8601 has it.
+    pub date: String,
+    pub text: String,
+}
+
+/// A form field on a page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Field {
+    pub rect: Rect,
+    pub name: String,
+    pub kind: FieldKind,
+    /// Empty for a box that is not ticked.
+    pub value: String,
+    pub options: Vec<String>,
+    pub hint: String,
+    /// The most characters it takes.
+    pub most: Option<u32>,
+    /// Of the text, in points.
+    pub size: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FieldKind {
+    Text { lines: bool },
+    Check,
+    /// One of the options, or with `edit` something else, too.
+    Choice { edit: bool },
+}
+
+impl Default for FieldKind {
+    fn default() -> Self {
+        FieldKind::Text { lines: false }
+    }
+}
+
+/// A transition in the words of PDF (ISO 32000-1, table 162).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Motion {
+    pub style: &'static str,
+    pub seconds: f32,
+    /// Which way lines lie, whether it goes in or out, and the direction in
+    /// degrees.
+    pub lines: Option<&'static str>,
+    pub inward: Option<bool>,
+    pub angle: Option<i64>,
+    /// After how many seconds the next page comes by itself.
+    pub wait: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -203,10 +302,10 @@ impl AnyDocument {
             let z = zip::Zip::open(shared.clone()).ok_or_else(|| Error::Syntax("bad zip archive".into()))?;
             // They have a container like books.
             if office::is_hwpx(&z) {
-                return Ok(AnyDocument::Other(office::open_hwpx(z)?));
+                return Ok(AnyDocument::Other(office::open_hwpx(z, flow)?));
             }
             if office::is_cdr(&z) {
-                return Ok(AnyDocument::Other(office::open_cdr(z)?));
+                return Ok(AnyDocument::Other(office::open_cdr(z, flow)?));
             }
             if z.find("META-INF/container.xml").is_some() || z.find("mimetype").and_then(|e| z.read(e)).map(|m| m.starts_with(b"application/epub")).unwrap_or(false) {
                 return Ok(AnyDocument::Other(epub::open(z, flow)?));
@@ -215,13 +314,13 @@ impl AnyDocument {
                 return Ok(AnyDocument::Other(xps::XpsDocument::open(z)?));
             }
             if office::is_office(&z) {
-                return Ok(AnyDocument::Other(office::open(z)?));
+                return Ok(AnyDocument::Other(office::open(z, flow)?));
             }
             if office::odf::is_odf(&z) {
-                return Ok(AnyDocument::Other(office::odf::open(z)?));
+                return Ok(AnyDocument::Other(office::odf::open(z, flow)?));
             }
             if office::is_iwork(&z) && ext != "cbz" {
-                return Ok(AnyDocument::Other(office::open_iwork(z)?));
+                return Ok(AnyDocument::Other(office::open_iwork(z, flow)?));
             }
             // A zipped FictionBook (.fb2.zip).
             if let Some(e) = z.entries.iter().find(|e| e.name.to_ascii_lowercase().ends_with(".fb2")) {
@@ -241,10 +340,10 @@ impl AnyDocument {
         let text_head = String::from_utf8_lossy(&head);
         let lower = text_head.to_ascii_lowercase();
         if office::is_uof(&text_head) {
-            return Ok(AnyDocument::Other(office::open_uof(&shared)?));
+            return Ok(AnyDocument::Other(office::open_uof(&shared, flow)?));
         }
         if office::odf::is_flat(&text_head) || office::odf::is_math(&text_head) {
-            return Ok(AnyDocument::Other(office::odf::open_flat(&shared)?));
+            return Ok(AnyDocument::Other(office::odf::open_flat(&shared, flow)?));
         }
         if lower.contains("<fictionbook") || ext == "fb2" {
             return Ok(AnyDocument::Other(Box::new(epub::open_fb2(&shared, flow)?)));
@@ -256,7 +355,7 @@ impl AnyDocument {
         if text_head.contains("<svg") || ext == "svg" {
             return Ok(AnyDocument::Other(svg::SvgDocument::parse(&shared)?));
         }
-        if let Some(d) = office::open_old(&shared, ext) {
+        if let Some(d) = office::open_old(&shared, ext, flow) {
             return d.map(AnyDocument::Other);
         }
         if let Some(d) = office::open_drawing(&shared, ext) {

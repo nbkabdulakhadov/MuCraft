@@ -1,9 +1,11 @@
 //! Frames, pictures and drawn shapes, as DrawingML.
 
 use super::super::dom::El;
+use super::super::extras::Control;
 use super::super::word::{emu, escape, hex};
 use super::inline::is_shape;
 use super::{color, degrees, get2, inner, len, percent, prop, Chain, Odf, Scope};
+use crate::formats::FieldKind;
 use crate::geom::Matrix;
 use crate::raster::path::{Path, Verb};
 use std::collections::HashMap;
@@ -234,7 +236,7 @@ pub fn draw_at<'a>(o: &Odf<'a>, scope: Scope, e: El<'a>, p: Place, t: &mut dyn T
         "frame" => frame(o, scope, e, p, t, depth, out),
         "control" => {
             if let Some(c) = o.control(e) {
-                control(c, p, t, depth, out);
+                control(c, p, t, depth, o.asked.fields, out);
             }
         }
         "scene" => {}
@@ -299,12 +301,59 @@ fn text_box<'a>(o: &Odf<'a>, c: El<'a>, style: &Style<'a>, p: Place, t: &mut dyn
     let _ = write!(out, "</{tag}>");
 }
 
+/// The field that a control is, when it can be filled.
+fn field(c: El, value: Option<String>, on: bool) -> Option<Control> {
+    if c.attr("disabled") == Some("true") || c.attr("readonly") == Some("true") {
+        return None;
+    }
+    let get = |n: &str| c.attr_text(n).map(|t| t.into_owned()).unwrap_or_default();
+    let mut f = Control { name: get("name"), hint: get("title"), value: value.unwrap_or_default(), most: c.num("max-length").filter(|n| *n > 0), ..Default::default() };
+    let items = || c.elements().filter(|i| matches!(i.name(), "option" | "item"));
+    let label = |i: El| i.attr_text("label").map(|l| l.into_owned());
+    match c.name() {
+        "button" | "radio" | "fixed-text" | "frame" | "group-box" | "hidden" | "grid" | "image" | "image-frame" | "properties" | "generic-control" | "value-range" => return None,
+        "checkbox" => {
+            f.kind = FieldKind::Check;
+            f.value = if on { "Yes".into() } else { String::new() };
+        }
+        "listbox" => {
+            f.kind = FieldKind::Choice { edit: false };
+            f.value = items().find(|i| i.attr("current-selected").or(i.attr("selected")) == Some("true")).and_then(label).unwrap_or_default();
+            f.options = items().filter_map(label).collect();
+        }
+        "combobox" => {
+            f.kind = FieldKind::Choice { edit: true };
+            f.options = items().filter_map(label).collect();
+        }
+        "textarea" => {
+            f.kind = FieldKind::Text { lines: true };
+            if f.value.is_empty() {
+                f.value = super::super::extras::words(c);
+            }
+        }
+        _ => {}
+    }
+    Some(f)
+}
+
 /// A control of a form as it is printed: what it is, with its text or state.
-fn control<'a>(c: El<'a>, p: Place, t: &mut dyn Target<'a>, depth: u8, out: &mut String) {
+/// When fields are asked for, those that can be filled are written as such.
+fn control<'a>(c: El<'a>, p: Place, t: &mut dyn Target<'a>, depth: u8, fields: bool, out: &mut String) {
     let text = |n: &str| c.attr_text(n).map(|t| t.into_owned()).filter(|t| !t.is_empty());
     let value = || text("current-value").or_else(|| text("value"));
     let word = t.word();
     let mut parts = String::new();
+    let mark = (p.h * 0.8).clamp(3.0, 9.0);
+    let beside = Place { x: p.x, y: p.y + (p.h - mark) / 2.0, w: mark, h: mark, ..Place::default() };
+    let on = matches!(text("current-state").or_else(|| text("state")).as_deref(), Some("checked")) || matches!(text("current-selected").or_else(|| text("selected")).as_deref(), Some("true"));
+    let made = if fields { field(c, value(), on) } else { None };
+    let mut own = String::new();
+    if let Some(f) = &made {
+        let tag = if word { "wsp" } else { "sp" };
+        let _ = write!(own, "<{tag}><spPr>");
+        if f.kind == FieldKind::Check { beside } else { p }.write(&mut own, false);
+        let _ = write!(own, "</spPr>{}</{tag}>", f.write());
+    }
     // A box or a circle at a place, filled and outlined, with text in it.
     let mut add = |q: Place, kind: &str, fill: Option<[u8; 3]>, line: Option<[u8; 3]>, text: String| {
         let tag = if word { "wsp" } else { "sp" };
@@ -325,10 +374,14 @@ fn control<'a>(c: El<'a>, p: Place, t: &mut dyn Target<'a>, depth: u8, out: &mut
     let size = 10.0;
     // What does not fit is not seen.
     let cut = |s: Option<String>, room: f32| s.unwrap_or_default().chars().take((room / (size * 0.48)).max(0.0) as usize).collect::<String>();
-    let mark = (p.h * 0.8).clamp(3.0, 9.0);
-    let beside = Place { x: p.x, y: p.y + (p.h - mark) / 2.0, w: mark, h: mark, ..Place::default() };
-    let on = matches!(text("current-state").or_else(|| text("state")).as_deref(), Some("checked")) || matches!(text("current-selected").or_else(|| text("selected")).as_deref(), Some("true"));
     match c.name() {
+        "checkbox" if made.is_some() => {
+            let l = t.label(&cut(text("label"), p.w - mark - 3.0), size, "l", mark + 3.0);
+            add(p, "rect", None, None, l);
+        }
+        _ if made.is_some() => {
+            add(p, "rect", Some(white), Some(dark), String::new());
+        }
         "button" => {
             let l = t.label(&cut(text("label"), p.w), size, "ctr", 2.0);
             add(p, "rect", Some(gray), Some(dark), l);
@@ -382,6 +435,7 @@ fn control<'a>(c: El<'a>, p: Place, t: &mut dyn Target<'a>, depth: u8, out: &mut
             }
         }
     }
+    parts.push_str(&own);
     if parts.is_empty() {
         return;
     }

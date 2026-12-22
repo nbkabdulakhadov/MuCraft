@@ -73,6 +73,8 @@ pub struct RunProps<'a> {
     pub stretch: f32,
     pub hidden: bool,
     pub rtl: bool,
+    /// Changed since the last version, which is shown.
+    pub changed: bool,
 }
 
 impl Default for RunProps<'_> {
@@ -103,6 +105,7 @@ impl Default for RunProps<'_> {
             stretch: 1.0,
             hidden: false,
             rtl: false,
+            changed: false,
         }
     }
 }

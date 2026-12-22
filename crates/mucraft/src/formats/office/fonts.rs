@@ -39,6 +39,8 @@ pub struct Face {
     /// Bold is what was asked for.
     pub bold: bool,
     pub fake_italic: bool,
+    /// The family that is not there, nor one as wide.
+    pub lost: Option<Arc<str>>,
     /// What shapes text with it.
     shaper: Shaper,
     direct: OnceLock<Vec<(u32, f32)>>,
@@ -62,6 +64,7 @@ impl Face {
             fake_bold: bold && !sub.style.0,
             bold,
             fake_italic: italic && !sub.style.1,
+            lost: None,
             shaper: Shaper::default(),
             direct: OnceLock::new(),
             others: RwLock::default(),
@@ -240,6 +243,15 @@ fn files_of(family: &str) -> &'static [(&'static str, Suffixes)] {
         "dejavusansmono" => &[("DejaVuSansMono", DEJAVU)],
         _ => &[],
     }
+}
+
+/// Whether a font that was found for a family is that or one as wide.
+fn stands_in(family: &str, f: &Found) -> bool {
+    if !matches!(family, "verdana" | "tahoma" | "consolas" | "segoeui" | "trebuchetms" | "comicsansms" | "garamond") {
+        return true;
+    }
+    let file = f.path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    files_of(family).first().is_some_and(|n| file.starts_with(&n.0.to_lowercase()))
 }
 
 /// Line metrics of common families, and how much narrower than the generic
@@ -431,6 +443,8 @@ pub struct Fonts {
     spare: RwLock<HashMap<(Script, Style, bool), Vec<Arc<Face>>>>,
     hints: RwLock<HashMap<String, Hint>>,
     embedded: RwLock<HashMap<(String, Style), Arc<FontProgram>>>,
+    /// The habits of the reader, for charts.
+    pub place: Option<&'static super::locale::Locale>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -552,7 +566,9 @@ impl Fonts {
             }
         }
         let hint = self.hints.read().unwrap().get(&name).cloned().unwrap_or_default();
-        let installed = Self::installed(&name, style).or_else(|| hint.alt.iter().flat_map(|a| a.split(',')).find_map(|a| Self::installed(&normal(a), style)));
+        let own = Self::installed(&name, style);
+        let alike = own.as_ref().is_some_and(|f| stands_in(&name, f)) || name.is_empty() || symbol_char(family, 'a').is_some();
+        let installed = own.or_else(|| hint.alt.iter().flat_map(|a| a.split(',')).find_map(|a| Self::installed(&normal(a), style)));
         let found = installed.or_else(|| {
             let kind = match hint.kind {
                 Some(k) if known_metrics(&name).is_none() => k,
@@ -571,7 +587,11 @@ impl Fonts {
         });
         let loaded = found.and_then(|f| Some((program(&f.path, f.index)?, f)));
         match loaded {
-            Some((p, f)) => Arc::new(Face::new(p, &f, style.0, style.1)),
+            Some((p, f)) => {
+                let mut face = Face::new(p, &f, style.0, style.1);
+                face.lost = (!alike && f.widths.is_none()).then(|| family.into());
+                Arc::new(face)
+            }
             None => {
                 // No font file at all: whatever PDF substitution finds.
                 let p = fontsub::load(classify(family, 0, style.0.then_some(700.0), if style.1 { 12.0 } else { 0.0 }));

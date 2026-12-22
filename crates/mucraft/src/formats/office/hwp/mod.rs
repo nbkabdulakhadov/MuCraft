@@ -80,7 +80,7 @@ mod tests {
             <hp:p paraPrIDRef='0' pageBreak='1'><hp:run charPrIDRef='0'><hp:t>둘<hp:nbSpace/>째</hp:t></hp:run></hp:p><hp:p paraPrIDRef='1'><hp:run charPrIDRef='0'>{table}</hp:run></hp:p></hs:sec>"
         );
         let z = super::super::tests::zip(&[("mimetype", "application/hwp+zip"), ("META-INF/container.xml", "<container/>"), ("Contents/header.xml", head), ("Contents/section0.xml", &text)]);
-        let d = super::super::open_hwpx(z).unwrap();
+        let d = super::super::open_hwpx(z, &Default::default()).unwrap();
         assert_eq!(d.page_count(), 2);
         let (a, b) = (d.page_text(0), d.page_text(1));
         assert!(a.contains("가)") && a.contains("첫째"), "{a}");

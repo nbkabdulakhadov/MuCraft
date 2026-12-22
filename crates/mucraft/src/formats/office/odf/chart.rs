@@ -116,7 +116,7 @@ struct Reader<'r, 'a> {
 
 /// The chart in `e`, whose styles are in it or in `styles`, for a frame.
 pub fn read(o: &Odf, e: El, styles: Option<&Dom>, _size: (f32, f32)) -> Option<String> {
-    let c = Odf::new(e, styles.map(|s| s.root()), o.files);
+    let c = Odf::new(e, styles.map(|s| s.root()), o.files, o.asked);
     let body = c.body?;
     let chart = body.child("chart").map(|b| if b.child("plot-area").is_some() { b } else { b.child("chart").unwrap_or(b) })?;
     let plot = chart.child("plot-area")?;

@@ -438,7 +438,7 @@ mod tests {
         d[0x2C] = 1;
         d.extend([names, body, record(b'Z', &[])].concat());
         let p = read(&d, &[], &[]).unwrap();
-        let doc = super::super::super::docx::open_made(p, "SDW").unwrap();
+        let doc = super::super::super::docx::open_made(p, "SDW", &Default::default()).unwrap();
         assert_eq!(crate::formats::PagedDocument::page_text(&doc, 0).trim(), "abc");
         assert_eq!(attr(&bold[4..]), (0x100E, Some((1, 3)), &[8][..]));
         (0..d.len()).for_each(|n| drop(read(&d[..n], &d[n..], &d)));

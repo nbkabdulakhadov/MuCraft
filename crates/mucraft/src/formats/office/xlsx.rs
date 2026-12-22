@@ -5,18 +5,18 @@
 use super::body::Context;
 use super::docx::picture;
 use super::dom::{is_on, Dom, El};
-use super::draw::{draw_line, text_of, Draw, Pen, Places, Resources};
+use super::draw::{draw_line, lost_fonts, text_of, Draw, Pen, Places, Resources};
 use super::drawing::{emu, hex, rgb, Colors, Theme, Xfrm};
 use super::flow::draw_border;
 use super::fonts::Fonts;
 use super::formula::{self, Calc, Cells, Content, Criterion, Value};
-use super::numfmt;
-use super::package::Package;
+use super::{locale, numfmt};
+use super::package::{Package, Rels};
 use super::props::{Border, BorderKind};
 use super::text::{Align, CharStyle, Line, LineStyle, Piece, Shaped, Spot, Underline};
 use crate::codec::par_map;
 use crate::error::{Error, Result};
-use crate::formats::{Heading, Info, Link, PagedDocument};
+use crate::formats::{Comment, Field, Flow, Heading, Info, Link, PagedDocument};
 use crate::geom::{Matrix, Rect};
 use crate::raster::path::Path;
 use crate::render::cache::DocCaches;
@@ -136,6 +136,7 @@ struct Sheet {
     zeros: bool,
     /// Cells that are links.
     links: Vec<([u32; 4], Arc<str>)>,
+    comments: Vec<((u32, u32), Arc<Comment>)>,
 }
 
 struct Setup {
@@ -245,6 +246,9 @@ pub struct Workbook {
     res: Resources,
     /// Where each sheet starts.
     places: Places,
+    outline: bool,
+    /// Form fields were asked for.
+    fields: bool,
 }
 
 // --- reading ---------------------------------------------------------------
@@ -498,12 +502,14 @@ fn unescape_x(s: &str) -> String {
 }
 
 /// Opens a workbook; `kind` is the name of its format.
-pub fn open(package: Package, main: &str, kind: &'static str) -> Result<Box<dyn PagedDocument>> {
+pub fn open(package: Package, main: &str, kind: &'static str, asked: &Flow) -> Result<Box<dyn PagedDocument>> {
     let dom = package.xml(main).ok_or_else(|| Error::Syntax("no workbook part".into()))?;
     let rels = package.rels(main);
     let root = dom.root();
     let theme = Theme::parse(rels.of_kind("theme").and_then(|p| package.part(p)));
-    let fonts = Fonts::new();
+    let place = locale::find(&asked.locale);
+    let mut fonts = Fonts::new();
+    fonts.place = place;
     fonts.kinds(package.xml("fonts.xml"));
     let base1904 = root.child("workbookPr").and_then(|p| p.flag("date1904")).unwrap_or(false);
 
@@ -566,7 +572,7 @@ pub fn open(package: Package, main: &str, kind: &'static str) -> Result<Box<dyn 
                 shrink: get("shrinkToFit").is_some_and(is_on),
                 indent: get("indent").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0).clamp(0.0, 250.0),
                 turn: get("textRotation").and_then(|v| v.parse().ok()).unwrap_or(0),
-                format: codes.get(&id).cloned().unwrap_or_else(|| numfmt::builtin(id).into()),
+                format: codes.get(&id).cloned().unwrap_or_else(|| place.and_then(|l| l.builtin(id)).map_or_else(|| numfmt::builtin(id).into(), |f| f.into())),
             }
         })
         .collect();
@@ -630,14 +636,15 @@ pub fn open(package: Package, main: &str, kind: &'static str) -> Result<Box<dyn 
     let colors = Colors::plain(&theme);
     let jobs: Vec<(usize, Vec<Row>)> = all_rows.into_iter().enumerate().collect();
     let jobs: Vec<std::sync::Mutex<Option<(usize, Vec<Row>)>>> = jobs.into_iter().map(|j| std::sync::Mutex::new(Some(j))).collect();
+    let people: HashMap<String, String> = rels.of_kind("person").filter(|_| asked.comments).and_then(|p| package.xml(p)).map(|d| d.root().elements().filter_map(|a| Some((a.attr("id")?.to_string(), a.attr_text("displayName")?.into_owned()))).collect()).unwrap_or_default();
     let made: Vec<Option<(Sheet, Vec<PageSpec>)>> = par_map(&jobs, |j| {
         let (i, rows) = j.lock().unwrap().take()?;
         let d = doms[i].as_ref()?;
-        if !listed[i].2 {
+        if !listed[i].2 && !asked.whole_sheets {
             return None;
         }
-        let cx = SheetContext { package: &package, fonts: &fonts, colors, palette: &palette, dxfs: &dxfs, styles: &styles, digit_px, usual: &usual, book: &book, index: i };
-        cx.sheet(d.root(), &listed[i].1, &listed[i].0, rows, print.get(&(i, false)).map(|s| s.as_str()), print.get(&(i, true)).map(|s| s.as_str()))
+        let cx = SheetContext { package: &package, fonts: &fonts, colors, palette: &palette, dxfs: &dxfs, styles: &styles, digit_px, usual: &usual, book: &book, index: i, asked, people: &people };
+        cx.sheet(d.root(), &listed[i].1, &listed[i].0, rows, print.get(&(i, false)).map(|s| s.as_str()).filter(|_| !asked.whole_sheets), print.get(&(i, true)).map(|s| s.as_str()).filter(|_| !asked.whole_sheets))
     });
     let mut sheets = Vec::new();
     let mut pages: Vec<PageSpec> = Vec::new();
@@ -673,7 +680,7 @@ pub fn open(package: Package, main: &str, kind: &'static str) -> Result<Box<dyn 
         })
         .collect();
     let places = Places::new(starts.iter().map(|s| &s[..]));
-    Ok(Box::new(Workbook { kind, sheets, styles, pages, places, digit: digit_px * PX, usual, base1904, res: Resources::new(package, fonts) }))
+    Ok(Box::new(Workbook { kind, sheets, styles, pages, places, outline: !asked.no_outline, fields: asked.fields, digit: digit_px * PX, usual, base1904, res: Resources::new(package, fonts) }))
 }
 
 /// Reads the rows of a sheet, with formulas for the cells without values.
@@ -763,6 +770,9 @@ struct SheetContext<'a> {
     usual: &'a Arc<CharStyle>,
     book: &'a Book,
     index: usize,
+    asked: &'a Flow,
+    /// The names of those who commented, by their ids.
+    people: &'a HashMap<String, String>,
 }
 
 impl SheetContext<'_> {
@@ -778,18 +788,19 @@ impl SheetContext<'_> {
 
     fn sheet(&self, ws: El, part: &str, name: &str, rows: Vec<Row>, area: Option<&str>, titles: Option<&str>) -> Option<(Sheet, Vec<PageSpec>)> {
         let rels = self.package.rels(part);
-        let mut setup = read_setup(ws);
+        let mut setup = read_setup(ws, self.asked.letter());
+        setup.size = self.asked.paper(setup.size);
         let drawing = ws.child("drawing").and_then(|d| rels.part(d.rel("id"))).cloned();
         if ws.name() == "chartsheet" {
             setup.scale = 1.0;
-            if ws.child("pageSetup").is_none_or(|p| p.attr("orientation").is_none()) {
+            if self.asked.sheet.is_none() && ws.child("pageSetup").is_none_or(|p| p.attr("orientation").is_none()) {
                 setup.size = (setup.size.0.max(setup.size.1), setup.size.0.min(setup.size.1));
             }
             let [t, r, b, l, ..] = setup.margin;
             let full = Rect::new(0.0, 0.0, setup.size.0 - l - r, setup.size.1 - t - b);
             let edges = || Edges::new(48.0, Vec::new());
             let drawings = drawing.map(|d| self.drawings(&d, &edges(), &edges(), Some(full))).unwrap_or_default();
-            let s = Sheet { name: name.into(), xs: edges(), ys: edges(), rows, col_styles: Vec::new(), merges: Merges::default(), changes: HashMap::new(), drawings, setup, zeros: true, links: Vec::new() };
+            let s = Sheet { name: name.into(), xs: edges(), ys: edges(), rows, col_styles: Vec::new(), merges: Merges::default(), changes: HashMap::new(), drawings, setup, zeros: true, links: Vec::new(), comments: Vec::new() };
             let p = PageSpec { sheet: 0, rows: 0..0, cols: 0..0, title_rows: 0..0, title_cols: 0..0, number: 1, first: true, whole: Some(0) };
             return Some((s, vec![p]));
         }
@@ -901,10 +912,21 @@ impl SheetContext<'_> {
         }
         let breaks = |n: &str| -> Vec<u32> { ws.child(n).into_iter().flat_map(|b| b.elements()).filter_map(|b| b.num::<u32>("id")).collect() };
         let (row_breaks, col_breaks) = (breaks("rowBreaks"), breaks("colBreaks"));
+        let whole = self.asked.whole_sheets;
+        let (row_breaks, col_breaks) = if whole { Default::default() } else { (row_breaks, col_breaks) };
         let [t, r, b, l, ..] = setup.margin;
         let room = ((setup.size.0 - l - r).max(20.0), (setup.size.1 - t - b).max(20.0));
         let ps = ws.child("pageSetup");
-        if ws.at(&["sheetPr", "pageSetUpPr"]).and_then(|p| p.flag("fitToPage")) == Some(true) {
+        if whole {
+            // Paper that all of it fits on, though no larger than PDF has it.
+            let side = if setup.headings { (self.digit_px * PX * 5.0, usual_h) } else { (0.0, 0.0) };
+            let (w, h) = areas.iter().fold((0f32, 0f32), |m, a| (m.0.max(xs.at(a[3] + 1) - xs.at(a[1])), m.1.max(ys.at(a[2] + 1) - ys.at(a[0]))));
+            let (w, h) = (w + side.0 + 0.5, h + side.1 + 0.5);
+            setup.scale = ((14_400.0 - l - r) / w).min((14_400.0 - t - b) / h).min(1.0);
+            setup.size = ((w * setup.scale + l + r).max(72.0), (h * setup.scale + t + b).max(72.0));
+        }
+        let room = if whole { (setup.size.0 - l - r, setup.size.1 - t - b) } else { room };
+        if !whole && ws.at(&["sheetPr", "pageSetUpPr"]).and_then(|p| p.flag("fitToPage")) == Some(true) {
             let n = |k: &str| ps.and_then(|p| p.num::<f32>(k)).unwrap_or(1.0);
             let (fw, fh) = (n("fitToWidth"), n("fitToHeight"));
             let (mut k, mut ok) = (1f32, false);
@@ -956,7 +978,7 @@ impl SheetContext<'_> {
                 Some((area_ref(h.attr("ref")?)?, to))
             })
             .collect();
-        let s = Sheet { name: name.into(), xs, ys, rows, col_styles, merges: merged, changes, drawings, links, setup, zeros: ws.at(&["sheetViews", "sheetView"]).and_then(|v| v.flag("showZeros")) != Some(false) };
+        let s = Sheet { name: name.into(), xs, ys, rows, col_styles, merges: merged, changes, drawings, links, comments: if self.asked.comments { self.comments(&rels) } else { Vec::new() }, setup, zeros: ws.at(&["sheetViews", "sheetView"]).and_then(|v| v.flag("showZeros")) != Some(false) };
         let mut pages = Vec::new();
         for (rows, cols) in parts {
             let spec = |r: &Range<u32>, c: &Range<u32>| PageSpec {
@@ -1039,6 +1061,31 @@ impl SheetContext<'_> {
     }
 
     /// Pictures, shapes and charts with their place on the sheet.
+    /// The comments on the cells of a sheet.
+    fn comments(&self, rels: &Rels) -> Vec<((u32, u32), Arc<Comment>)> {
+        let mut out = Vec::new();
+        let part = |kind: &str| rels.of_kind(kind).and_then(|p| self.package.xml(p));
+        let cell = |c: El| c.attr("ref").and_then(area_ref).map(|a| (a[0], a[1]));
+        // The new kind has a copy of the old one for older programs.
+        if let Some(d) = part("threadedComment") {
+            for c in d.root().elements() {
+                let Some(at) = cell(c) else { continue };
+                let author = c.attr("personId").and_then(|i| self.people.get(i)).cloned().unwrap_or_default();
+                out.push((at, Arc::new(Comment { author, date: c.attr("dT").unwrap_or("").into(), text: c.child("text").map(|t| t.text()).unwrap_or_default() })));
+            }
+        }
+        let new: Vec<(u32, u32)> = out.iter().map(|c| c.0).collect();
+        if let Some(d) = part("comments") {
+            let by: Vec<String> = d.root().child("authors").into_iter().flat_map(|a| a.elements()).map(|a| a.text()).collect();
+            for c in d.root().child("commentList").into_iter().flat_map(|l| l.elements()) {
+                let Some(at) = cell(c).filter(|a| !new.contains(a)) else { continue };
+                let author = c.num::<usize>("authorId").and_then(|i| by.get(i)).cloned().unwrap_or_default();
+                out.push((at, Arc::new(Comment { author, date: c.attr("date").unwrap_or("").into(), text: c.child("text").map(|t| t.text()).unwrap_or_default() })));
+            }
+        }
+        out
+    }
+
     fn drawings(&self, part: &str, xs: &Edges, ys: &Edges, full: Option<Rect>) -> Vec<(Rect, Vec<Draw>)> {
         let Some(d) = self.package.xml(part) else { return Vec::new() };
         let rels = self.package.rels(part);
@@ -1109,7 +1156,9 @@ impl SheetContext<'_> {
                 }
             }
             "sp" | "cxnSp" => {
-                if let Some(sp) = e.child("spPr") {
+                if let (Some(f), Some(sp)) = (e.child("formField"), e.child("spPr")) {
+                    out.push(super::extras::Control::draw(f, &frame(Some(sp))));
+                } else if let Some(sp) = e.child("spPr") {
                     super::slides::shape_at(e, sp, &frame(Some(sp)), c, out);
                 }
             }
@@ -1491,14 +1540,14 @@ fn split_areas(s: &str) -> Vec<[u32; 4]> {
     v
 }
 
-fn read_setup(ws: El) -> Setup {
+fn read_setup(ws: El, letter: bool) -> Setup {
     let ps = ws.child("pageSetup");
     let pm = ws.child("pageMargins");
     let m = |n: &str, d: f32| pm.and_then(|p| p.num::<f32>(n)).unwrap_or(d) * 72.0;
     let mm = |w: f32, h: f32| (w * 72.0 / 25.4, h * 72.0 / 25.4);
     // Letter is what a setup without a size means; without any setup it is
     // up to the program.
-    let mut size = match ps.map_or(9, |p| p.num::<u32>("paperSize").unwrap_or(1)) {
+    let mut size = match ps.map_or(if letter { 1 } else { 9 }, |p| p.num::<u32>("paperSize").unwrap_or(1)) {
         1 | 2 => (612.0, 792.0),
         3 => (792.0, 1224.0),
         4 => (1224.0, 792.0),
@@ -1652,6 +1701,10 @@ impl Workbook {
                             let (dx, dy) = (s.xs.at(cols.start), s.ys.at(rows.start));
                             items.push(Draw::Area { r: Rect::new(s.xs.at(c0) - dx, s.ys.at(r0) - dy, s.xs.at(c1) - dx, s.ys.at(r1) - dy), link: link.clone() });
                         }
+                    }
+                    for ((r, c), n) in s.comments.iter().filter(|n| rows.contains(&n.0.0) && cols.contains(&n.0.1)) {
+                        let last = s.merge_at(*r, *c).map_or(*c, |m| m[3]) + 1;
+                        items.push(Draw::Note { x: s.xs.at(last.min(cols.end)) - s.xs.at(cols.start), y: s.ys.at(*r) - s.ys.at(rows.start), note: n.clone() });
                     }
                     let (bw, bh) = (width(cols), height(rows));
                     // Lines at the edges reach over them by half their width.
@@ -1809,7 +1862,7 @@ impl Workbook {
             Value::Empty => Default::default(),
             Value::Num(0.0) if !zeros => Default::default(),
             Value::Num(v) => {
-                let f = numfmt::format(&st.format, *v, self.base1904);
+                let f = numfmt::format_in(&st.format, *v, self.base1904, self.res.fonts.place);
                 match &c.shown {
                     Some(t) => (t.to_string(), f.color, Some(*v), None),
                     None => (f.text, f.color, Some(*v), f.fill),
@@ -1898,7 +1951,7 @@ impl Workbook {
             let mut fits = false;
             if &*st.format == "General" {
                 if let Some(t) = numfmt::general_in(v, ((room + after) / (digit * whole)) as usize) {
-                    (text, fits) = (t, true);
+                    (text, fits) = (numfmt::local(t, self.res.fonts.place), true);
                 }
             }
             if !fits {
@@ -2186,11 +2239,39 @@ impl PagedDocument for Workbook {
 
     fn headings(&self) -> Vec<Heading> {
         // A single sheet needs no outline.
-        if self.places.headings.len() > 1 { self.places.headings.clone() } else { Vec::new() }
+        if self.outline && self.places.headings.len() > 1 { self.places.headings.clone() } else { Vec::new() }
     }
 
     fn info(&self) -> Info {
         self.res.package.info()
+    }
+
+    fn comments(&self, i: usize) -> Vec<((f32, f32), Arc<Comment>)> {
+        if self.pages.get(i).is_none_or(|p| self.sheets[p.sheet].comments.is_empty()) {
+            return Vec::new();
+        }
+        super::extras::comments(&self.page(i))
+    }
+
+    fn fields(&self, i: usize) -> Vec<Field> {
+        if !self.fields || self.pages.get(i).is_none_or(|p| self.sheets[p.sheet].drawings.is_empty()) {
+            return Vec::new();
+        }
+        let mut page = super::draw::Page { size: self.page_size(i), items: self.page(i), ..Default::default() };
+        super::extras::take(&mut page);
+        page.fields
+    }
+
+    fn missing_fonts(&self) -> Vec<String> {
+        let lost = |s: &Style| s.face.face.lost.is_some();
+        if !self.styles.iter().any(lost) && !self.sheets.iter().any(|s| !s.drawings.is_empty()) {
+            return Vec::new();
+        }
+        let pages: Vec<usize> = (0..self.pages.len()).collect();
+        let mut v = par_map(&pages, |i| lost_fonts([&self.page(*i)[..]].into_iter())).concat();
+        v.sort();
+        v.dedup();
+        v
     }
 
     fn caches(&self) -> Option<&DocCaches> {

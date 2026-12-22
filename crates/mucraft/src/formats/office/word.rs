@@ -32,6 +32,8 @@ pub struct Chars {
     /// Width of the characters (1: as they are).
     pub stretch: f32,
     pub rtl: bool,
+    /// Added, or taken out (`true`), since the last version, and by whom.
+    pub change: Option<(bool, String)>,
 }
 
 impl Default for Chars {
@@ -57,6 +59,7 @@ impl Default for Chars {
             spacing: 0.0,
             stretch: 1.0,
             rtl: false,
+            change: None,
         }
     }
 }
@@ -404,6 +407,11 @@ impl Word {
         if t.is_empty() {
             return;
         }
+        if let Some((gone, by)) = &c.change {
+            self.story.runs.push_str(if *gone { "<del author=\"" } else { "<ins author=\"" });
+            escape(&mut self.story.runs, by);
+            self.story.runs.push_str("\">");
+        }
         self.story.runs.push_str("<r>");
         self.run_format(c);
         for part in t.split_inclusive(['\t', '\n', '\u{1E}', '\u{1F}']) {
@@ -425,6 +433,9 @@ impl Word {
             });
         }
         self.story.runs.push_str("</r>");
+        if let Some((gone, _)) = &c.change {
+            self.story.runs.push_str(if *gone { "</del>" } else { "</ins>" });
+        }
     }
 
     /// Adds what is already markup of runs.
@@ -679,6 +690,11 @@ impl Word {
         let i = inset.map(emu);
         let _ = write!(s, "</spPr><txbx><txbxContent>{content}</txbxContent></txbx><bodyPr tIns=\"{}\" rIns=\"{}\" bIns=\"{}\" lIns=\"{}\">{}</bodyPr></wsp>", i[0], i[1], i[2], i[3], if grow { "<spAutoFit/>" } else { "" });
         s
+    }
+
+    /// Adds a comment at this place of the text.
+    pub fn comment(&mut self, c: &crate::formats::Comment) {
+        let _ = write!(self.story.runs, "<r>{}</r>", super::extras::note(c, (0.0, 0.0)));
     }
 
     /// Adds a note with the given paragraphs and refers to it.

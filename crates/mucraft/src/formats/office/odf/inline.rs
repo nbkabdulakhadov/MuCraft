@@ -97,9 +97,9 @@ pub fn walk<'a>(o: &Odf<'a>, scope: Scope, e: El<'a>, c: &Chars, space: &mut boo
                 sink.field(c, "SHEET", &k.text());
             }
             // What is not printed.
-            "annotation" | "annotation-end" | "ruby-text" | "tracked-changes" | "change" | "change-start" | "change-end" | "soft-page-break" | "script" | "event-listeners" | "alphabetical-index-mark" | "alphabetical-index-mark-start" | "alphabetical-index-mark-end" | "user-index-mark" | "toc-mark-start" | "toc-mark-end" | "reference-mark-end" | "bookmark-end" => {}
+            "annotation-end" | "ruby-text" | "tracked-changes" | "soft-page-break" | "script" | "event-listeners" | "alphabetical-index-mark" | "alphabetical-index-mark-start" | "alphabetical-index-mark-end" | "user-index-mark" | "toc-mark-start" | "toc-mark-end" | "reference-mark-end" | "bookmark-end" => {}
             "hidden-text" if k.attr("is-hidden") != Some("false") => {}
-            "note" | "footnote" | "endnote" | "bookmark" | "bookmark-start" | "reference-mark" | "reference-mark-start" | "hidden-paragraph" => sink.other(k, c),
+            "annotation" | "change" | "change-start" | "change-end" | "note" | "footnote" | "endnote" | "bookmark" | "bookmark-start" | "reference-mark" | "reference-mark-start" | "hidden-paragraph" => sink.other(k, c),
             n if is_shape(n) => {
                 *space = false;
                 sink.other(k, c);

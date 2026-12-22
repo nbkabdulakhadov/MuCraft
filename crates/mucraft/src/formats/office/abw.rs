@@ -507,7 +507,7 @@ mod tests {
 <lists><l id="5" parentid="0" type="0" start-value="3" list-delim="%L."/></lists><pagesize pagetype="A5" orientation="portrait" width="148" height="210" units="mm" page-scale="1.0"/>
 <section props="page-margin-left:1in"><p style="Heading 1">Title</p><p listid="5">first</p><p listid="5">second <c props="text-decoration:underline">word</c></p>
 <table props="table-column-props:1in/1in/"><cell props="left-attach:0; right-attach:1; top-attach:0; bot-attach:1"><p>A</p></cell><cell props="left-attach:1; right-attach:2; top-attach:0; bot-attach:1"><p>B</p></cell></table></section></abiword>"##;
-        let doc = super::super::docx::open_made(read(d.as_bytes().to_vec()), "ABW").unwrap();
+        let doc = super::super::docx::open_made(read(d.as_bytes().to_vec()), "ABW", &Default::default()).unwrap();
         let t = doc.page_text(0).split_whitespace().collect::<Vec<_>>().join(" ");
         assert_eq!((t.as_str(), doc.page_count()), ("Title 3. first 4. second word A B", 1));
         assert!((doc.page_size(0).0 - 419.5).abs() < 0.2);

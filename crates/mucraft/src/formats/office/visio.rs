@@ -1594,7 +1594,7 @@ mod tests {
 <StyleSheets><StyleSheet ID="0"><Line><LineWeight>0.01</LineWeight><LineColor>0</LineColor><LinePattern>1</LinePattern></Line><Fill><FillForegnd>1</FillForegnd><FillPattern>1</FillPattern></Fill></StyleSheet></StyleSheets>
 <Masters><Master ID="3"><Shapes><Shape ID="5" Type="Shape"><XForm><Width>2</Width><Height>1</Height></XForm><Geom IX="0"><MoveTo IX="1"><X>0</X><Y>0</Y></MoveTo><LineTo IX="2"><X>2</X><Y>0</Y></LineTo><LineTo IX="3"><X>2</X><Y>1</Y></LineTo><LineTo IX="4"><X>0</X><Y>0</Y></LineTo></Geom><Text>from master</Text></Shape></Shapes></Master></Masters>
 <Pages><Page ID="0"><PageSheet><PageProps><PageWidth>5</PageWidth><PageHeight>4</PageHeight></PageProps></PageSheet><Shapes><Shape ID="1" Master="3"><XForm><PinX>2</PinX><PinY>2</PinY></XForm></Shape><Shape ID="2" Master="3"><XForm><PinX>4</PinX><PinY>2</PinY></XForm><Char IX="0"><Font>1</Font><Size>0.2</Size></Char><Text><cp IX="0"/>own <fld IX="0">field</fld></Text></Shape></Shapes></Page></Pages></VisioDocument>"##;
-        let doc = super::super::slides::open(read(d.as_bytes().to_vec()).unwrap(), "ppt/presentation.xml", "VDX").unwrap();
+        let doc = super::super::slides::open(read(d.as_bytes().to_vec()).unwrap(), "ppt/presentation.xml", "VDX", &Default::default()).unwrap();
         assert_eq!((doc.page_count(), doc.page_size(0)), (1, (360.0, 288.0)));
         let t = doc.page_text(0);
         assert!(t.contains("from master") && t.contains("own field"), "{t}");

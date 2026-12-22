@@ -1163,7 +1163,16 @@ impl<'a> Reader<'a> {
             "scaps" => c.small_caps = on,
             "strike" => c.strike = on,
             "striked" => c.double_strike = on,
-            "v" | "deleted" => c.hidden = on,
+            "v" => c.hidden = on,
+            "deleted" | "revised" => {
+                let by = c.change.take().map(|c| c.1).unwrap_or_default();
+                c.change = on.then_some((w == "deleted", by));
+            }
+            "revauth" | "revauthdel" => {
+                if let Some(c) = &mut c.change {
+                    c.1 = n.unwrap_or(0).to_string();
+                }
+            }
             "ulnone" => c.underline = "",
             "ul" | "ulw" | "uld" | "uldash" | "uldashd" | "uldashdd" | "uldb" | "ulth" | "ulwave" | "ulhwave" | "ululdbwave" | "ulthd" | "ulthdash" | "ulldash" | "ulthldash" | "ulthdashd" | "ulthdashdd" => {
                 c.underline = if !on {

@@ -349,8 +349,36 @@ fn write_pages(doc: &dyn PagedDocument, pages: &[usize], out: &mut dyn Write) ->
                 }
                 annots.push(b.file.add(object(a)));
             }
+            for ((x, y), c) in doc.comments(p) {
+                let y = (h - y).max(18.0);
+                let mut a = dict([(b"Type", Object::name(b"Annot")), (b"Subtype", Object::name(b"Text")), (b"Rect", rect(&Rect::new(x, y - 18.0, x + 18.0, y))), (b"Contents", text(&c.text)), (b"Name", Object::name(b"Comment")), (b"F", Object::Int(28)), (b"C", array([1.0, 0.85, 0.3].map(Object::Real)))]);
+                if !c.author.is_empty() {
+                    a.set(b"T", text(&c.author));
+                }
+                let digits: String = c.date.chars().take(19).filter(|c| c.is_ascii_digit()).collect();
+                if digits.len() >= 8 {
+                    a.set(b"M", Object::string(format!("D:{digits}").as_bytes()));
+                }
+                annots.push(b.file.add(object(a)));
+            }
             if !annots.is_empty() {
                 d.set(b"Annots", array(annots));
+            }
+            if let Some(m) = doc.motion(p) {
+                let mut t = dict([(b"Type", Object::name(b"Trans")), (b"S", Object::name(m.style.as_bytes())), (b"D", real(m.seconds))]);
+                if let Some(l) = m.lines {
+                    t.set(b"Dm", Object::name(l.as_bytes()));
+                }
+                if let Some(i) = m.inward {
+                    t.set(b"M", Object::name(if i { b"I" } else { b"O" }));
+                }
+                if let Some(a) = m.angle {
+                    t.set(b"Di", Object::Int(a));
+                }
+                d.set(b"Trans", object(t));
+                if let Some(w) = m.wait {
+                    d.set(b"Dur", real(w));
+                }
             }
             b.file.set(number, object(d));
         }
@@ -369,6 +397,14 @@ fn write_pages(doc: &dyn PagedDocument, pages: &[usize], out: &mut dyn Write) ->
     let mut root = dict([(b"Type", Object::name(b"Catalog")), (b"Pages", reference(tree))]);
     if let Some(o) = outline(&mut b.file, doc, &dest) {
         root.set(b"Outlines", o);
+    }
+    let mut named: Vec<(Object, Object)> = doc.places().into_iter().filter_map(|(n, p, y)| Some((text(&n), dest(p, y)?))).collect();
+    named.sort_by(|a, b| a.0.as_string().cmp(&b.0.as_string()));
+    let named: Vec<Object> = named.into_iter().flat_map(|n| [n.0, n.1]).collect();
+    if !named.is_empty() {
+        let limits = array([named[0].clone(), named[named.len() - 2].clone()]);
+        let tree = b.file.add(object(dict([(b"Kids", array([object(dict([(b"Limits", limits), (b"Names", array(named))]))]))])));
+        root.set(b"Names", object(dict([(b"Dests", tree)])));
     }
     let i = doc.info();
     let mut info = dict([(b"Producer", text(concat!("MuCraft ", env!("CARGO_PKG_VERSION"))))]);

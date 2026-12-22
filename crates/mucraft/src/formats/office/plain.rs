@@ -23,7 +23,7 @@ pub fn decode(d: &[u8]) -> String {
 }
 
 pub fn open(d: &[u8], flow: &Flow) -> Result<Box<dyn PagedDocument>> {
-    Ok(Box::new(super::docx::open_made(read(d, flow), "TXT")?))
+    Ok(Box::new(super::docx::open_made(read(d, flow), "TXT", flow)?))
 }
 
 fn read(d: &[u8], flow: &Flow) -> Package {
@@ -40,7 +40,7 @@ fn read(d: &[u8], flow: &Flow) -> Package {
             w.para(&Para { page_break_before: std::mem::take(&mut new_page), ..Para::default() }, &c);
         }
     }
-    let (width, height) = flow.size.unwrap_or((595.3, 841.9));
+    let (width, height) = flow.size.unwrap_or(if flow.letter() { (612.0, 792.0) } else { (595.3, 841.9) });
     // Two centimetres, or less on small paper.
     let usual = width.min(height).min(567.0) / 10.0;
     let paper = Section { width, height, margin: flow.margin.map(|m| m.unwrap_or(usual)), ..Section::default() };

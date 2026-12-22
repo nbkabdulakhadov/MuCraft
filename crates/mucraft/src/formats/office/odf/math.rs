@@ -10,18 +10,18 @@ use super::super::text::{CharStyle, Piece};
 use super::super::word::{escape, Chars, Para, Section, Word};
 use super::Odf;
 use crate::error::Result;
-use crate::formats::PagedDocument;
+use crate::formats::{Flow, PagedDocument};
 use crate::geom::Matrix;
 use std::sync::Arc;
 
 /// A document that is one formula.
-pub fn open(e: El, (title, author): (String, String)) -> Result<Box<dyn PagedDocument>> {
+pub fn open(e: El, (title, author): (String, String), flow: &Flow) -> Result<Box<dyn PagedDocument>> {
     let mut w = Word::new();
     (w.title, w.author) = (title, author);
     let c = Chars::default();
     w.raw(&formula(e));
     w.para(&Para { align: "center", ..Para::default() }, &c);
-    Ok(Box::new(docx::open_made(w.finish(&Section::default()), "MML")?))
+    Ok(Box::new(docx::open_made(w.finish(&Section::default()), "MML", flow)?))
 }
 
 /// The formula of an object, as Office Math; `None` when it is none.
@@ -50,7 +50,7 @@ pub fn alone(xml: &str, size: f32, color: [u8; 3]) -> Option<(OfficeDocument, [f
     let Piece::Object { w, h, depth, draws } = math::object(&res.fonts, &math::read(m.root()), &style, flat) else { return None };
     let all = [w, h + depth, depth];
     let items = vec![Draw::group(Matrix::translate(0.0, all[1]), draws.to_vec())];
-    (w > 0.0 && all[1] > 0.0).then(|| (OfficeDocument::new("MML", vec![Page { size: (w, all[1]), items }], res), all))
+    (w > 0.0 && all[1] > 0.0).then(|| (OfficeDocument::new("MML", vec![Page { size: (w, all[1]), items, ..Default::default() }], res, &Flow::default()), all))
 }
 
 fn formula(e: El) -> String {
@@ -370,6 +370,6 @@ mod tests {
         assert_eq!(t.root().name(), "oMath");
         assert_eq!(t.root().elements().map(|e| e.name()).collect::<Vec<_>>(), ["sSup", "d", "nary", "rad"], "{s}");
         assert!(s.contains("<begChr val=\"(\"/>") && !s.contains("no<"), "{s}");
-        assert_eq!(open(d.root(), Default::default()).unwrap().page_count(), 1);
+        assert_eq!(open(d.root(), Default::default(), &Default::default()).unwrap().page_count(), 1);
     }
 }

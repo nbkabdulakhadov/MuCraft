@@ -253,6 +253,15 @@ impl<'a> El<'a> {
         self.id
     }
 
+    /// Whether its attributes or its text have a word in them.
+    pub fn mentions(&self, word: &str) -> bool {
+        self.elements().any(|e| match e.name() {
+            "instrText" => e.text().contains(word),
+            "fldSimple" => e.attr("instr").is_some_and(|i| i.contains(word)),
+            _ => e.mentions(word),
+        })
+    }
+
     /// The name, without its prefix.
     pub fn name(&self) -> &'a str {
         let n = self.node();

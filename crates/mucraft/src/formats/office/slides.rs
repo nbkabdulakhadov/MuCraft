@@ -11,6 +11,7 @@ use super::package::{Package, Rels};
 use super::text::{Align, Spot};
 use crate::codec::par_map;
 use crate::error::{Error, Result};
+use crate::formats::{Comment, Flow, Motion};
 use crate::geom::{Matrix, Rect};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -52,9 +53,11 @@ struct Slide<'a> {
     colors: Colors<'a>,
     layout: Option<&'a Sheet>,
     master: Option<&'a Sheet>,
+    /// The slide itself, for its place on the page with its notes.
+    image: Option<(&'a Arc<Vec<Draw>>, (f32, f32))>,
 }
 
-pub fn open(package: Package, main: &str, kind: &'static str) -> Result<OfficeDocument> {
+pub fn open(package: Package, main: &str, kind: &'static str, asked: &Flow) -> Result<OfficeDocument> {
     let dom = package.xml(main).ok_or_else(|| Error::Syntax("no presentation part".into()))?;
     let rels = package.rels(main);
     let root = dom.root();
@@ -68,42 +71,150 @@ pub fn open(package: Package, main: &str, kind: &'static str) -> Result<OfficeDo
     let slides: Vec<Option<Sheet>> = par_map(&parts, |p| Sheet::load(&package, p));
     let mut layouts: HashMap<Arc<str>, Option<Sheet>> = HashMap::new();
     let mut masters: HashMap<Arc<str>, Option<Master>> = HashMap::new();
+    let master_of = |m: &Arc<str>| {
+        let sheet = Sheet::load(&package, m)?;
+        let theme = Theme::parse(sheet.rels.of_kind("theme").and_then(|t| package.part(t)));
+        let map = sheet.dom.root().child("clrMap").map(super::docx::color_map).unwrap_or_default();
+        Some(Master { sheet, theme, map })
+    };
     for s in slides.iter().flatten() {
         let Some(l) = s.rels.of_kind("slideLayout") else { continue };
         let layout = layouts.entry(l.clone()).or_insert_with(|| Sheet::load(&package, l));
         let Some(m) = layout.as_ref().and_then(|l| l.rels.of_kind("slideMaster")) else { continue };
-        masters.entry(m.clone()).or_insert_with(|| {
-            let sheet = Sheet::load(&package, m)?;
-            let theme = Theme::parse(sheet.rels.of_kind("theme").and_then(|t| package.part(t)));
-            let map = sheet.dom.root().child("clrMap").map(super::docx::color_map).unwrap_or_default();
-            Some(Master { sheet, theme, map })
-        });
+        masters.entry(m.clone()).or_insert_with(|| master_of(m));
     }
     let no_theme = Theme::parse(None);
     let deck = Deck { package: &package, fonts: &fonts, default_text: root.child("defaultTextStyle"), table_styles: table_styles.as_ref() };
-    let shown: Vec<(usize, &Sheet)> = slides.iter().enumerate().filter_map(|(i, s)| Some((i + 1, s.as_ref()?))).filter(|s| s.1.dom.root().flag("show") != Some(false)).collect();
-    let pages = par_map(&shown, |(number, s)| {
+    let shown: Vec<(usize, &Sheet)> = slides.iter().enumerate().filter_map(|(i, s)| Some((i + 1, s.as_ref()?))).filter(|s| asked.hidden_slides || s.1.dom.root().flag("show") != Some(false)).collect();
+    // Pages for notes: their size, their master and what they are without
+    // notes of their own.
+    let notes_size = root.child("notesSz").map(|s| (emu(s, "cx"), emu(s, "cy"))).filter(|s| s.0 >= 10.0 && s.1 >= 10.0).unwrap_or((540.0, 720.0));
+    let notes_master = rels.of_kind("notesMaster").filter(|_| asked.notes).and_then(&master_of);
+    let bare = Sheet { dom: Dom::parse(notes_page(notes_size, size, "").into_bytes()), rels: Rels::default() };
+    let mut people: HashMap<String, String> = HashMap::new();
+    for d in ["commentAuthors", "authors"].iter().filter(|_| asked.comments).filter_map(|k| package.xml(rels.of_kind(k)?)) {
+        people.extend(d.root().elements().filter_map(|a| Some((a.attr("id")?.to_string(), a.attr_text("name")?.into_owned()))));
+    }
+    let made = par_map(&shown, |(number, s)| {
         let layout = s.rels.of_kind("slideLayout").and_then(|l| layouts.get(l)).and_then(|l| l.as_ref());
         let master = layout.and_then(|l| l.rels.of_kind("slideMaster")).and_then(|m| masters.get(m)).and_then(|m| m.as_ref());
         // A slide or its layout may map the colours anew.
         let other = [Some(*s), layout].into_iter().flatten().find_map(|s| s.dom.root().at(&["clrMapOvr", "overrideClrMapping"])).map(super::docx::color_map);
         let colors = Colors { theme: master.map_or(&no_theme, |m| &m.theme), map: other.as_ref().or(master.map(|m| &m.map)), placeholder: None };
-        let slide = Slide { deck: &deck, number: *number, colors, layout, master: master.map(|m| &m.sheet) };
+        let slide = Slide { deck: &deck, number: *number, colors, layout, master: master.map(|m| &m.sheet), image: None };
         // Other formats have pages of several sizes.
         let size = size_in(s.dom.root()).unwrap_or(size);
         // Links lead to slides by the names of their parts.
-        let mut items = vec![Draw::Spot { y: 0.0, spot: Spot::Name(parts[*number - 1].clone()) }];
-        items.extend(slide.title(s).map(|t| Draw::Spot { y: 0.0, spot: Spot::Heading(1, t) }));
-        items.extend(slide.draw(s, size));
-        Page { size, items }
+        let mut spots = vec![Draw::Spot { y: 0.0, spot: Spot::Name(parts[*number - 1].clone()) }];
+        spots.extend(slide.title(s).map(|t| Draw::Spot { y: 0.0, spot: Spot::Heading(1, t) }));
+        let drawn = Arc::new(slide.draw(s, size));
+        let notes = asked.notes.then(|| {
+            let own = s.rels.of_kind("notesSlide").and_then(|p| Sheet::load(&package, p));
+            let colors = Colors { theme: notes_master.as_ref().map_or(colors.theme, |m| &m.theme), map: notes_master.as_ref().map(|m| &m.map).or(colors.map), placeholder: None };
+            let page = Slide { deck: &deck, number: *number, colors, layout: notes_master.as_ref().map(|m| &m.sheet), master: None, image: Some((&drawn, size)) };
+            let mut items = if asked.only_notes { spots.clone() } else { Vec::new() };
+            items.extend(page.draw(own.as_ref().unwrap_or(&bare), notes_size));
+            Page { size: notes_size, items, ..Default::default() }
+        });
+        if asked.only_notes && notes.is_some() {
+            return (None, notes);
+        }
+        spots.push(Draw::at(&drawn, 0.0, 0.0));
+        if asked.comments {
+            spots.extend(notes_on(s, &package, &people));
+        }
+        // On other paper as large as there is room for it.
+        let paper = asked.paper(size);
+        if paper != size {
+            let k = (paper.0 / size.0).min(paper.1 / size.1);
+            let m = Matrix::new(k, 0.0, 0.0, k, (paper.0 - size.0 * k) / 2.0, (paper.1 - size.1 * k) / 2.0);
+            spots = vec![Draw::Group { m, clip: Some(Rect::new(0.0, 0.0, size.0, size.1)), items: Arc::new(spots) }];
+        }
+        (Some(Page { size: paper, items: spots, motion: motion(s.dom.root()).filter(|_| asked.motion), ..Default::default() }), notes)
     });
+    let (own, notes): (Vec<_>, Vec<_>) = made.into_iter().unzip();
+    let pages: Vec<Page> = own.into_iter().chain(notes).flatten().collect();
     drop(shown);
     drop(deck);
-    drop((layouts, masters, slides, dom, table_styles));
+    drop((layouts, masters, notes_master, bare, slides, dom, table_styles));
     if pages.is_empty() {
         return Err(Error::Syntax("presentation without slides".into()));
     }
-    Ok(OfficeDocument::new(kind, pages, Resources::new(package, fonts)))
+    Ok(OfficeDocument::new(kind, pages, Resources::new(package, fonts), asked))
+}
+
+/// The comments on a slide.
+fn notes_on(s: &Sheet, package: &Package, people: &HashMap<String, String>) -> Vec<Draw> {
+    let Some(d) = s.rels.of_kind("comments").and_then(|p| package.xml(p)) else { return Vec::new() };
+    let mut out = Vec::new();
+    for c in d.root().elements().filter(|c| c.name() == "cm") {
+        let says = |e: El| Comment {
+            author: e.attr("authorId").and_then(|i| people.get(i)).cloned().unwrap_or_default(),
+            date: e.attr("dt").or(e.attr("created")).unwrap_or("").into(),
+            text: e.child("txBody").map(super::extras::words).or_else(|| e.child("text").map(|t| t.text())).unwrap_or_default(),
+        };
+        // Those of today say where on the slide only at times; they stand
+        // below each other then.
+        let at = c.child("pos").map_or((8.0, 8.0 + 24.0 * out.len() as f32), |p| {
+            let k = if c.attr("created").is_some() { drawing::EMU } else { 0.125 };
+            (p.num::<f32>("x").unwrap_or(0.0) * k, p.num::<f32>("y").unwrap_or(0.0) * k)
+        });
+        let answers = c.child("replyLst").into_iter().flat_map(|l| l.elements());
+        out.extend(std::iter::once(c).chain(answers).map(|e| Draw::Note { x: at.0, y: at.1, note: Arc::new(says(e)) }));
+    }
+    out
+}
+
+/// A page of notes: the slide in the upper half, and paragraphs of text (as
+/// they are in a shape) below.
+pub fn notes_page((w, h): (f32, f32), slide: (f32, f32), text: &str) -> String {
+    let k = (w * 0.8 / slide.0).min(h * 0.42 / slide.1);
+    let (iw, ih) = (slide.0 * k, slide.1 * k);
+    let place = |x: f32, y: f32, w: f32, h: f32| {
+        let [x, y, w, h] = [x, y, w, h].map(super::word::emu);
+        format!("<spPr><xfrm><off x=\"{x}\" y=\"{y}\"/><ext cx=\"{w}\" cy=\"{h}\"/></xfrm></spPr>")
+    };
+    let mut s = format!("<notes><cSld><spTree><sp><nvSpPr><nvPr><ph type=\"sldImg\"/></nvPr></nvSpPr>{}</sp>", place((w - iw) / 2.0, h * 0.07, iw, ih));
+    if !text.is_empty() {
+        s += &format!("<sp><nvSpPr><nvPr/></nvSpPr>{}<txBody><bodyPr wrap=\"square\"/>{text}</txBody></sp>", place(w * 0.1, h * 0.53, w * 0.8, h * 0.4));
+    }
+    s + "</spTree></cSld></notes>"
+}
+
+/// The transition to a slide.
+fn motion(root: El) -> Option<Motion> {
+    let t = root.content().into_iter().find(|e| e.name() == "transition")?;
+    let wait = t.num::<f32>("advTm").map(|v| (v / 1000.0).clamp(0.0, 86_400.0));
+    let seconds = t.num::<f32>("dur").map(|v| (v / 1000.0).clamp(0.0, 60.0)).unwrap_or(match t.attr("spd") {
+        Some("slow") => 1.0,
+        Some("med") => 0.75,
+        _ => 0.5,
+    });
+    let mut m = Motion { style: "R", seconds, wait, ..Motion::default() };
+    let Some(e) = t.elements().find(|e| !matches!(e.name(), "sndAc" | "extLst")) else { return wait.map(|_| m) };
+    let dir = e.attr("dir").unwrap_or("l");
+    let upright = dir.starts_with(['u', 'd']);
+    // Only wiping goes in all directions.
+    let along = if upright { 270 } else { 0 };
+    let lines = if dir == "vert" { "V" } else { "H" };
+    match e.name() {
+        "wipe" | "strips" | "wheelReverse" => (m.style, m.angle) = ("Wipe", Some(match dir.as_bytes()[0] {
+            b'r' => 0,
+            b'u' => 90,
+            b'd' => 270,
+            _ => 180,
+        })),
+        "push" | "pan" | "gallery" | "conveyor" => (m.style, m.angle) = ("Push", Some(along)),
+        "cover" => (m.style, m.angle) = ("Cover", Some(along)),
+        "pull" | "reveal" => (m.style, m.angle) = ("Uncover", Some(along)),
+        "split" | "doors" | "window" => (m.style, m.lines, m.inward) = ("Split", Some(if e.attr("orient") == Some("vert") { "V" } else { "H" }), Some(e.attr("dir") == Some("in"))),
+        "blinds" | "comb" | "randomBar" => (m.style, m.lines) = ("Blinds", Some(lines)),
+        "checker" | "dissolve" | "newsflash" => m.style = "Dissolve",
+        "circle" | "diamond" | "plus" | "wedge" | "wheel" | "zoom" | "warp" => (m.style, m.inward) = ("Box", Some(e.attr("dir") == Some("in"))),
+        "cut" | "random" => {}
+        _ => m.style = "Fade",
+    }
+    Some(m)
 }
 
 /// What a placeholder is: its kind and number.
@@ -211,6 +322,7 @@ impl<'a> Slide<'a> {
             }
             match e.name() {
                 "sp" | "cxnSp" => self.shape(e, rels, out),
+                "madeNote" => out.push(super::extras::note_of(e)),
                 "pic" => {
                     let Some(sp) = e.child("spPr") else { continue };
                     if let Some(x) = self.place(e) {
@@ -256,6 +368,18 @@ impl<'a> Slide<'a> {
     fn shape(&self, e: El<'a>, rels: &'a Rels, out: &mut Vec<Draw>) {
         let line = self.line_of(e);
         let Some(x) = line.iter().find_map(|s| s.at(&["spPr", "xfrm"])).map(Xfrm::parse) else { return };
+        if let Some(f) = e.child("formField") {
+            return out.push(super::extras::Control::draw(f, &x));
+        }
+        if let Some((slide, size)) = self.image.filter(|_| holder(e).is_some_and(|h| h.kind == "sldImg")) {
+            let k = (x.w / size.0).min(x.h / size.1);
+            let m = Matrix::new(k, 0.0, 0.0, k, x.x + (x.w - size.0 * k) / 2.0, x.y + (x.h - size.1 * k) / 2.0);
+            let area = Rect::new(0.0, 0.0, size.0, size.1);
+            let r = m.transform_rect(&area);
+            out.push(Draw::Rect { r: Rect::new(r.x0 - 0.4, r.y0 - 0.4, r.x1 + 0.4, r.y1 + 0.4), color: [0; 3], alpha: 1.0 });
+            out.push(Draw::Group { m, clip: Some(area), items: Arc::new(vec![Draw::Rect { r: area, color: [255; 3], alpha: 1.0 }, Draw::at(slide, 0.0, 0.0)]) });
+            return;
+        }
         let c = self.context(rels);
         let style = ShapeStyle::parse(e.child("style"), &self.colors, rels);
         let props = || line.iter().filter_map(|s| s.child("spPr"));
@@ -293,6 +417,7 @@ impl<'a> Slide<'a> {
                 _ => "otherStyle",
             })
         }));
+        styles.extend(self.layout.filter(|_| self.image.is_some()).and_then(|l| l.dom.root().child("notesStyle")));
         styles.extend(line[1..].iter().rev().filter_map(|s| s.at(&["txBody", "lstStyle"])));
         let formats: Vec<El<'a>> = line.iter().filter_map(|s| s.at(&["txBody", "bodyPr"])).collect();
         let mut d = Defaults::new(&self.colors);

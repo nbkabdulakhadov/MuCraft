@@ -157,6 +157,7 @@ fn parse_args(v: &[String]) -> Args {
         usage();
     }
     // One side alone: a sheet of the A series.
+    a.flow.password = a.password.clone().unwrap_or_default();
     a.flow.size = match paper {
         (None, None) => None,
         (w, h) => Some((w.unwrap_or_else(|| h.unwrap_or(0.0) / 2f32.sqrt()), h.unwrap_or_else(|| w.unwrap_or(0.0) * 2f32.sqrt()))),

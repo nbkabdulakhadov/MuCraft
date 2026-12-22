@@ -1,6 +1,8 @@
 //! Number formats as spreadsheets write them (`#,##0.00;[Red]-0`, dates,
 //! fractions, …), ECMA-376 part 1, 18.8.30.
 
+use super::locale::Locale;
+
 /// A formatted value: the text, a colour the format asks for, and where a
 /// `*` wants the cell filled (position in the text and the character).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -34,6 +36,8 @@ enum Tok {
 }
 
 struct Section {
+    /// It is in a language of its own.
+    own: bool,
     toks: Vec<Tok>,
     color: Option<[u8; 3]>,
     cond: Option<(char, f64)>,
@@ -55,7 +59,7 @@ fn color_name(n: &str) -> Option<[u8; 3]> {
 
 fn parse_section(s: &str) -> Section {
     let c: Vec<char> = s.chars().collect();
-    let mut out = Section { toks: Vec::new(), color: None, cond: None };
+    let mut out = Section { own: false, toks: Vec::new(), color: None, cond: None };
     let mut i = 0;
     let lit = |t: &mut Vec<Tok>, s: &str| match t.last_mut() {
         Some(Tok::Lit(l)) => l.push_str(s),
@@ -108,7 +112,9 @@ fn parse_section(s: &str) -> Section {
                     out.cond = rest.trim().parse().ok().map(|v| (k, v));
                 } else if let Some(r) = body.strip_prefix('$') {
                     // A currency sign, then the language.
-                    lit(&mut out.toks, r.split('-').next().unwrap_or(""));
+                    let mut r = r.split('-');
+                    lit(&mut out.toks, r.next().unwrap_or(""));
+                    out.own |= r.next().is_some();
                 } else if !low.is_empty() && (low.chars().all(|x| x == 'h') || low.chars().all(|x| x == 'm') || low.chars().all(|x| x == 's')) {
                     out.toks.push(Tok::Elapsed(low.chars().next().unwrap(), low.len()));
                 }
@@ -292,8 +298,21 @@ pub fn general_in(v: f64, room: usize) -> Option<String> {
 
 /// Shows a number by a format code. `base1904`: how dates count.
 pub fn format(code: &str, v: f64, base1904: bool) -> Shown {
+    format_in(code, v, base1904, None)
+}
+
+/// A number as [`general`] shows it, with the sign for decimals of a place.
+pub fn local(t: String, place: Option<&Locale>) -> String {
+    match place {
+        Some(l) if l.point != '.' => t.replace('.', &l.point.to_string()),
+        _ => t,
+    }
+}
+
+/// The same by the habits of a place.
+pub fn format_in(code: &str, v: f64, base1904: bool, place: Option<&Locale>) -> Shown {
     if code.is_empty() || code.eq_ignore_ascii_case("general") {
-        return Shown { text: general(v), ..Shown::default() };
+        return Shown { text: local(general(v), place), ..Shown::default() };
     }
     let secs = sections(code);
     let test = |c: (char, f64)| match c.0 {
@@ -315,7 +334,7 @@ pub fn format(code: &str, v: f64, base1904: bool) -> Shown {
         pick = 2;
     }
     let s = &secs[pick];
-    let mut out = number(s, v.abs(), v, base1904);
+    let mut out = number(s, v.abs(), v, base1904, place.filter(|_| !s.own));
     if minus && !s.toks.iter().any(|t| matches!(t, Tok::Date(..) | Tok::Elapsed(..))) && out.text.chars().any(|c| matches!(c, '1'..='9') || c == '#') {
         out.text.insert(0, '-');
         if let Some(f) = &mut out.fill {
@@ -348,9 +367,10 @@ pub fn is_date(code: &str) -> bool {
     sections(code).first().is_some_and(|s| s.toks.iter().any(|t| matches!(t, Tok::Date(..) | Tok::Elapsed(..))))
 }
 
-fn number(s: &Section, a: f64, signed: f64, base1904: bool) -> Shown {
+fn number(s: &Section, a: f64, signed: f64, base1904: bool, place: Option<&Locale>) -> Shown {
+    let (dot, comma) = place.map_or(('.', ','), |l| (l.point, l.group));
     if s.toks.iter().any(|t| matches!(t, Tok::Date(..) | Tok::Elapsed(..) | Tok::AmPm(_))) {
-        return Shown { text: date(s, signed, base1904), ..Shown::default() };
+        return Shown { text: date(s, signed, base1904, place), ..Shown::default() };
     }
     let mut out = Shown::default();
     let digits = s.toks.iter().filter(|t| matches!(t, Tok::Digit(_))).count();
@@ -358,11 +378,11 @@ fn number(s: &Section, a: f64, signed: f64, base1904: bool) -> Shown {
         for t in &s.toks {
             match t {
                 Tok::Lit(l) => out.text.push_str(l),
-                Tok::General | Tok::Text => out.text.push_str(&general(a)),
+                Tok::General | Tok::Text => out.text.push_str(&local(general(a), place)),
                 Tok::Percent => out.text.push('%'),
                 Tok::Fill(c) => out.fill = Some((out.text.len(), *c)),
-                Tok::Comma => out.text.push(','),
-                Tok::Point => out.text.push('.'),
+                Tok::Comma => out.text.push(comma),
+                Tok::Point => out.text.push(dot),
                 Tok::Slash => out.text.push('/'),
                 _ => {}
             }
@@ -431,7 +451,7 @@ fn number(s: &Section, a: f64, signed: f64, base1904: bool) -> Shown {
             let mut t = String::new();
             for c in d.chars().rev() {
                 if count > 0 && count % 3 == 0 && c != ' ' {
-                    t.push(',');
+                    t.push(comma);
                 }
                 t.push(c);
                 count += 1;
@@ -469,7 +489,7 @@ fn number(s: &Section, a: f64, signed: f64, base1904: bool) -> Shown {
             }
             Tok::Point => {
                 if !after {
-                    out.text.push('.');
+                    out.text.push(dot);
                 }
                 after = true;
             }
@@ -560,7 +580,7 @@ pub fn civil(days: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + (m <= 2) as i64, m, d)
 }
 
-fn date(s: &Section, v: f64, base1904: bool) -> String {
+fn date(s: &Section, v: f64, base1904: bool, place: Option<&Locale>) -> String {
     const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
     if !(0.0..2_958_466.0).contains(&v) {
@@ -584,6 +604,11 @@ fn date(s: &Section, v: f64, base1904: bool) -> String {
     let half = s.toks.iter().any(|t| matches!(t, Tok::AmPm(_)));
     let mut o = String::new();
     for t in &s.toks {
+        if let (Some(l), Tok::Date(k @ ('m' | 'd'), n @ 3..)) = (place, t) {
+            let name = l.name(if *k == 'm' { m as usize } else { 13 + week }, *n == 3);
+            o.extend(name.chars().take(if *k == 'm' && *n == 5 { 1 } else { usize::MAX }));
+            continue;
+        }
         match t {
             Tok::Date('y', n) => o.push_str(&if *n <= 2 { format!("{:02}", y % 100) } else { format!("{y:04}") }),
             Tok::Date('m', n) => match n {

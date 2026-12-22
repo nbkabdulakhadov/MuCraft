@@ -41,6 +41,8 @@ pub const OPS: &[Op] = &[
             opt("options", Kind::List, "of combo and list what can be chosen; of radio [{\"value\": \"A\", \"x\": 10, \"y\": 20}, …]"),
             SIZE,
             ALIGN,
+            opt("editable", Kind::Flag, "of combo: something else can be written, too"),
+            opt("tooltip", Kind::Text, "what viewers say about it"),
             opt("multiline", Kind::Flag, "text on several lines"),
             opt("maxLength", Kind::Integer, "of text"),
             opt("required", Kind::Flag, "it has to be filled"),
@@ -252,6 +254,10 @@ fn add_field(t: &Task) -> Res<Vec<File>> {
         d.set(b"Subtype", Object::name(b"Widget"));
         d.set(b"T", pdf_text(&name));
         d.set(b"F", Object::Int(4));
+        let hint = o.text("tooltip").map(pdf_text);
+        if let Some(h) = &hint {
+            d.set(b"TU", h.clone());
+        }
         let mut mk = Dict::new();
         if border {
             mk.set(b"BC", numbers(&[0.5]));
@@ -281,7 +287,7 @@ fn add_field(t: &Task) -> Res<Vec<File>> {
                         return o.fail("\"options\" are needed");
                     }
                     d.set(b"Opt", Object::from(options));
-                    flags |= if kind == "combo" { COMBO } else { 0 };
+                    flags |= if kind == "combo" { COMBO | (o.flag("editable", false) as i64) << 18 } else { 0 };
                 }
                 if !value.is_empty() {
                     d.set(b"V", pdf_text(&value));
@@ -322,6 +328,9 @@ fn add_field(t: &Task) -> Res<Vec<File>> {
                 let mut parent = Dict::new();
                 parent.set(b"FT", Object::name(b"Btn"));
                 parent.set(b"T", pdf_text(&name));
+                if let Some(h) = &hint {
+                    parent.set(b"TU", h.clone());
+                }
                 parent.set(b"V", state(&on));
                 parent.set(b"DV", state(&on));
                 if kind == "radio" {

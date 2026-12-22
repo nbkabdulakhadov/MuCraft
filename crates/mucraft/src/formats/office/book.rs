@@ -3,6 +3,7 @@
 
 use super::package::Package;
 use super::word::{emu, escape, hex};
+use crate::formats::Comment;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
@@ -172,6 +173,8 @@ pub struct Sheet {
     /// A chart that fills the sheet.
     pub chart_only: bool,
     pub zeros: bool,
+    /// Comments on cells, by row and column.
+    pub comments: Vec<((u32, u32), Comment)>,
     /// Conditional formats, as SpreadsheetML has them.
     pub conditional: String,
 }
@@ -317,6 +320,21 @@ impl Book {
             }
             if let Some(d) = &s.drawing_part {
                 let _ = write!(links, "<Relationship Id=\"dr\" Type=\"/drawing\" Target=\"/{d}\"/>");
+            }
+            if !s.comments.is_empty() {
+                let (mut by, mut x) = (String::new(), String::new());
+                for (k, ((r, c), n)) in s.comments.iter().enumerate() {
+                    by.push_str("<author>");
+                    escape(&mut by, &n.author);
+                    by.push_str("</author>");
+                    let _ = write!(x, "<comment ref=\"{}{}\" authorId=\"{k}\" date=\"", column(*c), r + 1);
+                    escape(&mut x, &n.date);
+                    x.push_str("\"><text><t>");
+                    escape(&mut x, &n.text);
+                    x.push_str("</t></text></comment>");
+                }
+                p.put(&format!("xl/comments{i}.xml"), format!("<comments><authors>{by}</authors><commentList>{x}</commentList></comments>").into_bytes());
+                let _ = write!(links, "<Relationship Id=\"notes\" Type=\"/comments\" Target=\"/xl/comments{i}.xml\"/>");
             }
             p.put(&format!("xl/worksheets/_rels/s{i}.xml.rels"), format!("<Relationships>{links}</Relationships>").into_bytes());
         }

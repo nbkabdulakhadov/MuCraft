@@ -123,7 +123,7 @@ Tayyor: `qpdf --check` barcha natijalardan o'tadi, shifrlangan fayl qpdf va pdf.
 - ☑ Tizim route'lari: `/`, `/health`, `/version`, `/debug`, `/metrics`, `/openapi.yaml`
 - ☑ Pipe runner: 28 stage, tartib qoidalari, `dropSignatures`, bitta PDF yoki ZIP javob
 - ☑ `/forms/pdf/{op}`, `info`, `metadata`, `bookmarks`, `attachments`, `form`
-- ☐ `/forms/libreoffice/convert`: sahifa, kontent, rasm, watermark va viewer maydonlari
+- ☑ `/forms/libreoffice/convert`: sahifa, kontent, rasm, watermark va viewer maydonlari
 - ☑ HTML va Markdown route'lari: sahifa maydonlari, header/footer, `{{ toHTML }}`, screenshot (PNG, JPEG, WebP)
 - ☑ `Gotenberg-Trace`, log formatlari
 

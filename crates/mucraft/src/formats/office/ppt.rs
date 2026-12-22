@@ -338,6 +338,54 @@ struct Reader<'a> {
     ruler: &'a [u8],
 }
 
+/// The text of a page with notes, as paragraphs of a shape.
+fn notes(d: &[u8], depth: u32) -> String {
+    let mut out = String::new();
+    let mut kind = 0;
+    for r in records(d) {
+        match r.kind {
+            0x0F9F => kind = u32_at(r.body, 0),
+            0x0FA0 | 0x0FA8 if kind == 2 => {
+                let chars: Vec<u16> = if r.kind == 0x0FA0 { r.body.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect() } else { r.body.iter().map(|b| *b as u16).collect() };
+                for p in String::from_utf16_lossy(&chars).split(['\r', '\u{B}']) {
+                    out.push_str("<p><r><rPr sz=\"1200\"/><t>");
+                    super::word::escape(&mut out, p);
+                    out.push_str("</t></r></p>");
+                }
+            }
+            // What is made of other records.
+            0x040C | 0xF000..=0xF00D if depth < 30 => out += &notes(r.body, depth + 1),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The transition to a slide in the words of presentations of today.
+fn motion(d: &[u8]) -> String {
+    let (dir, kind, flags) = (d.get(8).copied().unwrap_or(0), d.get(9).copied().unwrap_or(0), u16_at(d, 10));
+    let side = ["l", "u", "r", "d"][dir as usize % 4];
+    let lines = if dir == 0 { "vert" } else { "horz" };
+    let e = match kind {
+        2 | 8 | 21 => format!("<blinds dir=\"{lines}\"/>"),
+        3 | 5 | 22 => "<dissolve/>".into(),
+        4 => format!("<cover dir=\"{side}\"/>"),
+        6 | 23 => "<fade/>".into(),
+        7 => format!("<pull dir=\"{side}\"/>"),
+        9 | 10 => format!("<wipe dir=\"{side}\"/>"),
+        11 | 17 | 18 | 19 | 26 | 27 => format!("<zoom dir=\"{}\"/>", if dir == 1 { "in" } else { "out" }),
+        13 => format!("<split orient=\"{}\" dir=\"{}\"/>", if dir < 2 { "horz" } else { "vert" }, if dir % 2 == 1 { "in" } else { "out" }),
+        20 => format!("<push dir=\"{side}\"/>"),
+        _ => String::new(),
+    };
+    let wait = if flags & 0x400 != 0 { format!(" advTm=\"{}\"", i32_at(d, 0).max(0)) } else { String::new() };
+    if e.is_empty() && wait.is_empty() {
+        return String::new();
+    }
+    let speed = ["slow", "med", "fast"][d.get(12).map_or(2, |s| (*s as usize).min(2))];
+    format!("<transition spd=\"{speed}\"{wait}>{e}</transition>")
+}
+
 /// What a page shows around its shapes.
 struct Page<'r, 'a> {
     scheme: [[u8; 3]; 8],
@@ -354,13 +402,10 @@ struct Page<'r, 'a> {
     place: (usize, usize),
 }
 
-pub fn read(c: &Cfb) -> Result<Package> {
+pub fn read(c: &Cfb, hidden_too: bool, key: &str) -> Result<Package> {
     let user = c.stream("Current User").unwrap_or_default();
-    if u32_at(&user, 12) == 0xF3D1_C4DF {
-        return Err(Error::Unsupported("this presentation is encrypted".into()));
-    }
     let d = c.stream("PowerPoint Document").ok_or_else(|| Error::Syntax("no presentation in the file".into()))?;
-    let delay = c.stream("Pictures").unwrap_or_default();
+    let mut delay = c.stream("Pictures").unwrap_or_default();
     let at = |p: usize| records(d.get(p..).unwrap_or(&[])).next();
     // Where the objects are: the latest edit counts.
     let mut place: HashMap<u32, usize> = HashMap::new();
@@ -375,11 +420,12 @@ pub fn read(c: &Cfb) -> Result<Package> {
         }
         edit = last;
     }
-    let mut main = 0;
+    let (mut main, mut lock) = (0, None);
     for _ in 0..10_000 {
         let Some(e) = at(edit).filter(|r| r.kind == 0x0FF5) else { break };
         if main == 0 {
             main = u32_at(e.body, 16);
+            lock = Some(u32_at(e.body, 28)).filter(|_| e.body.len() >= 32 && u32_at(&user, 12) == 0xF3D1_C4DF);
         }
         if let Some(t) = at(u32_at(e.body, 12) as usize).filter(|r| r.kind == 0x1772) {
             let mut p = 0;
@@ -415,6 +461,26 @@ pub fn read(c: &Cfb) -> Result<Package> {
             }
         }
     }
+    let d = match lock {
+        Some(id) => {
+            let info = place.get(&id).and_then(|p| at(*p)).filter(|r| r.kind == 0x2F14).map_or(&[][..], |r| r.body);
+            let s = super::locked::Stream::new(info, key)?;
+            let mut open = d.clone();
+            for (n, p) in place.iter().filter(|p| *p.0 != id) {
+                // Every object has a key of its own; its size is within.
+                let mut c = s.block(*n);
+                let Some(head) = open.get_mut(*p..*p + 8) else { continue };
+                c.apply(head);
+                let end = (*p + 8).saturating_add(u32_at(head, 4) as usize).min(open.len());
+                c.apply(&mut open[*p + 8..end]);
+            }
+            // Pictures are protected piece by piece.
+            delay.clear();
+            open
+        }
+        None => d,
+    };
+    let at = |p: usize| records(d.get(p..).unwrap_or(&[])).next();
     let object = |id: u32| place.get(&id).and_then(|p| at(*p));
     let doc = object(main).filter(|r| r.kind == 0x03E8).or_else(|| records(&d).find(|r| r.kind == 0x03E8)).ok_or_else(|| Error::Syntax("no presentation in the file".into()))?;
     let atom = doc.child(0x03E9).map_or(&[][..], |r| r.body);
@@ -488,8 +554,10 @@ pub fn read(c: &Cfb) -> Result<Package> {
     }
     let read: Vec<(u32, Sheet, Vec<Text>)> = slides.into_iter().filter_map(|(p, id, t)| Some((id, Sheet::read(&object(p).filter(|o| o.kind == 0x03EE)?), t))).collect();
     let hidden = |s: &Sheet| s.rec.iter().any(|r| r.kind == 0x03F9 && u16_at(r.body, 10) & 4 != 0);
-    let all = read.iter().all(|s| hidden(&s.1));
+    let all = hidden_too || read.iter().all(|s| hidden(&s.1));
     let shown: Vec<&(u32, Sheet, Vec<Text>)> = read.iter().filter(|s| all || !hidden(&s.1)).collect();
+    // Pages with notes, by their numbers.
+    let noted: HashMap<u32, u32> = records(doc.body).filter(|r| r.kind == 0x0FF0 && r.instance == 2).flat_map(|l| records(l.body)).filter(|r| r.kind == 0x03F3).map(|r| (u32_at(r.body, 12), u32_at(r.body, 0))).collect();
     // Links by their numbers.
     for l in doc.child(0x0409).into_iter().flat_map(|l| records(l.body)).filter(|r| r.kind == 0x0FD7) {
         let Some(id) = l.child(0x0FD3).map(|a| u32_at(a.body, 0)) else { continue };
@@ -514,6 +582,12 @@ pub fn read(c: &Cfb) -> Result<Package> {
     for (i, (id, s, t)) in shown.iter().enumerate() {
         let foot = s.rec.iter().find(|r| r.kind == 0x0FD9).copied().or(common);
         let skip = atom.get(37) == Some(&1) && u32_at(s.atom, 0) == 0;
+        if let Some(o) = noted.get(&u32_at(s.atom, 16)).and_then(|p| object(*p)).filter(|_| u32_at(s.atom, 16) != 0) {
+            r.deck.borrow_mut().notes = notes(o.body, 0);
+        }
+        if let Some(m) = s.rec.iter().find(|r| r.kind == 0x03F9) {
+            r.deck.borrow_mut().motion = motion(m.body);
+        }
         r.slide(s, t, *id, i, shown.len(), start + read.iter().position(|x| x.0 == *id).unwrap_or(i) as i32, foot.filter(|_| !skip));
     }
     let deck = r.deck.into_inner();
@@ -1039,13 +1113,13 @@ mod tests {
         let edit = d.len() as u32;
         d.extend(rec(0x0FF5, 0, &words(&[0, 0, 0, directory, 1, 3, 0])));
         let file = cfb::make(&[("Current User", &words(&[0, 0, 0, 0xE391_C05F, edit])), ("PowerPoint Document", &d)]);
-        let doc = open_old(&file, "ppt").unwrap().unwrap();
+        let doc = open_old(&file, "ppt", &Default::default()).unwrap().unwrap();
         assert_eq!((doc.format(), doc.page_count(), doc.page_size(0)), ("PPT", 1, (720.0, 540.0)));
         let words: Vec<String> = doc.page_text(0).lines().flat_map(|l| l.split_whitespace().map(|s| s.to_string()).collect::<Vec<_>>()).collect();
         assert_eq!(words, ["7", "Acme", "Hello", "there"]);
         assert_eq!(doc.headings()[0].title, "Hello there");
         // Without its directory the parts are taken as they come.
         let file = cfb::make(&[("PowerPoint Document", &d[..directory as usize])]);
-        assert_eq!(open_old(&file, "ppt").unwrap().unwrap().page_count(), 1);
+        assert_eq!(open_old(&file, "ppt", &Default::default()).unwrap().unwrap().page_count(), 1);
     }
 }

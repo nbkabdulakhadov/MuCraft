@@ -4,12 +4,14 @@ use super::dom::{Dom, El};
 use super::draw::{Draw, Fill, OfficeDocument, Page, Pen, Resources};
 use super::drawing::{self, emu, Colors, Geometry, ShapeStyle, Theme, Xfrm, EMU};
 use super::flow::{self, Anchor, Block, Break, Cell, Flow, Para, Place, Rel, Row, Rules, Section, SectionStart, Table, Wrap};
+use super::extras::{self, Control};
 use super::fonts::{Fonts, Hint};
 use super::package::{Package, Rels};
 use super::props::{border, measure, number, twips, Border, Counters, Lists, ParaProps, RunProps, Styles, VertAlign, TWIP};
 use super::text::{Caps, CharStyle, LineStyle, Piece, Shaped, Spot};
 use crate::codec::par_map;
 use crate::error::{Error, Result};
+use crate::formats::{Comment, FieldKind, Flow as Asked};
 use crate::geom::{Matrix, Rect};
 use crate::render::fontsub::Family;
 use std::collections::HashMap;
@@ -33,6 +35,14 @@ pub(super) struct Doc<'a> {
     footnotes: HashMap<String, usize>,
     endnotes: HashMap<String, usize>,
     styles_made: Mutex<HashMap<StyleKey, Arc<CharStyle>>>,
+    pub asked: &'a Asked,
+    comments: HashMap<String, Arc<Comment>>,
+    /// Who changed something, in order.
+    authors: Vec<String>,
+    /// Paragraphs that are form fields as a whole.
+    controls: HashMap<u32, Arc<Control>>,
+    /// The numbers of pages that have a bookmark.
+    refs: HashMap<String, String>,
 }
 
 type StyleKey = (String, [u32; 14]);
@@ -65,13 +75,37 @@ pub(super) struct Base<'a> {
 }
 
 /// Opens a document that was made from another format.
-pub fn open_made(package: Package, kind: &'static str) -> Result<OfficeDocument> {
-    let mut d = open(package, "word/document.xml")?;
+pub fn open_made(package: Package, kind: &'static str, asked: &Asked) -> Result<OfficeDocument> {
+    let mut d = open(package, "word/document.xml", asked)?;
     d.kind = kind;
     Ok(d)
 }
 
-pub fn open(package: Package, main: &str) -> Result<OfficeDocument> {
+pub fn open(package: Package, main: &str, asked: &Asked) -> Result<OfficeDocument> {
+    let mut made = lay_out(&package, main, asked, &HashMap::new())?;
+    // Again with the numbers that pages came to have, for tables of contents.
+    if asked.indexes && made.refers {
+        let mut refs = HashMap::new();
+        for (p, label) in made.pages.iter().zip(&made.labels) {
+            for n in super::draw::names(&p.items) {
+                refs.entry(n).or_insert_with(|| label.clone());
+            }
+        }
+        drop(made);
+        made = lay_out(&package, main, asked, &refs)?;
+    }
+    Ok(OfficeDocument::new("DOCX", made.pages, Resources::new(package, made.fonts), asked))
+}
+
+struct LaidOut {
+    pages: Vec<Page>,
+    labels: Vec<String>,
+    fonts: Fonts,
+    /// Has fields that show the numbers of other pages.
+    refers: bool,
+}
+
+fn lay_out(package: &Package, main: &str, asked: &Asked, refs: &HashMap<String, String>) -> Result<LaidOut> {
     let dom = package.xml(main).ok_or_else(|| Error::Syntax("no document part".into()))?;
     let body = dom.root().child("body").ok_or_else(|| Error::Syntax("no document body".into()))?;
     let rels = package.rels(main);
@@ -81,12 +115,12 @@ pub fn open(package: Package, main: &str) -> Result<OfficeDocument> {
     let theme = Theme::parse(rels.of_kind("theme").and_then(|p| package.part(p)));
     let fonts = Fonts::new();
     if let Some(t) = &font_table {
-        read_font_table(&package, &rels, t, &fonts);
+        read_font_table(package, &rels, t, &fonts);
     }
     let set = settings.as_ref().map(|d| d.root());
     let compat = set.and_then(|s| s.child("compat")).and_then(|c| c.elements().find(|e| e.name() == "compatSetting" && e.attr("name") == Some("compatibilityMode"))).and_then(|e| e.num::<i32>("val"));
     let mut doc = Doc {
-        package: &package,
+        package,
         fonts: &fonts,
         theme: &theme,
         map: set.and_then(|s| s.child("clrSchemeMapping")).map(color_map).unwrap_or_default(),
@@ -99,7 +133,21 @@ pub fn open(package: Package, main: &str) -> Result<OfficeDocument> {
         footnotes: HashMap::new(),
         endnotes: HashMap::new(),
         styles_made: Mutex::default(),
+        asked,
+        comments: HashMap::new(),
+        authors: Vec::new(),
+        controls: HashMap::new(),
+        refs: refs.clone(),
     };
+    if asked.comments || asked.margin_comments {
+        for c in part("comments").iter().flat_map(|d| d.root().elements()) {
+            let get = |n: &str| c.attr_text(n).unwrap_or_default().into_owned();
+            doc.comments.insert(get("id"), Arc::new(Comment { author: get("author"), date: get("date"), text: extras::words(c) }));
+        }
+    }
+    if asked.fields || asked.tracked {
+        doc.survey(body, 0);
+    }
     let even_odd = set.and_then(|s| s.child("evenAndOddHeaders")).is_some_and(|e| e.attr("val").is_none_or(super::dom::is_on));
     doc.count(body);
 
@@ -116,7 +164,7 @@ pub fn open(package: Package, main: &str) -> Result<OfficeDocument> {
         }
     }
     let props: Vec<Option<El>> = if ends.is_empty() { vec![None] } else { ends.iter().map(|e| Some(e.1)).collect() };
-    let mut sections: Vec<Section> = props.iter().map(|p| section(*p)).collect();
+    let mut sections: Vec<Section> = props.iter().map(|p| section(*p, asked)).collect();
 
     // Headers and footers first: high ones push the text away.
     let parts = HeaderParts::load(&doc, &rels, &props);
@@ -166,7 +214,8 @@ pub fn open(package: Package, main: &str) -> Result<OfficeDocument> {
     }
     drop_last_empty(&mut all);
 
-    let raw = flow::paginate(&all, &sections, Rules { notes: &note_flows, ..doc.rules() });
+    let mut raw = flow::paginate(&all, &sections, Rules { notes: &note_flows, ..doc.rules() });
+    raw.retain(|p| !p.blank || !asked.no_blank);
     drop(all);
     let total = raw.len();
     let mut per_section = vec![0usize; sections.len()];
@@ -182,6 +231,8 @@ pub fn open(package: Package, main: &str) -> Result<OfficeDocument> {
         d.extend(parts.draw(&doc, p.section, s, p.first, even_odd && p.number % 2 == 0, n));
         d
     });
+    let labels = raw.iter().map(|p| number(p.number, formats[p.section])).collect();
+    let refers = asked.indexes && refs.is_empty() && dom.root().mentions("PAGEREF");
     let back = dom.root().child("background").and_then(|b| b.attr("color")).and_then(drawing::hex).filter(|_| set.and_then(|s| s.child("displayBackgroundShape")).is_some());
     let pages = raw
         .into_iter()
@@ -196,12 +247,25 @@ pub fn open(package: Package, main: &str) -> Result<OfficeDocument> {
             items.extend(p.behind.into_iter().map(|d| d.1));
             items.extend(p.parts);
             items.extend(p.front.into_iter().map(|d| d.1));
-            Page { size, items }
+            Page { size, items, ..Default::default() }
         })
         .collect();
     drop(parts);
     drop(doc);
-    Ok(OfficeDocument::new("DOCX", pages, Resources::new(package, fonts)))
+    Ok(LaidOut { pages, labels, fonts, refers })
+}
+
+/// What pieces of a paragraph say.
+fn text_of(p: &[Piece]) -> String {
+    let mut s = String::new();
+    for p in p {
+        match p {
+            Piece::Text(_, t) => s.push_str(t),
+            Piece::Tab(_) | Piece::Break(_) => s.push(' '),
+            _ => {}
+        }
+    }
+    s.trim_matches(['\u{2002}', ' ']).to_string()
 }
 
 fn plain_row(f: &Flow, w: f32) -> Row {
@@ -273,12 +337,16 @@ pub(super) fn flatten<'a>(els: &[El<'a>]) -> Vec<El<'a>> {
 }
 
 /// Page size, margins and columns of a section.
-fn section(e: Option<El>) -> Section {
+fn section(e: Option<El>, asked: &Asked) -> Section {
     let get = |el: Option<El>, n: &str, d: f32| el.and_then(|x| twips(x, n)).unwrap_or(d);
     let (size, mar, cols) = (e.and_then(|e| e.child("pgSz")), e.and_then(|e| e.child("pgMar")), e.and_then(|e| e.child("cols")));
     let (w, h) = (get(size, "w", 612.0).clamp(20.0, 15000.0), get(size, "h", 792.0).clamp(20.0, 15000.0));
+    let (w, h) = asked.paper((w, h));
     let gutter = get(mar, "gutter", 0.0);
     let margin = [get(mar, "top", 72.0).abs(), get(mar, "right", 72.0), get(mar, "bottom", 72.0).abs(), get(mar, "left", 72.0) + gutter];
+    // Small paper has at least some room for the text.
+    let k = (w * 0.9 / (margin[1] + margin[3]).max(1.0)).min(h * 0.9 / (margin[0] + margin[2]).max(1.0)).min(1.0);
+    let margin = if asked.sheet.is_some() && k < 1.0 { margin.map(|m| m * k) } else { margin };
     let text = (w - margin[1] - margin[3]).max(20.0);
     let n = cols.and_then(|c| c.num::<usize>("num")).unwrap_or(1).clamp(1, 45);
     let mut list: Vec<(f32, f32)> = Vec::new();
@@ -546,6 +614,12 @@ struct Runs {
     /// Nested fields: their codes while those are read, `None` in results;
     /// and whether the result is replaced.
     fields: Vec<(Option<String>, bool)>,
+    /// Form fields that are open: how deep, where they start, what they are.
+    forms: Vec<(usize, usize, Control)>,
+    /// Pieces before this one are not added to.
+    apart: usize,
+    /// Within a change: the colour of its author, and whether it is gone.
+    change: Option<([u8; 3], bool)>,
     /// Ended paragraphs, where page breaks divide it.
     done: Vec<(Vec<Piece>, Vec<Arc<Anchor>>, Vec<(u32, usize)>, Break)>,
 }
@@ -574,14 +648,34 @@ pub(super) fn link_in(code: &str) -> Option<Arc<str>> {
 }
 
 impl Runs {
+    /// Where a link or a field starts: its text does not join what is
+    /// before it.
+    fn start(&mut self) -> usize {
+        self.apart = self.pieces.len();
+        self.apart
+    }
+
     /// Makes the pieces from `from` on a link.
     fn link(&mut self, from: usize, to: &Arc<str>) {
+        self.restyle(from, &|s| s.link = Some(to.clone()));
+    }
+
+    /// Makes them a form field.
+    fn field(&mut self, from: usize, f: &Arc<Control>) {
+        self.restyle(from, &|s| s.field = Some(f.clone()));
+    }
+
+    fn restyle(&mut self, from: usize, set: &dyn Fn(&mut CharStyle)) {
         let mut last: Option<(Arc<CharStyle>, Arc<CharStyle>)> = None;
         for p in self.pieces.iter_mut().skip(from) {
             let Piece::Text(st, _) = p else { continue };
             let new = match &last {
                 Some((old, new)) if Arc::ptr_eq(old, st) => new.clone(),
-                _ => Arc::new(CharStyle { link: Some(to.clone()), ..(**st).clone() }),
+                _ => {
+                    let mut s = (**st).clone();
+                    set(&mut s);
+                    Arc::new(s)
+                }
             };
             last = Some((std::mem::replace(st, new.clone()), new));
         }
@@ -615,6 +709,42 @@ impl<'a> Doc<'a> {
 
     fn colors(&self) -> Colors<'_> {
         Colors { theme: self.theme, map: if self.map.is_empty() { None } else { Some(&self.map) }, placeholder: None }
+    }
+
+    /// Finds who changed the document, and paragraphs that are form fields.
+    fn survey(&mut self, e: El<'a>, depth: u32) {
+        for k in e.content() {
+            match k.name() {
+                "ins" | "del" | "moveTo" | "moveFrom" => {
+                    let a = k.attr("author").unwrap_or("");
+                    if !self.authors.iter().any(|n| n == a) {
+                        self.authors.push(a.to_string());
+                    }
+                }
+                "sdt" if self.asked.fields && matches!(e.name(), "body" | "tc" | "tr" | "sdtContent" | "txbxContent") => {
+                    // Down to its only paragraph.
+                    let mut at = k.child("sdtContent");
+                    while let Some(c) = at.filter(|c| c.name() != "p") {
+                        let mut inner = c.content().into_iter().filter(|c| c.name() != "tcPr");
+                        at = inner.next().filter(|_| inner.next().is_none()).filter(|c| matches!(c.name(), "p" | "tc"));
+                    }
+                    if let Some((p, f)) = at.zip(Control::of_content(k)) {
+                        self.controls.insert(p.key(), Arc::new(f));
+                    }
+                }
+                _ => {}
+            }
+            if depth < 200 {
+                self.survey(k, depth + 1);
+            }
+        }
+    }
+
+    /// The colour of who made a change.
+    fn author(&self, change: El) -> [u8; 3] {
+        const COLORS: [[u8; 3]; 8] = [[0xC0, 0x1C, 0x28], [0x1A, 0x5F, 0xB4], [0x26, 0x7F, 0x4B], [0x81, 0x3D, 0x9C], [0xB3, 0x5C, 0], [0, 0x7A, 0x87], [0x98, 0x6A, 0x44], [0xB0, 0x2A, 0x7B]];
+        let a = change.attr("author").unwrap_or("");
+        COLORS[self.authors.iter().position(|n| n == a).unwrap_or(0) % COLORS.len()]
     }
 
     /// Numbers lists and notes, which go through the whole document.
@@ -720,7 +850,7 @@ impl<'a> Doc<'a> {
                 r.position.to_bits(),
                 r.spacing.to_bits(),
                 r.stretch.to_bits(),
-                0,
+                r.changed as u32,
                 0,
                 0,
                 0,
@@ -763,12 +893,19 @@ impl<'a> Doc<'a> {
             spacing: r.spacing,
             stretch: r.stretch,
             link: None,
+            field: None,
+            changed: r.changed,
         });
         self.styles_made.lock().unwrap().entry(key).or_insert(st).clone()
     }
 
     fn para(&self, e: El<'a>, width: f32, part: &Part<'_>, base: &Base<'a>) -> Vec<Block> {
         let ppr = e.child("pPr");
+        // One that was deleted as a whole leaves no empty line.
+        let gone = |n: &str| ppr.and_then(|p| p.at(&["rPr", n])).is_some();
+        if !self.asked.tracked && (gone("del") || gone("moveFrom")) && e.content().iter().all(|k| matches!(k.name(), "pPr" | "del" | "moveFrom" | "bookmarkStart" | "bookmarkEnd" | "proofErr") || k.name().contains("Range")) {
+            return Vec::new();
+        }
         let (mut p, mut run) = (base.para.clone(), base.run);
         self.styles.apply_para(ppr.and_then(|p| p.val("pStyle")), &mut p, &mut run, self.theme, &self.lists);
         if let Some(x) = ppr {
@@ -782,7 +919,7 @@ impl<'a> Doc<'a> {
             end.apply(r, self.theme);
         }
         let back = p.shade.or(base.back);
-        let mut runs = Runs { pieces: Vec::new(), anchors: Vec::new(), notes: Vec::new(), spots: Vec::new(), marks: 0, links: Vec::new(), fields: Vec::new(), done: Vec::new() };
+        let mut runs = Runs { pieces: Vec::new(), anchors: Vec::new(), notes: Vec::new(), spots: Vec::new(), marks: 0, links: Vec::new(), fields: Vec::new(), forms: Vec::new(), change: None, apart: 0, done: Vec::new() };
         let mut shift = 0.0;
         if p.outline > 0 {
             runs.spot(Spot::Heading(p.outline, "".into()));
@@ -790,7 +927,11 @@ impl<'a> Doc<'a> {
         if let Some((label, (id, level))) = self.labels.get(&(part.id, e.key())).zip(p.num) {
             shift = self.label(label, id, level, &end, back, &mut runs, &p);
         }
+        let from = runs.pieces.len();
         self.inlines(e, part, &run, back, width, &mut runs);
+        if let Some(f) = self.controls.get(&e.key()).filter(|_| part.id == 0 && runs.done.is_empty()) {
+            runs.field(from, f);
+        }
 
         if p.outline > 0 {
             let all = runs.done.iter().flat_map(|d| &d.0).chain(&runs.pieces);
@@ -949,7 +1090,7 @@ impl<'a> Doc<'a> {
             match k.name() {
                 "r" => self.run(k, part, para, back, width, out),
                 "hyperlink" => {
-                    let (from, pages) = (out.pieces.len(), out.done.len());
+                    let (from, pages) = (out.start(), out.done.len());
                     self.inlines(k, part, para, back, width, out);
                     let place = k.attr_text("anchor").filter(|a| !a.is_empty());
                     let url = part.rels.address(k.rel("id"));
@@ -966,10 +1107,20 @@ impl<'a> Doc<'a> {
                         out.spot(Spot::Name((&*n).into()));
                     }
                 }
+                "ins" | "moveTo" | "del" | "moveFrom" if self.asked.tracked => {
+                    let was = out.change;
+                    out.change = Some((self.author(k), matches!(k.name(), "del" | "moveFrom")));
+                    self.inlines(k, part, para, back, width, out);
+                    out.change = was;
+                }
                 "ins" | "moveTo" | "smartTag" | "customXml" | "bdo" | "dir" => self.inlines(k, part, para, back, width, out),
                 "sdt" => {
                     if let Some(c) = k.child("sdtContent") {
+                        let (from, pages) = (out.start(), out.done.len());
                         self.inlines(c, part, para, back, width, out);
+                        if let Some(f) = Some(k).filter(|_| self.asked.fields && part.id == 0 && pages == out.done.len()).and_then(Control::of_content) {
+                            out.field(from, &Arc::new(f));
+                        }
                     }
                 }
                 "fldSimple" => match self.field(k.attr("instr").unwrap_or(""), part) {
@@ -1005,9 +1156,12 @@ impl<'a> Doc<'a> {
 
     /// What a field shows, for those that depend on the page.
     fn field(&self, code: &str, part: &Part<'_>) -> Option<String> {
-        let p = part.page?;
         let mut w = code.split_whitespace();
         let name = w.next()?.to_ascii_uppercase();
+        if name == "PAGEREF" {
+            return self.refs.get(w.next()?).cloned();
+        }
+        let p = part.page?;
         let format = code.split("\\*").nth(1).and_then(|f| f.split_whitespace().next()).unwrap_or("");
         let styled = |n: usize| match format {
             "roman" => number(n as i32, "lowerRoman"),
@@ -1031,6 +1185,11 @@ impl<'a> Doc<'a> {
         let mut r = *para;
         if let Some(x) = e.child("rPr") {
             self.direct(x, &mut r);
+            r.changed = self.asked.tracked && x.child("rPrChange").is_some();
+        }
+        if let Some((color, gone)) = out.change {
+            (r.color, r.changed) = (Some(color), true);
+            if gone { r.strike = true } else { (r.underline, r.underline_color) = (Some(super::text::Underline::Single), None) }
         }
         let mut st: Option<Arc<CharStyle>> = None;
         let mut style = || st.get_or_insert_with(|| self.char_style(&r, back)).clone();
@@ -1039,7 +1198,8 @@ impl<'a> Doc<'a> {
             if t.is_empty() {
                 return;
             }
-            if let Some(Piece::Text(s, text)) = out.pieces.last_mut() {
+            let joins = out.pieces.len() > out.apart;
+            if let Some(Piece::Text(s, text)) = out.pieces.last_mut().filter(|_| joins) {
                 if Arc::ptr_eq(s, &st) {
                     text.push_str(t);
                     return;
@@ -1050,11 +1210,18 @@ impl<'a> Doc<'a> {
         for k in e.content() {
             match k.name() {
                 "fldChar" => match k.attr("fldCharType") {
-                    Some("begin") => out.fields.push((Some(String::new()), false)),
+                    Some("begin") => {
+                        out.fields.push((Some(String::new()), false));
+                        if let Some(f) = k.child("ffData").and_then(Control::of_old) {
+                            let from = out.start();
+                            out.forms.push((out.fields.len(), from, f));
+                        }
+                    }
                     Some("separate") => {
                         let code = out.fields.last_mut().and_then(|f| f.0.take());
                         if let Some(l) = code.as_deref().and_then(link_in) {
-                            out.links.push((out.fields.len(), out.pieces.len(), l));
+                            let from = out.start();
+                            out.links.push((out.fields.len(), from, l));
                         }
                         if let Some(t) = code.and_then(|c| self.field(&c, part)) {
                             if !out.hidden() && !hidden {
@@ -1064,6 +1231,20 @@ impl<'a> Doc<'a> {
                         }
                     }
                     Some("end") => {
+                        if let Some((_, from, f)) = out.forms.pop_if(|f| f.0 == out.fields.len()) {
+                            let shown = match f.kind {
+                                FieldKind::Check => f.mark().to_string(),
+                                FieldKind::Choice { .. } if out.pieces.len() == from => f.value.clone(),
+                                _ => String::new(),
+                            };
+                            if !shown.is_empty() && !hidden && !out.fields[..out.fields.len() - 1].iter().any(|f| f.0.is_some() || f.1) {
+                                out.pieces.push(Piece::Text(style(), shown));
+                            }
+                            if self.asked.fields && part.id == 0 {
+                                let value = if f.kind == (FieldKind::Text { lines: false }) { text_of(&out.pieces[from.min(out.pieces.len())..]) } else { f.value.clone() };
+                                out.field(from, &Arc::new(Control { value, ..f }));
+                            }
+                        }
                         if let Some((_, from, to)) = out.links.pop_if(|l| l.0 == out.fields.len()) {
                             out.link(from, &to);
                         }
@@ -1082,7 +1263,7 @@ impl<'a> Doc<'a> {
                     }
                 }
                 _ if hidden || out.hidden() => {}
-                "t" => {
+                "t" | "delText" => {
                     let mut t = String::new();
                     k.push_text(&mut t);
                     if t.contains(['\n', '\r', '\t']) {
@@ -1098,6 +1279,7 @@ impl<'a> Doc<'a> {
                 "br" => match k.attr("type") {
                     Some(t @ ("page" | "column")) => {
                         let b = if t == "page" { Break::Page } else { Break::Column };
+                        out.apart = 0;
                         let done = (std::mem::take(&mut out.pieces), std::mem::take(&mut out.anchors), std::mem::take(&mut out.notes), b);
                         out.done.push(done);
                     }
@@ -1125,6 +1307,12 @@ impl<'a> Doc<'a> {
                         out.marks += 1;
                     }
                 }
+                "commentReference" => {
+                    if let Some(c) = k.attr("id").and_then(|i| self.comments.get(i)) {
+                        out.pieces.push(Piece::Object { w: 0.0, h: 0.0, depth: 0.0, draws: Arc::new(vec![Draw::Note { x: 0.0, y: 0.0, note: c.clone() }]) });
+                    }
+                }
+                "madeNote" => out.pieces.push(Piece::Object { w: 0.0, h: 0.0, depth: 0.0, draws: Arc::new(vec![extras::note_of(k)]) }),
                 "footnoteRef" | "endnoteRef" => add(out, style(), part.note.unwrap_or("")),
                 "drawing" => {
                     for o in k.elements() {
@@ -1305,6 +1493,9 @@ impl<'a> Doc<'a> {
     }
 
     fn shape(&self, g: El<'a>, sp: El<'a>, x: &Xfrm, part: &Part<'_>, back: Option<[u8; 3]>, out: &mut Vec<Draw>) {
+        if let Some(f) = g.child("formField") {
+            return out.push(Control::draw(f, x));
+        }
         let c = self.colors();
         let style = ShapeStyle::parse(g.child("style"), &c, part.rels);
         let (fill, pen) = drawing::paint(sp, &style, &c, part.rels);

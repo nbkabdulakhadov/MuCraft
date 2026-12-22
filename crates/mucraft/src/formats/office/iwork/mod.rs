@@ -9,7 +9,7 @@ mod shapes;
 mod xml;
 
 use super::super::zip::Zip;
-use super::super::PagedDocument;
+use super::super::{Flow, PagedDocument};
 use super::dom::Dom;
 use super::{abw, docx, slides};
 use crate::error::{Error, Result};
@@ -55,7 +55,7 @@ pub fn is_iwork(z: &Zip) -> bool {
     folder(z).is_some()
 }
 
-pub fn open(z: Zip) -> Result<Box<dyn PagedDocument>> {
+pub fn open(z: Zip, flow: &Flow) -> Result<Box<dyn PagedDocument>> {
     let folder = folder(&z).unwrap_or_default();
     let files = Files { zip: z, folder, known: RefCell::default() };
     let bad = |what: &str| Error::Unsupported(format!("this document of Apple iWork: {what}"));
@@ -64,31 +64,31 @@ pub fn open(z: Zip) -> Result<Box<dyn PagedDocument>> {
         let dom = Dom::parse(data);
         let root = dom.root();
         return match root.name() {
-            "presentation" if root.child("slide-list").is_some_and(|s| s.find("bullets").is_some()) && root.child("size").is_none() => show(keynote1::read(&dom, &files).ok_or_else(|| bad("no slides"))?, "KEY"),
-            "presentation" => show(xml::keynote(&dom, &files).ok_or_else(|| bad("no slides"))?, "KEY"),
-            _ if root.find("workspace-array").is_some() => show(sheets(xml::numbers(&dom, &files).ok_or_else(|| bad("no sheets"))?), "NUMBERS"),
+            "presentation" if root.child("slide-list").is_some_and(|s| s.find("bullets").is_some()) && root.child("size").is_none() => show(keynote1::read(&dom, &files).ok_or_else(|| bad("no slides"))?, "KEY", flow),
+            "presentation" => show(xml::keynote(&dom, &files).ok_or_else(|| bad("no slides"))?, "KEY", flow),
+            _ if root.find("workspace-array").is_some() => show(sheets(xml::numbers(&dom, &files).ok_or_else(|| bad("no sheets"))?), "NUMBERS", flow),
             "document" => {
                 let (p, s) = xml::pages(&dom, &files).ok_or_else(|| bad("no text"))?;
-                Ok(Box::new(docx::open_made(p.word.finish(&s), "PAGES")?))
+                Ok(Box::new(docx::open_made(p.word.finish(&s), "PAGES", flow)?))
             }
             _ => Err(bad("its index cannot be read")),
         };
     }
     let o = iwa::Objects::read(&files.zip, &files.folder);
     match new::kind(&o) {
-        Some("KEY") => show(new::keynote(&o, &files).ok_or_else(|| bad("no slides"))?, "KEY"),
-        Some("NUMBERS") => show(sheets(new::numbers(&o, &files).ok_or_else(|| bad("no sheets"))?), "NUMBERS"),
+        Some("KEY") => show(new::keynote(&o, &files).ok_or_else(|| bad("no slides"))?, "KEY", flow),
+        Some("NUMBERS") => show(sheets(new::numbers(&o, &files).ok_or_else(|| bad("no sheets"))?), "NUMBERS", flow),
         Some(_) => {
             let (p, s) = new::pages(&o, &files).ok_or_else(|| bad("no text"))?;
-            Ok(Box::new(docx::open_made(p.word.finish(&s), "PAGES")?))
+            Ok(Box::new(docx::open_made(p.word.finish(&s), "PAGES", flow)?))
         }
         // Encrypted ones have nothing that can be read.
         None => Err(bad(if files.zip.find(&format!("{}.iwpv2", files.folder)).is_some() { "it has a password" } else { "it has no index" })),
     }
 }
 
-fn show(s: Slides, kind: &'static str) -> Result<Box<dyn PagedDocument>> {
-    Ok(Box::new(slides::open(s.deck.finish(), "ppt/presentation.xml", kind)?))
+fn show(s: Slides, kind: &'static str, flow: &Flow) -> Result<Box<dyn PagedDocument>> {
+    Ok(Box::new(slides::open(s.deck.finish(), "ppt/presentation.xml", kind, flow)?))
 }
 
 /// The smallest box around things: left, top, width, height.
@@ -487,7 +487,7 @@ mod tests {
     fn texts_of_pages_09() {
         let style = "<sl:stylesheet><sf:styles><sf:paragraphstyle sf:ident='p' sf:name='P'><sf:property-map><sf:fontSize><sf:number sfa:number='20' sfa:type='f'/></sf:fontSize><sf:alignment><sf:number sfa:number='2' sfa:type='i'/></sf:alignment></sf:property-map></sf:paragraphstyle><sf:sectionstyle sf:ident='s'><sf:property-map/></sf:sectionstyle></sf:styles></sl:stylesheet>";
         let body = format!("<sl:document {NS}><sl:slprint-info sf:page-width='420' sf:page-height='595'><sf:page-margins sf:top='50' sf:left='50' sf:bottom='50' sf:right='50' sf:header='20' sf:footer='20'/></sl:slprint-info>{style}<sf:headers><sf:header sf:name='SFWPDefaultOddHeaderIdentifier'><sf:text-storage sf:kind='header'><sf:text-body><sf:p sf:style='p'>page <sf:page-number sf:format='upper-roman'/></sf:p></sf:text-body></sf:text-storage></sf:header></sf:headers><sf:text-storage sf:kind='body'><sf:text-body><sf:section sf:style='s'><sf:layout><sf:p sf:style='p'>First &amp; only<sf:br/></sf:p></sf:layout><sf:page-start sf:page-index='1'/><sf:p sf:style='p'>second<sf:tab/>page</sf:p></sf:section></sf:text-body></sf:text-storage></sl:document>");
-        let d = open(zip(&[("index.xml", &body)])).unwrap();
+        let d = open(zip(&[("index.xml", &body)]), &Default::default()).unwrap();
         assert_eq!((d.page_count(), d.page_size(0)), (2, (420.0, 595.0)));
         let (a, b) = (d.page_text(0), d.page_text(1));
         assert!(a.contains("page I") && a.contains("First & only") && b.contains("page II") && b.contains("second"), "{a}|{b}");
@@ -498,7 +498,7 @@ mod tests {
         let cells = "<sf:t sf:ct='0'><sf:ct sfa:s='Sum'/></sf:t><sf:n sf:v='1234.5'><sf:cf><sf:number-format sf:format-type='1' sf:format-string='x' sf:format-decimal-places='2' sf:format-currency-code='EUR' sf:format-negative-style='2' sf:format-show-thousands-separator='true'/></sf:cf></sf:n><sf:d sf:ct='255' sf:cell-date='276048000'><sf:cf><sf:date-format sf:fmt='EEEE, d MMMM y'/></sf:cf></sf:d><sf:f><sf:fo sf:fs='=B1'/><sf:r><sf:rn sf:v='0.5'><sf:cf><sf:number-format sf:format-type='2' sf:format-string='x' sf:format-decimal-places='0'/></sf:cf></sf:rn></sf:r></sf:f>";
         let table = format!("<sf:tabular-info><sf:geometry><sf:size sfa:w='200' sfa:h='40'/><sf:position sfa:x='0' sfa:y='20'/></sf:geometry><sf:tabular-model sf:name='Budget' sf:name-is-visible='true'><sf:grid><sf:columns><sf:grid-column sf:width='160'/><sf:grid-column sf:width='140'/></sf:columns><sf:rows><sf:grid-row sf:height='20'/><sf:grid-row sf:height='20'/></sf:rows><sf:datasource>{cells}</sf:datasource></sf:grid></sf:tabular-model></sf:tabular-info>");
         let body = format!("<ls:document {NS}><ls:workspace-array><ls:workspace ls:workspace-name='One'><ls:page-info><sf:layers><sf:layer><sf:drawables>{table}</sf:drawables></sf:layer></sf:layers></ls:page-info></ls:workspace></ls:workspace-array><ls:doc-info><ls:LSFormattingPaperIDProperty><ls:string sfa:string='na-letter'/></ls:LSFormattingPaperIDProperty></ls:doc-info></ls:document>");
-        let d = open(zip(&[("My.numbers/index.xml", &body)])).unwrap();
+        let d = open(zip(&[("My.numbers/index.xml", &body)]), &Default::default()).unwrap();
         assert_eq!((d.page_count(), d.page_size(0)), (1, (612.0, 792.0)));
         let t = d.page_text(0);
         assert!(["Budget", "Sum", "€1,234.50", "Thursday, 1 October 2009", "50%"].iter().all(|s| t.contains(s)), "{t}");

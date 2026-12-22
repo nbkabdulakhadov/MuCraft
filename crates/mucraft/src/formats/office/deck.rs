@@ -5,11 +5,19 @@ use super::package::Package;
 use super::word::{emu, escape};
 use std::fmt::Write;
 
+/// The size of pages with notes.
+const NOTES: (f32, f32) = (595.3, 841.9);
+
 pub struct Deck {
     pub package: Package,
     /// Width and height of the slides.
     pub size: (f32, f32),
     slides: Vec<String>,
+    /// Of the next slide: its notes, as paragraphs, and its transition.
+    pub notes: String,
+    pub motion: String,
+    /// The notes of slides by their numbers.
+    noted: Vec<(usize, String)>,
     /// Relationships by their numbers.
     rels: Vec<String>,
     pub title: String,
@@ -154,7 +162,7 @@ fn run(s: &mut String, r: &Run, tag: &str) {
 
 impl Deck {
     pub fn new(w: f32, h: f32) -> Deck {
-        Deck { package: Package::empty(), size: (w, h), slides: Vec::new(), rels: Vec::new(), title: String::new(), author: String::new() }
+        Deck { package: Package::empty(), size: (w, h), slides: Vec::new(), notes: String::new(), motion: String::new(), noted: Vec::new(), rels: Vec::new(), title: String::new(), author: String::new() }
     }
 
     fn rel(&mut self, kind: &str, target: &str) -> String {
@@ -204,7 +212,11 @@ impl Deck {
     pub fn page(&mut self, background: &str, shapes: &str, size: Option<(f32, f32)>, shown: bool) {
         let size = size.map(|s| format!("<sldSz cx=\"{}\" cy=\"{}\"/>", emu(s.0), emu(s.1))).unwrap_or_default();
         let bg = if background.is_empty() { String::new() } else { format!("<bg><bgPr>{background}</bgPr></bg>") };
-        self.slides.push(format!("<sld show=\"{}\">{size}<cSld>{bg}<spTree>{shapes}</spTree></cSld></sld>", shown as u8));
+        if !self.notes.is_empty() {
+            self.noted.push((self.slides.len(), std::mem::take(&mut self.notes)));
+        }
+        let motion = std::mem::take(&mut self.motion);
+        self.slides.push(format!("<sld show=\"{}\">{size}<cSld>{bg}<spTree>{shapes}</spTree></cSld>{motion}</sld>", shown as u8));
     }
 
     pub fn len(&self) -> usize {
@@ -221,12 +233,16 @@ impl Deck {
             let mut used: Vec<usize> = s.split("\"r").skip(1).filter_map(|t| t.split_once('"')?.0.parse().ok()).collect();
             used.sort_unstable();
             used.dedup();
-            let own: String = used.into_iter().filter_map(|n| self.rels.get(n)).map(|r| r.as_str()).collect();
+            let mut own: String = used.into_iter().filter_map(|n| self.rels.get(n)).map(|r| r.as_str()).collect();
+            if let Ok(k) = self.noted.binary_search_by_key(&i, |n| n.0) {
+                let _ = write!(own, "<Relationship Id=\"notes\" Type=\"/notesSlide\" Target=\"/ppt/notesSlides/n{i}.xml\"/>");
+                p.put(&format!("ppt/notesSlides/n{i}.xml"), super::slides::notes_page(NOTES, self.size, &self.noted[k].1).into_bytes());
+            }
             p.put(&format!("ppt/slides/s{i}.xml"), s.into_bytes());
             p.put(&format!("ppt/slides/_rels/s{i}.xml.rels"), format!("<Relationships>{own}</Relationships>").into_bytes());
         }
         rels.push_str("</Relationships>");
-        let x = format!("<presentation><sldIdLst>{list}</sldIdLst><sldSz cx=\"{}\" cy=\"{}\"/></presentation>", emu(self.size.0), emu(self.size.1));
+        let x = format!("<presentation><sldIdLst>{list}</sldIdLst><sldSz cx=\"{}\" cy=\"{}\"/><notesSz cx=\"{}\" cy=\"{}\"/></presentation>", emu(self.size.0), emu(self.size.1), emu(NOTES.0), emu(NOTES.1));
         p.put("ppt/presentation.xml", x.into_bytes());
         p.put("ppt/_rels/presentation.xml.rels", rels.into_bytes());
         let mut core = String::from("<coreProperties><title>");

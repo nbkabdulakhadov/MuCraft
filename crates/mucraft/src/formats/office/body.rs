@@ -204,6 +204,8 @@ impl<'a> RunFormat<'a> {
             spacing: self.spacing * scale,
             stretch: 1.0,
             link: self.link.clone(),
+            field: None,
+            changed: false,
             face,
         })
     }

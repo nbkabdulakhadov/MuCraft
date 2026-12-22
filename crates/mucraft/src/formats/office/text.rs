@@ -52,6 +52,10 @@ pub struct CharStyle {
     pub stretch: f32,
     /// Where it leads: an address, or `#` and the name of a [`Spot`].
     pub link: Option<Arc<str>>,
+    /// The form field that it is the value of.
+    pub field: Option<Arc<super::extras::Control>>,
+    /// Changed since the last version.
+    pub changed: bool,
 }
 
 /// A place that links or the outline refer to.
@@ -83,6 +87,8 @@ impl CharStyle {
             spacing: 0.0,
             stretch: 1.0,
             link: None,
+            field: None,
+            changed: false,
         }
     }
 }

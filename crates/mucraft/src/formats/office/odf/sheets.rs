@@ -274,6 +274,9 @@ impl<'a> Reader<'_, 'a> {
         let name = e.attr("style-name").or(row_style).unwrap_or_else(|| usual(k.col));
         let (style, seen) = self.look(name);
         if first {
+            if self.o.asked.comments {
+                s.comments.extend(e.elements().filter(|a| a.name() == "annotation").map(|a| ((r, k.col), self.o.comment(a))));
+            }
             for x in e.elements().filter(|x| is_shape(x.name()) || x.name() == "a" && x.elements().any(|y| is_shape(y.name()))) {
                 // In a cell places are measured from its corner.
                 self.shape(x, (xs(k.col), y), drawing);

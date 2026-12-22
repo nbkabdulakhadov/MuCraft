@@ -120,10 +120,75 @@ pub fn read<'a>(o: &Odf<'a>, body: El<'a>, info: (String, String)) -> Result<Pac
             }
             shapes::draw(o, 0, e, (0.0, 0.0), &mut r, 0, &mut out);
         }
+        for a in p.elements().filter(|a| o.asked.comments && a.name() == "annotation") {
+            let at = |n: &str| a.attr(n).and_then(len).unwrap_or(0.0);
+            out.push_str(&super::super::extras::note(&o.comment(a), (at("x"), at("y"))));
+        }
         let own = size(master).filter(|s| (s.0 - whole.0).abs() > 0.1 || (s.1 - whole.1).abs() > 0.1);
+        r.deck.motion = motion(&get);
+        r.deck.notes = p.child("notes").map(notes).unwrap_or_default();
         r.deck.page(&back, &out, own, get("visibility") != Some("hidden"));
     }
     Ok(r.deck.finish())
+}
+
+/// The text of the notes to a slide, as paragraphs of a shape.
+fn notes(e: El) -> String {
+    fn walk(e: El, out: &mut String) {
+        for c in e.elements() {
+            if matches!(c.name(), "p" | "h") {
+                out.push_str("<p><r><rPr sz=\"1200\"/><t>");
+                super::super::word::escape(out, &c.text());
+                out.push_str("</t></r></p>");
+            } else if c.attr("class").is_none_or(|k| matches!(k, "notes" | "outline")) {
+                walk(c, out);
+            }
+        }
+    }
+    let mut s = String::new();
+    walk(e, &mut s);
+    s
+}
+
+/// The transition to a slide in the words of presentations of today.
+fn motion<'a>(get: &dyn Fn(&str) -> Option<&'a str>) -> String {
+    let speed = match get("transition-speed") {
+        Some("slow") => "slow",
+        Some("medium") => "med",
+        _ => "fast",
+    };
+    let of = get("subtype").unwrap_or("");
+    let from = |what: &str| of.starts_with(what);
+    let dir = if from("fromLeft") || from("leftToRight") {
+        "r"
+    } else if from("fromTop") || from("topToBottom") {
+        "d"
+    } else if from("fromBottom") {
+        "u"
+    } else {
+        "l"
+    };
+    let lines = if of.to_ascii_lowercase().contains("vertical") { "vert" } else { "horz" };
+    let kind = match get("type") {
+        Some("barWipe" | "boxWipe" | "fourBoxWipe" | "diagonalWipe" | "waterfallWipe") => format!("<wipe dir=\"{dir}\"/>"),
+        Some("pushWipe") => format!("<push dir=\"{dir}\"/>"),
+        Some("slideWipe") => format!("<{} dir=\"{dir}\"/>", if get("direction") == Some("reverse") { "pull" } else { "cover" }),
+        Some("blindsWipe" | "randomBarWipe") => format!("<blinds dir=\"{lines}\"/>"),
+        Some("barnDoorWipe") => format!("<split orient=\"{lines}\" dir=\"{}\"/>", if get("direction") == Some("reverse") { "in" } else { "out" }),
+        Some("irisWipe" | "ellipseWipe" | "fanWipe" | "pinWheelWipe") => format!("<zoom dir=\"{}\"/>", if get("direction") == Some("reverse") { "in" } else { "out" }),
+        Some("dissolve" | "checkerBoardWipe") => "<dissolve/>".into(),
+        Some(_) => "<fade/>".into(),
+        None => String::new(),
+    };
+    // PT00H00M03S
+    let wait = get("duration").filter(|_| get("transition-type") == Some("automatic")).map(|d| {
+        d.trim_start_matches("PT").split_inclusive(['H', 'M', 'S']).filter_map(|p| Some((p.get(..p.len() - 1)?.replace(',', ".").parse::<f64>().ok()?, p.as_bytes()[p.len() - 1]))).map(|(v, u)| v * if u == b'H' { 3600.0 } else if u == b'M' { 60.0 } else { 1.0 }).sum::<f64>()
+    });
+    if kind.is_empty() && wait.is_none() {
+        return String::new();
+    }
+    let wait = wait.map(|w| format!(" advTm=\"{}\"", (w * 1000.0) as i64)).unwrap_or_default();
+    format!("<transition spd=\"{speed}\"{wait}>{kind}</transition>")
 }
 
 /// A setting of the program for the document.

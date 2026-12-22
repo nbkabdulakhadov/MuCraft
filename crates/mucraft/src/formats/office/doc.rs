@@ -304,10 +304,10 @@ pub struct Doc {
     depth: u8,
 }
 
-pub fn read(cfb: &Cfb) -> Result<Package> {
+pub fn read(cfb: &Cfb, key: &str) -> Result<Package> {
     let main = cfb.stream("WordDocument").ok_or_else(|| Error::Syntax("no WordDocument stream".into()))?;
     let parts = match u16_at(&main, 0) {
-        0xA5EC if u16_at(&main, 2) >= 0x6A => parts97(main, cfb)?,
+        0xA5EC if u16_at(&main, 2) >= 0x6A => parts97(main, cfb, key)?,
         _ => super::doc6::parts(main)?,
     };
     build(parts, cfb.summary())
@@ -356,13 +356,21 @@ pub fn build(parts: Parts, (title, author): (String, String)) -> Result<Package>
 }
 
 /// Reads what the header of a Word 97 file leads to.
-fn parts97(main: Vec<u8>, cfb: &Cfb) -> Result<Parts> {
+fn parts97(mut main: Vec<u8>, cfb: &Cfb, key: &str) -> Result<Parts> {
     let flags = u16_at(&main, 10);
+    let mut table = cfb.stream(if flags & 0x200 != 0 { "1Table" } else { "0Table" }).or_else(|| cfb.stream("1Table")).or_else(|| cfb.stream("0Table")).unwrap_or_default();
+    let mut data = cfb.stream("Data").unwrap_or_default();
     if flags & 0x100 != 0 {
-        return Err(Error::Unsupported("this Word document is encrypted".into()));
+        if flags & 0x8000 != 0 {
+            return Err(Error::Unsupported("this kind of protection of Word documents".into()));
+        }
+        // How it is protected is at the start of the table.
+        let s = super::locked::Stream::new(&table, key)?;
+        let start = u32_at(&main, 14) as usize;
+        s.open(&mut table, 512, start);
+        s.open(&mut data, 512, 0);
+        s.open(&mut main, 512, 68);
     }
-    let table = cfb.stream(if flags & 0x200 != 0 { "1Table" } else { "0Table" }).or_else(|| cfb.stream("1Table")).or_else(|| cfb.stream("0Table")).unwrap_or_default();
-    let data = cfb.stream("Data").unwrap_or_default();
     // Three arrays of numbers, each with its length.
     let n16 = u16_at(&main, 32) as usize;
     let long = 34 + 2 * n16;
@@ -708,7 +716,11 @@ impl Doc {
                 v => v != 0,
             };
             match op {
-                0x0800 => c.deleted = b != 0,
+                0x0800 => {
+                    c.deleted = b != 0;
+                    c.c.change = c.deleted.then(|| (true, String::new()));
+                }
+                0x0801 if !c.deleted => c.c.change = (b != 0).then(|| (false, String::new())),
                 0x0806 => c.data = b != 0,
                 0x0855 => c.special = b != 0,
                 0x6A03 => {
@@ -1445,7 +1457,7 @@ impl Doc {
             f.code.push_str(&t);
             return;
         }
-        if !c.deleted && !hidden(fields) {
+        if !hidden(fields) {
             let t = self.as_symbols(c, t);
             w.text(&c.c, &t);
         }

@@ -35,10 +35,10 @@ pub fn open(d: &[u8], ext: &str) -> Option<OfficeDocument> {
             let sound = |v: f32| if v.is_finite() { v.clamp(1.0, 14_400.0) } else { 1.0 };
             let k = (14_400.0 / w.max(h).max(1.0)).min(1.0);
             let items = if k < 1.0 { vec![Draw::group(Matrix::scale(k, k), items)] } else { items };
-            Page { size: (sound(w * k), sound(h * k)), items }
+            Page { size: (sound(w * k), sound(h * k)), items, ..Default::default() }
         })
         .collect();
-    Some(OfficeDocument::new(kind, pages, Resources::new(Package::empty(), fonts)))
+    Some(OfficeDocument::new(kind, pages, Resources::new(Package::empty(), fonts), &Default::default()))
 }
 
 /// Whether the bytes look like one of these, Windows metafiles aside.

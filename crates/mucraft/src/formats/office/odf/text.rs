@@ -37,6 +37,11 @@ pub struct Writer<'r, 'a> {
     /// Shapes that wait for a paragraph, with the page they are on.
     waiting: Vec<(El<'a>, u32)>,
     page: u32,
+    /// Tracked changes by their names: whether text is gone, who did it and
+    /// what is gone.
+    regions: HashMap<&'a str, (bool, String, El<'a>)>,
+    /// The change that the text is in.
+    change: Option<(bool, String)>,
     /// Space between paragraphs is the larger one of both.
     merge_space: bool,
     after: f32,
@@ -67,6 +72,8 @@ pub fn read<'a>(o: &Odf<'a>, body: El<'a>, info: (String, String)) -> Package {
         hide: false,
         waiting: Vec::new(),
         page: 1,
+        regions: HashMap::new(),
+        change: None,
         merge_space: !set("AddParaTableSpacing", true),
         after: 0.0,
         tabs_from_indent: set("TabsRelativeToIndent", true),
@@ -80,6 +87,13 @@ pub fn read<'a>(o: &Odf<'a>, body: El<'a>, info: (String, String)) -> Package {
     let first = first_block(body).and_then(|e| t.master_of(e)).or_else(|| o.master("Standard")).or(o.masters.first().copied());
     if let Some(m) = first {
         t.turn_to(m, None);
+    }
+    if o.asked.tracked {
+        for r in body.elements().filter(|e| e.name() == "tracked-changes").flat_map(|e| e.elements()) {
+            let (Some(id), Some(k)) = (r.attr("id"), r.elements().find(|k| matches!(k.name(), "insertion" | "deletion"))) else { continue };
+            let by = k.child("change-info").map(|i| o.comment(i).author).unwrap_or_default();
+            t.regions.insert(id, (k.name() == "deletion", by, k));
+        }
     }
     t.blocks(body);
     t.page = u32::MAX;
@@ -244,8 +258,28 @@ impl<'a> Writer<'_, 'a> {
                 let page = if c.attr("anchor-type") == Some("page") { c.num::<u32>("anchor-page-number").unwrap_or(1) } else { 0 };
                 self.waiting.push((c, page));
             }
+            "change" | "change-start" | "change-end" => {
+                if let Some(gone) = self.changes(c) {
+                    let before = self.change.replace((true, gone.0));
+                    self.blocks(gone.1);
+                    self.change = before;
+                }
+            }
             _ => {}
         }
+    }
+
+    /// Goes on after a mark of tracked changes; returns what is gone there,
+    /// and by whom.
+    fn changes(&mut self, e: El<'a>) -> Option<(String, El<'a>)> {
+        let id = e.attr("change-id").unwrap_or("");
+        match e.name() {
+            "change-start" => self.change = self.regions.get(id).filter(|r| !r.0).map(|r| (false, r.1.clone())),
+            "change-end" => self.change = None,
+            _ if self.regions.get(id).is_some_and(|r| r.0) => return self.regions.remove(id).map(|r| (r.1, r.2)),
+            _ => {}
+        }
+        None
     }
 
     /// `text:section`, perhaps with columns of its own.
@@ -829,6 +863,9 @@ fn columns(e: Option<El>, width: f32) -> (Vec<(f32, f32)>, bool) {
 
 impl<'a> Sink<'a> for Writer<'_, 'a> {
     fn text(&mut self, c: &Chars, t: &str) {
+        if self.change.is_some() {
+            return self.w.text(&Chars { change: self.change.clone(), ..c.clone() }, t);
+        }
         if self.skip > 0 {
             let n = t.chars().count().min(self.skip);
             self.skip -= n;
@@ -856,6 +893,22 @@ impl<'a> Sink<'a> for Writer<'_, 'a> {
                 if let Some(n) = e.attr_text("name") {
                     self.w.bookmark(&n);
                 }
+            }
+            "annotation" => {
+                if self.o.asked.comments || self.o.asked.margin_comments {
+                    self.w.comment(&self.o.comment(e));
+                }
+            }
+            "change" | "change-start" | "change-end" => {
+                let Some((by, gone)) = self.changes(e) else { return };
+                let before = self.change.replace((true, by));
+                for (i, p) in gone.elements().filter(|p| p.name() != "change-info").enumerate() {
+                    if i > 0 {
+                        Sink::text(self, c, "\n");
+                    }
+                    walk(self.o, self.scope, p, c, &mut true, self);
+                }
+                self.change = before;
             }
             "hidden-paragraph" => self.hide |= e.attr("is-hidden") == Some("true"),
             "note" | "footnote" | "endnote" => {

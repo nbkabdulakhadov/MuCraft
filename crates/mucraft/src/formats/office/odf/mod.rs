@@ -13,11 +13,12 @@ mod sheets;
 mod text;
 
 use super::dom::{Dom, El};
+use super::locked::Locks;
 use super::word::{Chars, Line, LineHeight, Para, TabStop};
 use super::{docx, slides, xlsx};
 use crate::error::{Error, Result};
 use crate::formats::zip::Zip;
-use crate::formats::PagedDocument;
+use crate::formats::{Comment, Flow, PagedDocument};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -36,6 +37,7 @@ pub fn is_flat(head: &str) -> bool {
 /// The files of a document.
 pub struct Files {
     zip: Option<Zip>,
+    locks: Option<Locks>,
 }
 
 impl Files {
@@ -46,21 +48,33 @@ impl Files {
             return None;
         }
         let z = self.zip.as_ref()?;
-        z.read_name(name).or_else(|| z.read_name(&crate::formats::xml::unescape(name))).filter(|d| !d.is_empty())
+        let whole = crate::formats::xml::unescape(name);
+        let (name, d) = z.read_name(name).map(|d| (name, d)).or_else(|| Some((&whole[..], z.read_name(&whole)?)))?;
+        let d = match &self.locks {
+            Some(l) => l.open(name, d).ok()?,
+            None => d,
+        };
+        Some(d).filter(|d| !d.is_empty())
     }
 }
 
-pub fn open(z: Zip) -> Result<Box<dyn PagedDocument>> {
+pub fn open(z: Zip, flow: &Flow) -> Result<Box<dyn PagedDocument>> {
     let kind = String::from_utf8_lossy(&z.read_name("mimetype").unwrap_or_default()).into_owned();
-    if let Some(m) = z.read_name("META-INF/manifest.xml") {
-        if String::from_utf8_lossy(&m).contains("encryption-data") && z.read_name("content.xml").is_none_or(|c| !c.contains(&b'<')) {
-            return Err(Error::Unsupported("this document is encrypted".into()));
-        }
+    let locks = z.read_name("META-INF/manifest.xml").and_then(|m| Locks::new(m, &flow.password));
+    // Those of today are packages within a protected package.
+    if z.read_name("encrypted-package").is_some() {
+        return Err(Error::Unsupported("the document is protected in a way that is not known here".into()));
     }
-    let part = |n: &str| Dom::parse(z.read_name(n).unwrap_or_default());
-    let (content, styles, meta) = (part("content.xml"), part("styles.xml"), part("meta.xml"));
-    let files = Files { zip: Some(z) };
-    read(&content, &styles, &meta, &files, &kind)
+    let part = |n: &str| {
+        let d = z.read_name(n).unwrap_or_default();
+        Ok::<_, Error>(Dom::parse(match &locks {
+            Some(l) => l.open(n, d)?,
+            None => d,
+        }))
+    };
+    let (content, styles, meta) = (part("content.xml")?, part("styles.xml")?, part("meta.xml")?);
+    let files = Files { zip: Some(z), locks };
+    read(&content, &styles, &meta, &files, &kind, flow)
 }
 
 /// Whether text is a formula in MathML by itself.
@@ -78,14 +92,14 @@ pub fn is_math(head: &str) -> bool {
     name.rsplit(':').next() == Some("math")
 }
 
-pub fn open_flat(d: &[u8]) -> Result<Box<dyn PagedDocument>> {
+pub fn open_flat(d: &[u8], flow: &Flow) -> Result<Box<dyn PagedDocument>> {
     let dom = Dom::parse(d.to_vec());
     let kind = dom.root().attr("mimetype").unwrap_or("").to_string();
-    read(&dom, &dom, &dom, &Files { zip: None }, &kind)
+    read(&dom, &dom, &dom, &Files { zip: None, locks: None }, &kind, flow)
 }
 
-fn read(content: &Dom, styles: &Dom, meta: &Dom, files: &Files, kind: &str) -> Result<Box<dyn PagedDocument>> {
-    let mut o = Odf::new(content.root(), Some(styles.root()), files);
+fn read(content: &Dom, styles: &Dom, meta: &Dom, files: &Files, kind: &str, flow: &Flow) -> Result<Box<dyn PagedDocument>> {
+    let mut o = Odf::new(content.root(), Some(styles.root()), files, flow);
     // Old documents tell their class, and some have no type beside it.
     let class = content.root().attr("class").unwrap_or("");
     let old = kind.contains("sun.xml") || !class.is_empty();
@@ -94,7 +108,7 @@ fn read(content: &Dom, styles: &Dom, meta: &Dom, files: &Files, kind: &str) -> R
     let info = (get("title"), get("initial-creator"));
     // The kinds of old documents are known by their names only.
     if content.root().name() == "math" {
-        return math::open(content.root(), info);
+        return math::open(content.root(), info, flow);
     }
     let body = o.body.ok_or_else(|| Error::Syntax("no text in the document".into()))?;
     let part = body.elements().find(|e| matches!(e.name(), "text" | "spreadsheet" | "presentation" | "drawing" | "chart"));
@@ -117,9 +131,9 @@ fn read(content: &Dom, styles: &Dom, meta: &Dom, files: &Files, kind: &str) -> R
         _ => "ODT",
     };
     match what {
-        "spreadsheet" => xlsx::open(sheets::read(&o, body, info), "xl/workbook.xml", names),
-        "presentation" | "drawing" | "chart" => Ok(Box::new(slides::open(pages::read(&o, body, info)?, "ppt/presentation.xml", names)?)),
-        _ => Ok(Box::new(docx::open_made(text::read(&o, body, info), names)?)),
+        "spreadsheet" => xlsx::open(sheets::read(&o, body, info), "xl/workbook.xml", names, flow),
+        "presentation" | "drawing" | "chart" => Ok(Box::new(slides::open(pages::read(&o, body, info)?, "ppt/presentation.xml", names, flow)?)),
+        _ => Ok(Box::new(docx::open_made(text::read(&o, body, info), names, flow)?)),
     }
 }
 
@@ -158,6 +172,7 @@ pub struct Odf<'a> {
     pub fields: RefCell<HashMap<&'static str, String>>,
     /// The controls of forms by their names.
     controls: HashMap<&'a str, El<'a>>,
+    pub asked: &'a Flow,
 }
 
 /// The elements of a style and of those it comes from, its own first.
@@ -165,7 +180,7 @@ pub type Chain<'a> = Rc<Vec<El<'a>>>;
 
 impl<'a> Odf<'a> {
     /// From the root of the contents and, when they are apart, of the styles.
-    pub fn new(content: El<'a>, styles: Option<El<'a>>, files: &'a Files) -> Odf<'a> {
+    pub fn new(content: El<'a>, styles: Option<El<'a>>, files: &'a Files, asked: &'a Flow) -> Odf<'a> {
         let mut o = Odf {
             files,
             body: content.child("body"),
@@ -186,6 +201,7 @@ impl<'a> Odf<'a> {
             layers: Vec::new(),
             fields: RefCell::default(),
             controls: HashMap::new(),
+            asked,
         };
         if let Some(b) = o.body {
             o.find_controls(b, 0);
@@ -220,7 +236,8 @@ impl<'a> Odf<'a> {
         for c in e.elements() {
             match c.name() {
                 "forms" | "form" if depth < 20 => self.find_controls(c, depth + 1),
-                "text" | "spreadsheet" | "presentation" | "drawing" | "page" | "table" if depth < 4 => self.find_controls(c, depth + 1),
+                // Fields for text are called like texts.
+                "text" | "spreadsheet" | "presentation" | "drawing" | "page" | "table" if depth < 4 && !matches!(e.name(), "form" | "forms") => self.find_controls(c, depth + 1),
                 _ if matches!(e.name(), "form" | "forms") => {
                     // Old files have what a control is within it.
                     let what = if c.name() == "control" { c.elements().next().unwrap_or(c) } else { c };
@@ -236,6 +253,12 @@ impl<'a> Odf<'a> {
     /// What shapes are filled with that name no colour.
     pub fn blue(&self) -> [u8; 3] {
         if self.old { [0x99, 0xCC, 0xFF] } else { [0x72, 0x9F, 0xCF] }
+    }
+
+    /// What an annotation says.
+    pub fn comment(&self, e: El) -> Comment {
+        let get = |new: &str, old: &str| e.child(new).map(|c| c.text()).or_else(|| e.attr_text(old).map(|t| t.into_owned())).unwrap_or_default();
+        Comment { author: get("creator", "author"), date: get("date", "create-date"), text: super::extras::words(e) }
     }
 
     pub fn control(&self, e: El) -> Option<El<'a>> {
@@ -686,6 +709,36 @@ mod tests {
         assert_eq!(s, "a b");
     }
 
+    /// Changes, comments and the controls of forms, when they are asked for.
+    #[test]
+    fn what_belongs_to_the_text() {
+        let info = |n: &str| format!("<office:change-info><dc:creator>{n}</dc:creator></office:change-info>");
+        let note = |t: &str, at: &str| format!("<office:annotation {at}><dc:creator>Eve</dc:creator><dc:date>2026-02-03T04:05:06</dc:date><text:p>{t}</text:p></office:annotation>");
+        let whole = |kind: &str, body: &str| format!("<office:document xmlns:office='urn:oasis:names:tc:opendocument:xmlns:office:1.0' office:mimetype='application/vnd.oasis.opendocument.{kind}'><office:body><office:{kind}>{body}</office:{kind}></office:body></office:document>");
+        let forms = "<office:forms><form:form><form:text form:name='First' form:id='c1' form:current-value='Ann'/><form:checkbox form:name='Yes' form:id='c2' form:label='I agree' form:current-state='checked'/></form:form></office:forms>";
+        let control = |id: &str, y: u32| format!("<draw:control text:anchor-type='paragraph' draw:control='{id}' svg:x='1in' svg:y='{y}in' svg:width='2in' svg:height='0.3in'/>");
+        let text = whole("text", &format!(
+            "{forms}<text:tracked-changes><text:changed-region text:id='a'><text:insertion>{}</text:insertion></text:changed-region><text:changed-region text:id='b'><text:deletion>{}<text:p>old<text:change text:change-id='b'/></text:p></text:deletion></text:changed-region><text:changed-region text:id='c'><text:deletion>{}<text:p>A whole one.</text:p></text:deletion></text:changed-region></text:tracked-changes>\
+             <text:p>With <text:change text:change-id='b'/><text:change-start text:change-id='a'/>new<text:change-end text:change-id='a'/> words{}.</text:p><text:change text:change-id='c'/><text:p>Form{}{}</text:p>",
+            info("Bob"), info("Ann"), info("Ann"), note("Look", ""), control("c1", 1), control("c2", 2)));
+        let open = |d: &str, f: Flow| open_flat(d.as_bytes(), &f).unwrap();
+        let plain = open(&text, Flow::default());
+        assert_eq!(plain.page_text(0).split_whitespace().collect::<Vec<_>>().join(" "), "With new words. Form Ann I agree");
+        assert!(plain.comments(0).is_empty() && plain.fields(0).is_empty());
+        let all = open(&text, Flow { tracked: true, comments: true, fields: true, ..Default::default() });
+        assert_eq!(all.page_text(0).split_whitespace().collect::<Vec<_>>().join(" "), "With oldnew words. A whole one. Form I agree");
+        let c = all.comments(0);
+        assert_eq!((c.len(), &c[0].1.author[..], &c[0].1.date[..10], &c[0].1.text[..]), (1, "Eve", "2026-02-03", "Look"));
+        let f: Vec<_> = all.fields(0).into_iter().map(|f| (f.name, f.value, f.rect.width().round())).collect();
+        assert_eq!(f, [("First".into(), "Ann".into(), 146.0), ("Yes".into(), "Yes".into(), 9.0)]);
+        // On slides and sheets.
+        let d = whole("presentation", &format!("<draw:page>{forms}{}{}</draw:page>", control("c2", 1), note("Slide", "svg:x='1in' svg:y='2in'")));
+        let d = open(&d, Flow { comments: true, fields: true, ..Default::default() });
+        assert_eq!((d.comments(0)[0].0, d.fields(0).len()), ((72.0, 144.0), 1));
+        let d = whole("spreadsheet", &format!("<table:table><table:table-row><table:table-cell office:value-type='string'>{}<text:p>x</text:p></table:table-cell></table:table-row></table:table>", note("Cell", "")));
+        assert_eq!(open(&d, Flow { comments: true, ..Default::default() }).comments(0)[0].1.text, "Cell");
+    }
+
     /// Styles come from their parents, lists count, notes and headers are
     /// where they belong.
     #[test]
@@ -700,7 +753,7 @@ mod tests {
 <office:body><office:text><text:p text:style-name="P1">Title</text:p><text:list text:style-name="L"><text:list-item><text:p>one</text:p><text:list><text:list-item><text:p>deep</text:p></text:list-item></text:list></text:list-item><text:list-item><text:p>two</text:p></text:list-item></text:list>
 <table:table><table:table-column table:number-columns-repeated="2"/><table:table-row><table:table-cell><text:p>A</text:p></table:table-cell><table:table-cell><text:p>B</text:p></table:table-cell></table:table-row></table:table>
 </office:text></office:body></office:document>"##;
-        let doc = open_flat(d.as_bytes()).unwrap();
+        let doc = open_flat(d.as_bytes(), &Default::default()).unwrap();
         assert_eq!((doc.format(), doc.page_count()), ("ODT", 1));
         let (w, h) = doc.page_size(0);
         assert!((w - 283.5).abs() < 0.2 && (h - 566.9).abs() < 0.2, "{w} {h}");
@@ -718,7 +771,7 @@ mod tests {
 <office:body><office:spreadsheet><table:table table:name="Data"><table:table-row><table:table-cell table:style-name="c1" office:value-type="date" office:date-value="2018-01-07"><text:p>7 Jan</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="2"/><table:table-cell table:formula="of:=[.B1]*21"/></table:table-row>
 <table:table-row><table:table-cell office:value-type="string"><text:p>second</text:p><draw:frame svg:width="10cm" svg:height="8cm" svg:x="0cm" svg:y="1cm"><draw:object><office:document><office:body><office:chart><chart:chart chart:class="chart:bar" svg:width="10cm" svg:height="8cm"><chart:title svg:x="4cm" svg:y="0cm"><text:p>Bars</text:p></chart:title><chart:plot-area svg:x="1cm" svg:y="1cm" svg:width="8cm" svg:height="6cm"><chart:axis chart:dimension="x"/><chart:axis chart:dimension="y"/><chart:series chart:values-cell-range-address="Data.B1:Data.B1"/></chart:plot-area></chart:chart></office:chart></office:body></office:document></draw:object></draw:frame></table:table-cell></table:table-row></table:table>
 <table:table table:name="Not" table:print="false"><table:table-row><table:table-cell office:value-type="string"><text:p>hidden</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document>"##;
-        let doc = open_flat(d.as_bytes()).unwrap();
+        let doc = open_flat(d.as_bytes(), &Default::default()).unwrap();
         assert_eq!((doc.format(), doc.page_count()), ("ODS", 1));
         let t = doc.page_text(0);
         for w in ["7 Jan", "42", "second", "Bars", "2.5"] {
@@ -740,7 +793,7 @@ mod tests {
 <office:body><office:presentation><presentation:footer-decl presentation:name="f1">thanks</presentation:footer-decl>
 <draw:page draw:style-name="d1" draw:master-page-name="M" presentation:use-footer-name="f1"><draw:custom-shape svg:x="1cm" svg:y="1cm" svg:width="4cm" svg:height="2cm"><text:list><text:list-item><text:p>Point <text:page-number/></text:p></text:list-item></text:list><draw:enhanced-geometry svg:viewBox="0 0 10 10" draw:enhanced-path="M 0 0 L 10 0 10 10 Z N"/></draw:custom-shape></draw:page>
 <draw:page draw:style-name="d2" draw:master-page-name="M"><draw:frame svg:width="4cm" svg:height="2cm"><draw:text-box><text:p>hidden</text:p></draw:text-box></draw:frame></draw:page></office:presentation></office:body></office:document>"##;
-        let doc = open_flat(d.as_bytes()).unwrap();
+        let doc = open_flat(d.as_bytes(), &Default::default()).unwrap();
         assert_eq!((doc.format(), doc.page_count()), ("ODP", 1));
         let (w, h) = doc.page_size(0);
         assert!((w - 283.5).abs() < 0.2 && (h - 141.7).abs() < 0.2, "{w} {h}");

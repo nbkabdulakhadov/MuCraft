@@ -226,6 +226,8 @@ pub struct RawPage {
     /// The first page of its section.
     pub first: bool,
     pub number: i32,
+    /// Put in so that the next one is on the right side.
+    pub blank: bool,
     pub parts: Vec<Draw>,
     pub behind: Vec<(i64, Draw)>,
     pub front: Vec<(i64, Draw)>,
@@ -357,7 +359,7 @@ impl<'a> Filler<'a> {
             (_, _, Some(l)) => l.number + 1,
             _ => 1,
         };
-        p.pages.push(RawPage { section: p.section, first, number, parts: Vec::new(), behind: Vec::new(), front: Vec::new() });
+        p.pages.push(RawPage { section: p.section, first, number, blank: false, parts: Vec::new(), behind: Vec::new(), front: Vec::new() });
         p.col = 0;
         p.col_top = s.margin[0];
         p.reach = p.col_top;
@@ -488,7 +490,7 @@ impl<'a> Filler<'a> {
         p.section = next;
         if matches!((start, number % 2), (SectionStart::Even, 1) | (SectionStart::Odd, 0)) && p.sections[next].first_number.is_none() {
             // A blank page in between.
-            p.pages.push(RawPage { section: ended, first: false, number, parts: Vec::new(), behind: Vec::new(), front: Vec::new() });
+            p.pages.push(RawPage { section: ended, first: false, number, blank: true, parts: Vec::new(), behind: Vec::new(), front: Vec::new() });
         }
         self.start_page(true);
         self.hard = true;
