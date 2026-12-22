@@ -39,6 +39,12 @@ impl TextChar {
 #[derive(Default)]
 pub struct TextDevice {
     pub chars: Vec<TextChar>,
+    /// Text that does not show is left out.
+    pub visible_only: bool,
+    /// Text that is marked as belonging to the page only is left out.
+    pub no_artifacts: bool,
+    /// Such content that is open.
+    artifacts: u32,
     filled: Filled,
 }
 
@@ -60,6 +66,9 @@ impl Filled {
 
 impl TextDevice {
     fn record(&mut self, run: &TextRun) {
+        if self.no_artifacts && self.artifacts > 0 {
+            return;
+        }
         for g in &run.glyphs {
             let text = match run.font.unicode(g.code, g.len as usize) {
                 Some(t) => t,
@@ -96,7 +105,13 @@ impl Device for TextDevice {
         let _ = runs;
     }
     fn ignore_text(&mut self, run: &TextRun) {
-        self.record(run)
+        // The glyphs of Type 3 fonts are drawn on their own.
+        if !self.visible_only || run.font.is_type3() {
+            self.record(run)
+        }
+    }
+    fn marked(&mut self, artifact: bool) {
+        self.artifacts = if artifact { self.artifacts + 1 } else { self.artifacts.saturating_sub(1) };
     }
     fn fill_image(&mut self, _: &Image, _: &Matrix, _: f32, _: BlendMode) {}
     fn fill_image_mask(&mut self, _: &Image, _: &Matrix, _: &PaintState) {}
@@ -222,8 +237,12 @@ pub fn extract_chars(page: &Page) -> Vec<TextChar> {
 
 /// Plain text of a page.
 pub fn extract_text(page: &Page) -> String {
-    let chars = extract_chars(page);
-    let blocks = layout(&chars);
+    arrange_text(&extract_chars(page))
+}
+
+/// Characters as plain text, blocks being an empty line apart.
+pub fn arrange_text(chars: &[TextChar]) -> String {
+    let blocks = layout(chars);
     let mut out = String::new();
     for b in blocks {
         for l in b.lines {

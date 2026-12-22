@@ -652,17 +652,19 @@ fn pseudo(n: &str, arg: Option<&str>) -> Simple {
 // Rules
 
 /// What `@media` is asked about: the size of the page in pixels.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Media {
     pub width: f32,
     pub height: f32,
     /// For paper, rather than for a reader's screen.
     pub print: bool,
+    /// Features with values that somebody asked for.
+    pub features: Rc<Vec<(String, String)>>,
 }
 
 impl Default for Media {
     fn default() -> Media {
-        Media { width: 718.0, height: 1047.0, print: true }
+        Media { width: 718.0, height: 1047.0, print: true, features: Rc::default() }
     }
 }
 
@@ -794,7 +796,7 @@ impl Sheet {
             let on = match &kind[..] {
                 "media" => applies(rest, media),
                 "supports" => supports(rest),
-                "container" => applies(rest.find('(').map_or("", |i| &rest[i..]), &Media { print: true, ..*media }),
+                "container" => applies(rest.find('(').map_or("", |i| &rest[i..]), &Media { print: true, ..media.clone() }),
                 "document" | "scope" | "starting-style" => kind == "scope",
                 "layer" => {
                     let l = join(layer, if rest.is_empty() { "(anonymous)" } else { rest });
@@ -1162,6 +1164,9 @@ fn feature(t: &Tok, m: &Media) -> bool {
                     _ => false,
                 };
             }
+            if let Some((_, v)) = m.features.iter().find(|f| f.0 == **n) {
+                return first.ident() == Some(&v.to_ascii_lowercase()[..]);
+            }
             match (&**n, first) {
                 ("orientation", Tok::Ident(o)) => (&**o == "landscape") == (m.width > m.height),
                 ("width", v) => px(v) == Some(m.width),
@@ -1196,7 +1201,7 @@ mod tests {
 
     fn sheet(s: &str) -> Sheet {
         let mut h = Sheet::default();
-        h.add(s, &Media { width: 600.0, height: 900.0, print: true }, &|u| (u == "a.css").then(|| "i { top: 1px }".into()));
+        h.add(s, &Media { width: 600.0, height: 900.0, ..Media::default() }, &|u| (u == "a.css").then(|| "i { top: 1px }".into()));
         h
     }
 

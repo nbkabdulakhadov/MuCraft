@@ -39,7 +39,12 @@ pub enum Item {
     Link(Rect, Arc<str>),
     Place(f32, f32, Arc<str>),
     Heading(f32, u8, Arc<str>),
+    /// Where the element is that was asked for.
+    Spot(Rect),
 }
+
+/// The name of the element that was asked for.
+pub const PICK: &str = "mucraft:pick";
 
 fn solid(c: Color) -> PaintState {
     PaintState { paint: Paint::Solid([c[0], c[1], c[2]]), alpha: c[3] as f32 / 255.0, blend: BlendMode::Normal, ink: None }
@@ -113,7 +118,7 @@ pub fn draw(items: &[Item], dev: &mut dyn Device, ctm: &Matrix) {
             }
             Item::Group(area, alpha, blend) => dev.begin_group(m.transform_rect(area), true, false, *blend, *alpha),
             Item::EndGroup => dev.end_group(),
-            Item::Link(..) | Item::Place(..) | Item::Heading(..) => {}
+            Item::Link(..) | Item::Place(..) | Item::Heading(..) | Item::Spot(..) => {}
         }
     }
 }
@@ -204,6 +209,11 @@ pub struct Painter<'a> {
     depth: u32,
     /// Backgrounds and shadows are drawn.
     pub page: (f32, f32),
+    /// How far down the background of the page goes, if not to the end of
+    /// its part of the flow.
+    pub high: Option<f32>,
+    /// The styles of boxes whose background is left out.
+    pub bare: Vec<Rc<Style>>,
 }
 
 #[derive(Default)]
@@ -236,7 +246,7 @@ fn snap(r: Rect) -> Rect {
 
 impl<'a> Painter<'a> {
     pub fn new(pictures: &'a dyn Fn(&str) -> Option<Rc<Pic>>, page: (f32, f32)) -> Painter<'a> {
-        Painter { out: Vec::new(), range: (0.0, 0.0), shift: 0.0, pictures, filters: Vec::new(), link: None, depth: 0, page }
+        Painter { out: Vec::new(), range: (0.0, 0.0), shift: 0.0, pictures, filters: Vec::new(), link: None, depth: 0, page, high: None, bare: Vec::new() }
     }
 
     /// Draws what is on a page.
@@ -244,7 +254,7 @@ impl<'a> Painter<'a> {
         self.range = (pages.start(n), pages.start(n + 1));
         self.shift = self.range.0;
         if let Some(s) = back {
-            let r = Rect::new(0.0, 0.0, self.page.0, self.range.1 - self.range.0);
+            let r = Rect::new(0.0, 0.0, self.page.0, self.high.unwrap_or(self.range.1 - self.range.0));
             self.background(s, &r, &r, &[0.0; 4], &[0.0; 4], None);
         }
         self.context(root, true);
@@ -493,7 +503,7 @@ impl<'a> Painter<'a> {
         let here = p.y >= self.range.0 - 0.02 && p.y < self.range.1 - 0.02;
         if here {
             for n in &p.frag.names {
-                self.out.push(Item::Place(r.x0, r.y0, n.clone()));
+                self.out.push(if &**n == PICK { Item::Spot(r) } else { Item::Place(r.x0, r.y0, n.clone()) });
             }
             if let Some((l, t)) = &p.frag.heading {
                 self.out.push(Item::Heading(r.y0, *l, t.clone()));
@@ -522,7 +532,9 @@ impl<'a> Painter<'a> {
         self.shadows(o, &r, &c);
         let pad: [f32; 4] = std::array::from_fn(|i| (p.frag.frame[i] - o.border[i]).max(0.0));
         let clips_text = o.layers.iter().any(|l| l.clip == Area::Text);
-        self.background(s, &r, &r, &o.border, &pad, clips_text.then_some(p));
+        if !self.bare.iter().any(|b| Rc::ptr_eq(b, s)) {
+            self.background(s, &r, &r, &o.border, &pad, clips_text.then_some(p));
+        }
         self.borders(s, &r, &c, [true; 4]);
         if gap.is_some() {
             self.out.push(Item::Pop);
@@ -765,7 +777,7 @@ impl<'a> Painter<'a> {
         let s = &p.frag.style;
         let r = self.rect(p);
         for n in &p.frag.names {
-            self.out.push(Item::Place(r.x0, r.y0, n.clone()));
+            self.out.push(if &**n == PICK { Item::Spot(r) } else { Item::Place(r.x0, r.y0, n.clone()) });
         }
         if !s.text.visible {
             return;

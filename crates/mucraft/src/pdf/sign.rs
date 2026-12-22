@@ -40,6 +40,10 @@ pub struct SignOptions {
     pub certify: Option<u8>,
     /// Add validation data (certificates, OCSP/CRL) afterwards (PAdES LTV).
     pub ltv: bool,
+    /// The name of who signs, if not that in the certificate.
+    pub name: Option<String>,
+    /// A signature as PAdES has it (ETSI EN 319 142-1).
+    pub pades: bool,
     /// An image file that shows in the place of the words.
     pub image: Option<Arc<[u8]>>,
     /// Signing time (Unix); defaults to now.
@@ -48,7 +52,7 @@ pub struct SignOptions {
 
 impl Default for SignOptions {
     fn default() -> Self {
-        SignOptions { field: None, page: 0, rect: None, reason: None, location: None, contact: None, digest: HashAlg::Sha256, pss: false, tsa: None, certify: None, ltv: false, image: None, time: None }
+        SignOptions { field: None, page: 0, rect: None, reason: None, location: None, contact: None, digest: HashAlg::Sha256, pss: false, tsa: None, certify: None, ltv: false, name: None, pades: false, image: None, time: None }
     }
 }
 
@@ -156,7 +160,7 @@ fn sign_impl(doc: &Document, id: Option<&Identity>, opts: &SignOptions) -> Resul
         return Err(Error::Unsupported("signing encrypted documents".into()));
     }
     let t = opts.time.unwrap_or_else(x509::now);
-    let cn = id.map(|i| common_name(&i.cert.subject)).unwrap_or_default();
+    let cn = opts.name.clone().or_else(|| id.map(|i| common_name(&i.cert.subject))).unwrap_or_default();
     if opts.certify.is_some() {
         if id.is_none() {
             return Err(Error::Other("a document time stamp cannot certify".into()));
@@ -178,7 +182,11 @@ fn sign_impl(doc: &Document, id: Option<&Identity>, opts: &SignOptions) -> Resul
     let mut sd = Dict::new();
     sd.set(b"Type", Object::name(if id.is_some() { b"Sig" } else { b"DocTimeStamp" }));
     sd.set(b"Filter", Object::name(b"Adobe.PPKLite"));
-    sd.set(b"SubFilter", Object::name(if id.is_some() { b"adbe.pkcs7.detached" } else { b"ETSI.RFC3161" }));
+    sd.set(b"SubFilter", Object::name(match id {
+        Some(_) if opts.pades => b"ETSI.CAdES.detached",
+        Some(_) => b"adbe.pkcs7.detached",
+        None => b"ETSI.RFC3161",
+    }));
     sd.set(b"ByteRange", Object::from(vec![Object::Int(9_999_999_999); 4]));
     sd.set(b"Contents", Object::String(Arc::from(vec![0u8; reserve])));
     if let Some(p) = opts.certify {
@@ -343,7 +351,7 @@ fn sign_impl(doc: &Document, id: Option<&Identity>, opts: &SignOptions) -> Resul
             // Ed25519 in CMS uses SHA-512 for the message digest (RFC 8419).
             let h = if matches!(id.key, PrivateKey::Ed25519(_)) { HashAlg::Sha512 } else { opts.digest };
             let digest = h.digest(&[&out[..a], &out[b..]]);
-            build_cms(id, h, &digest, t, opts.pss, opts.tsa.as_deref())?
+            build_cms(id, h, &digest, (!opts.pades).then_some(t), opts.pss, opts.tsa.as_deref())?
         }
         None => tsp::request(opts.tsa.as_deref().unwrap_or(""), &[&out[..a], &out[b..]], opts.digest).map_err(Error::Other)?,
     };
@@ -407,19 +415,19 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Detached CMS SignedData over `digest` (RFC 5652 §5).
-fn build_cms(id: &Identity, h: HashAlg, digest: &[u8], t: i64, pss: bool, tsa: Option<&str>) -> Result<Vec<u8>> {
+fn build_cms(id: &Identity, h: HashAlg, digest: &[u8], t: Option<i64>, pss: bool, tsa: Option<&str>) -> Result<Vec<u8>> {
     const DATA: &str = "1.2.840.113549.1.7.1";
     let attr = |o: &str, v: Vec<u8>| seq(&[oid_der(o), set_of(&[v])]);
     let cert_hash = HashAlg::Sha256.digest(&[&id.cert.raw]);
     let issuer_serial = seq(&[id.cert.issuer_raw.clone(), tlv(0x02, &id.cert.serial)]);
     // ESS signingCertificateV2 (RFC 5035): SHA-256 is the default hash.
     let ess = seq(&[seq(&[seq(&[octets(&cert_hash), seq(&[seq(&[ctx(4, &id.cert.issuer_raw)]), tlv(0x02, &id.cert.serial)])])])]);
-    let attrs = vec![
+    let mut attrs = vec![
         attr("1.2.840.113549.1.9.3", oid_der(DATA)),
-        attr("1.2.840.113549.1.9.5", crate::crypt::asn1::time(t)),
         attr("1.2.840.113549.1.9.4", octets(digest)),
         attr("1.2.840.113549.1.9.16.2.47", ess),
     ];
+    attrs.extend(t.map(|t| attr("1.2.840.113549.1.9.5", crate::crypt::asn1::time(t))));
     let signed_attrs = set_of(&attrs);
     let (signature, sig_alg) = id.key.sign_message(h, &signed_attrs, pss).ok_or_else(|| Error::Other("signing failed".into()))?;
     let mut sa_implicit = signed_attrs.clone();

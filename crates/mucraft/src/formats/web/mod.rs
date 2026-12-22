@@ -20,7 +20,7 @@ pub mod value;
 
 use super::xml::Element;
 use super::{Flow, Heading, Info, Link, PagedDocument, Target};
-use crate::geom::Matrix;
+use crate::geom::{Matrix, Rect};
 use crate::render::device::Device;
 use css::{Decl, Media, Sheet};
 use fonts::Fonts;
@@ -56,6 +56,8 @@ pub struct WebDocument {
     kind: &'static str,
     pages: Vec<Page>,
     pub info: Info,
+    /// Headings become no bookmarks.
+    pub no_outline: bool,
     places: OnceLock<HashMap<Arc<str>, (usize, f32)>>,
 }
 
@@ -254,7 +256,7 @@ fn sheets(root: &Element, path: &str, load: Load, media: &Media, flow: &Flow) ->
 
 /// What `@page` rules say of the paper: for all pages, and for the first.
 /// They do not change the size when it is `given`.
-fn papers(sheet: &Sheet, usual: Paper, given: bool) -> (Paper, [f32; 4]) {
+fn papers(sheet: &Sheet, usual: Paper, given: bool, turn: bool) -> (Paper, [f32; 4]) {
     let mut p = Paper { w: usual.w / PT, h: usual.h / PT, margin: usual.margin.map(|m| m / PT) };
     let mut first = None;
     let u = value::Units { em: 16.0, rem: 16.0, ex: 8.0, ch: 8.0, lh: 18.0, vw: p.w, vh: p.h, color: color::BLACK };
@@ -324,12 +326,21 @@ fn papers(sheet: &Sheet, usual: Paper, given: bool) -> (Paper, [f32; 4]) {
     for r in sheet.pages.iter().filter(|r| r.pseudo.is_empty() && r.name.is_empty()) {
         read(&r.decls, &mut p, !given);
     }
+    if given && turn {
+        // Only which way the paper lies.
+        let mut own = Paper { w: 0.0, h: 0.0, margin: p.margin };
+        sheet.pages.iter().filter(|r| r.pseudo.is_empty() && r.name.is_empty()).for_each(|r| read(&r.decls, &mut own, true));
+        if own.w > 0.0 && own.w != own.h && p.w != p.h && (own.w > own.h) != (p.w > p.h) {
+            (p.w, p.h) = (p.h, p.w);
+        }
+    }
     let mut q = p;
     for r in sheet.pages.iter().filter(|r| r.pseudo == "first" && r.name.is_empty()) {
         read(&r.decls, &mut q, false);
         first = Some(q.margin);
     }
-    (p.w, p.h) = (p.w.clamp(40.0, 20_000.0), p.h.clamp(40.0, 20_000.0));
+    let least = if given { 1.0 } else { 40.0 };
+    (p.w, p.h) = (p.w.clamp(least, 20_000.0), p.h.clamp(least, 20_000.0));
     let fix = |m: &mut [f32; 4]| {
         // Some room for the text remains.
         m.iter_mut().for_each(|v| *v = v.max(0.0));
@@ -354,6 +365,53 @@ pub fn open_html(data: &[u8], dir: Option<std::path::PathBuf>, flow: &Flow) -> c
     let quirks = quirks_of(&super::html::decode(&data[..data.len().min(4096)]));
     let load = move |p: &str| -> Option<Vec<u8>> { std::fs::read(dir.as_ref()?.join(p)).ok() };
     Ok(WebDocument::open(&html, "index.html", &load, &Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks, flow }))
+}
+
+/// The same with `load` reading the files that it names.
+pub fn open_page(data: &[u8], load: Load, flow: &Flow) -> WebDocument {
+    let html = super::html::parse_html(&super::html::decode(data));
+    let quirks = quirks_of(&super::html::decode(&data[..data.len().min(4096)]));
+    WebDocument::open(&html, "index.html", load, &Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks, flow })
+}
+
+/// `11/1/26, 5:55 PM`, as browsers write the time of a print.
+fn today() -> String {
+    let t = crate::js::date::now_ms();
+    let Some(p) = crate::js::date::parts(t + crate::js::date::local_offset(t)) else { return String::new() };
+    let h = if p.hour % 12 == 0 { 12 } else { p.hour % 12 };
+    format!("{}/{}/{:02}, {h}:{:02} {}", p.month + 1, p.day, p.year % 100, p.min, if p.hour < 12 { "AM" } else { "PM" })
+}
+
+/// What goes into the margin at the top or at the bottom of a page.
+#[allow(clippy::too_many_arguments)]
+fn strip(template: &Element, bottom: bool, values: &[(&str, String)], size: (f32, f32), media: &Media, shared: &Arc<fonts::Shared>) -> Vec<Item> {
+    use super::xml::Node as Part;
+    fn styles(e: &Element, out: &mut Vec<Part>) {
+        match e.tag() {
+            "style" => out.push(Part::Element(e.clone())),
+            _ => e.elements().for_each(|c| styles(c, out)),
+        }
+    }
+    fn filled(e: &Element, values: &[(&str, String)]) -> Element {
+        let class = e.attr("class").unwrap_or("");
+        let value = class.split_ascii_whitespace().find_map(|c| values.iter().find(|v| v.0 == c));
+        let children = match value {
+            Some((_, v)) => vec![Part::Text(v.clone())],
+            None => e.children.iter().filter(|c| !matches!(c, Part::Element(e) if matches!(e.tag(), "style" | "script" | "link"))).map(|c| if let Part::Element(e) = c { Part::Element(filled(e, values)) } else { c.clone() }).collect(),
+        };
+        Element { name: e.name.clone(), attrs: e.attrs.clone(), children }
+    }
+    let make = |name: &str, style: &str, children: Vec<Part>| Element { name: name.into(), attrs: vec![("style".into(), style.into())], children };
+    let mut head = Vec::new();
+    styles(template, &mut head);
+    let body = filled(template.find("body").unwrap_or(template), values);
+    let place = if bottom { "bottom: 0; padding-bottom: 0.4cm; align-items: flex-end" } else { "top: 0; padding-top: 0.4cm; align-items: flex-start" };
+    let strip = make("div", &format!("position: absolute; left: 0; width: 100%; box-sizing: border-box; display: flex; {place}"), body.children);
+    let html = make("html", "font-size: 10px; margin: 0", vec![Part::Element(make("head", "", head)), Part::Element(make("body", "margin: 0", vec![Part::Element(strip)]))]);
+    // As high as the page, of which the strip has the top or the bottom.
+    let flow = Flow { size: Some(size), margin: [Some(0.0); 4], screen: !media.print, features: media.features.to_vec(), ..Flow::default() };
+    let o = Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks: 0, flow: &flow };
+    lay_out(&html, "header.html", &|_| None, &o, shared).into_iter().next().map(|p| p.items).unwrap_or_default()
 }
 
 /// A formula as a picture.
@@ -388,7 +446,7 @@ pub fn formula(e: &Element, s: &Style) -> Option<Pic> {
 impl WebDocument {
     /// Lays out one file of HTML; `load` reads those that it names.
     pub fn open(html: &Element, path: &str, load: Load, o: &Options) -> WebDocument {
-        let mut d = WebDocument { kind: o.kind, pages: Vec::new(), info: Info::default(), places: OnceLock::new() };
+        let mut d = WebDocument { kind: o.kind, pages: Vec::new(), info: Info::default(), no_outline: o.flow.no_outline, places: OnceLock::new() };
         d.info.title = html.find("title").map(|t| t.text().split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
         fn metas(e: &Element, info: &mut Info) {
             if e.tag() == "meta" {
@@ -410,7 +468,7 @@ impl WebDocument {
 
     /// Books of several files, each on pages of its own.
     pub fn chapters(title: String, author: String, spine: &[String], load: Load, o: &Options) -> WebDocument {
-        let mut d = WebDocument { kind: o.kind, pages: Vec::new(), info: Info { title, author, ..Info::default() }, places: OnceLock::new() };
+        let mut d = WebDocument { kind: o.kind, pages: Vec::new(), info: Info { title, author, ..Info::default() }, no_outline: o.flow.no_outline, places: OnceLock::new() };
         let shared = Arc::new(fonts::Shared::default());
         // Chapters have nothing to do with each other.
         for p in crate::codec::par_map(&spine.iter().collect::<Vec<_>>(), |p| {
@@ -446,18 +504,25 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
     }
     // The paper decides what rules apply, and rules what paper it is.
     let usual = o.usual();
-    let mut media = Media { width: (usual.w - usual.margin[1] - usual.margin[3]) / PT, height: (usual.h - usual.margin[0] - usual.margin[2]) / PT, print: o.print };
+    let zoom = o.flow.scale.filter(|s| *s > 0.0).unwrap_or(1.0);
+    let mut media = Media { width: (usual.w - usual.margin[1] - usual.margin[3]) / PT / zoom, height: (usual.h - usual.margin[0] - usual.margin[2]) / PT / zoom, print: o.print && !o.flow.screen, features: Rc::new(o.flow.features.clone()) };
     let (mut sheet, mut text) = sheets(html, &base, load, &media, o.flow);
-    let (paper, first) = papers(&sheet, usual, o.flow.size.is_some() && !o.flow.prefer_css);
+    if o.flow.no_page_rules {
+        sheet.pages.clear();
+    }
+    let (paper, first) = papers(&sheet, usual, o.flow.size.is_some() && !o.flow.prefer_css, o.flow.css_turns);
     // Whole pixels, as browsers print: what flows has the one that is
     // begun, too, what is placed on the sheet has not.
     let whole = |v: f32| if o.print { (v - 0.01).ceil() } else { v };
-    let room = (paper.w - paper.margin[1] - paper.margin[3], paper.h - paper.margin[0] - paper.margin[2]);
+    let room = ((paper.w - paper.margin[1] - paper.margin[3]) / zoom, (paper.h - paper.margin[0] - paper.margin[2]) / zoom);
     let size = (whole(room.0), whole(room.1));
     let view = if o.print { ((room.0 + 0.01).floor(), (room.1 + 0.01).floor()) } else { room };
     if (view.0 - media.width).abs() > 0.1 || (view.1 - media.height).abs() > 0.1 {
         (media.width, media.height) = view;
         (sheet, text) = sheets(html, &base, load, &media, o.flow);
+        if o.flow.no_page_rules {
+            sheet.pages.clear();
+        }
     }
     let mut fonts = Fonts::new(shared.clone());
     fonts.serif = !o.print;
@@ -473,8 +538,9 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
         wrapped
     };
     let dom = Dom::new(html);
-    let mut maker = Maker::new(&dom, &o.first_rules(), sheet, text, &fonts, load, &base, media, o.quirks);
+    let mut maker = Maker::new(&dom, &o.first_rules(), sheet, text, &fonts, load, &base, media.clone(), o.quirks);
     maker.plain = o.flow.plain;
+    maker.pick = css::selectors(&o.flow.pick).iter().find_map(|s| (0..dom.len()).find(|e| dom.matches(s, *e)));
     let mut root = maker.make();
     boxes::arrange(&mut root);
     if o.quirks > 1 {
@@ -500,21 +566,37 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
         (flow, fixed) = engine.run(&root);
     }
     let height = size.1 / scale;
-    let first_height = whole(paper.h - first[0] - first[2]) / scale;
-    let pages = page::Pages::new(first_height, height);
-    let (placed, _) = page::set(&flow, 0.0, 0.0, &pages);
-    let fixed: Vec<page::Placed> = fixed.iter().map(|k| page::set(&k.frag, k.x, k.y, &page::Pages::new(1e9, 1e9)).0).collect();
-    let count = pages.number((placed.h.max(content_end(&placed, 0)) - 0.5).max(0.0)) + 1;
+    let first_height = whole((paper.h - first[0] - first[2]) / zoom) / scale;
+    let mut pages = page::Pages::new(first_height, height);
+    let (mut placed, _) = page::set(&flow, 0.0, 0.0, &pages);
+    let (mut paper, mut first) = (paper, first);
+    if let Some(least) = o.flow.one_page {
+        pages = page::Pages::endless();
+        placed = page::set(&flow, 0.0, 0.0, &pages).0;
+        first = paper.margin;
+        let end = placed.h.max(content_end(&placed, 0)).ceil() * scale * zoom;
+        paper.h = (end + first[0] + first[2]).max(least / PT);
+        pages = page::Pages::endless();
+    }
+    // From here on both sizes in one.
+    let scale = scale * zoom;
+    let fixed: Vec<page::Placed> = fixed.iter().map(|k| page::set(&k.frag, k.x, k.y, &page::Pages::endless()).0).collect();
+    let count = if o.flow.one_page.is_some() { 1 } else { pages.number((placed.h.max(content_end(&placed, 0)) - 0.5).max(0.0)) + 1 };
     let pictures = |u: &str| maker.picture(u);
     // The background of the root is that of the page.
-    let back = [Some(&root), root.kids.iter().find(|k| k.style.own.display != Display::Inline && matches!(k.kind, Kind::Box))].into_iter().flatten().map(|n| &n.style).find(|s| s.own.back[3] > 0 || !s.own.layers.is_empty()).cloned();
+    let back = [Some(&root), root.kids.iter().find(|k| k.style.own.display != Display::Inline && matches!(k.kind, Kind::Box))].into_iter().flatten().map(|n| &n.style).find(|s| s.own.back[3] > 0 || !s.own.layers.is_empty()).filter(|_| !o.flow.no_canvas).cloned();
+    let bare: Vec<Rc<Style>> = if o.flow.no_canvas { [Some(&root), root.kids.iter().find(|k| matches!(k.kind, Kind::Box))].into_iter().flatten().map(|n| n.style.clone()).collect() } else { Vec::new() };
     for n in 0..count {
         let m = (if n == 0 { first } else { paper.margin }).map(|v| if o.print { v.round() } else { v });
-        let mut p = paint::Painter::new(&pictures, (width, height));
+        // On one page the background goes to its end.
+        let high = if o.flow.one_page.is_some() { (paper.h - m[0] - m[2]) / scale } else { height };
+        let mut p = paint::Painter::new(&pictures, (width, high));
+        p.high = o.flow.one_page.map(|_| high);
+        p.bare = bare.clone();
         p.page(&placed, &fixed, &pages, n, back.as_deref());
         let mut items = vec![Item::Space(Matrix::new(PT * scale, 0.0, 0.0, PT * scale, m[3] * PT, m[0] * PT))];
         let mut cut = crate::raster::path::Path::new();
-        cut.rect(-m[3] / scale, 0.0, paper.w / scale, pages.start(n + 1) - pages.start(n));
+        cut.rect(-m[3] / scale, 0.0, paper.w / scale, if o.flow.one_page.is_some() { high } else { pages.start(n + 1) - pages.start(n) });
         items.push(Item::Clip(cut, false));
         if n == 0 {
             items.push(Item::Place(0.0, 0.0, format!("{base}#").into()));
@@ -525,6 +607,17 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
         pages_out.push(Page { size: (paper.w * PT, paper.h * PT), items, text: page_text(&placed, pages.start(n), pages.start(n + 1)) });
     }
     margins(&mut pages_out, &pages_rules, &maker, &fonts, &paper, &first, &pictures);
+    let strips: Vec<(Element, bool)> = [(&o.flow.header, false), (&o.flow.footer, true)].into_iter().filter(|s| !s.0.trim().is_empty()).map(|(t, b)| (super::html::parse_html(t), b)).collect();
+    if !strips.is_empty() {
+        let title = html.find("title").map(|t| t.text().split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+        let (count, date) = (pages_out.len(), today());
+        for (n, p) in pages_out.iter_mut().enumerate() {
+            let values = [("date", date.clone()), ("title", title.clone()), ("url", o.flow.url.clone()), ("pageNumber", (n + 1).to_string()), ("totalPages", count.to_string())];
+            for (t, bottom) in &strips {
+                p.items.extend(strip(t, *bottom, &values, p.size, &media, shared));
+            }
+        }
+    }
     pages_out
 }
 
@@ -621,9 +714,9 @@ fn margins(pages: &mut [Page], rules: &[css::PageRule], maker: &Maker, fonts: &F
                 _ => down,
             };
             let y = area.1 + frame[0] + ((area.3 - f.h - frame[0] - frame[2]) * down).max(0.0);
-            let (b, _) = page::set(&f, area.0 + frame[3], y, &page::Pages::new(1e9, 1e9));
+            let (b, _) = page::set(&f, area.0 + frame[3], y, &page::Pages::endless());
             let mut p = paint::Painter::new(pictures, (paper.w, paper.h));
-            p.page(&b, &[], &page::Pages::new(1e9, 1e9), 0, None);
+            p.page(&b, &[], &page::Pages::endless(), 0, None);
             let page = &mut pages[n];
             page.items.push(Item::Space(Matrix::scale(PT, PT)));
             page.items.append(&mut p.out);
@@ -709,6 +802,23 @@ fn page_text(p: &page::Placed, from: f32, to: f32) -> String {
     out
 }
 
+impl WebDocument {
+    /// Where the element is that was asked for: its page and place, in
+    /// points.
+    pub fn picked(&self) -> Option<(usize, Rect)> {
+        self.pages.iter().enumerate().find_map(|(i, p)| {
+            let mut found = None;
+            walk(&p.items, &mut |it, at| {
+                if let Item::Spot(r) = it {
+                    let r = at.transform_rect(r);
+                    found = Some(found.map_or(r, |f: Rect| f.union(&r)));
+                }
+            });
+            found.filter(|r| r.width() > 0.0 && r.height() > 0.0).map(|r| (i, r))
+        })
+    }
+}
+
 impl PagedDocument for WebDocument {
     fn format(&self) -> &'static str {
         self.kind
@@ -758,6 +868,9 @@ impl PagedDocument for WebDocument {
     }
     fn headings(&self) -> Vec<Heading> {
         let mut v = Vec::new();
+        if self.no_outline {
+            return v;
+        }
         for (page, p) in self.pages.iter().enumerate() {
             walk(&p.items, &mut |it, at| {
                 if let Item::Heading(y, level, title) = it {
@@ -944,6 +1057,39 @@ mod tests {
         };
         assert_eq!(filled(base.clone()), (1, 1));
         assert_eq!(filled(Flow { plain: true, ..base }), (0, 0));
+    }
+
+    #[test]
+    fn printed_as_asked() {
+        let html = "<!doctype html><title>The title</title><style>@page { size: 400px 300px; margin: 40px } body { margin: 0; background: lime } #b { background: red; width: 100px; height: 50px; margin-top: 20px } @media screen { #b { width: 50px } } @media (prefers-color-scheme: dark) { #b { height: 10px } }</style><div id=b></div><h1>Head</h1>";
+        let with = |f: Flow| open_page(html.as_bytes(), &|_| None, &f);
+        let base = Flow { size: Some((300.0, 225.0)), ..Flow::default() };
+        let plain = with(base.clone());
+        assert_eq!((fills(&plain, 0, RED), plain.headings().len()), (vec![[40, 60, 100, 50]], 1));
+        assert_eq!(fills(&with(Flow { scale: Some(0.5), ..base.clone() }), 0, RED), [[40, 50, 50, 25]]);
+        assert_eq!(fills(&with(Flow { screen: true, ..base.clone() }), 0, RED)[0][2], 50);
+        assert_eq!(fills(&with(Flow { features: vec![("prefers-color-scheme".into(), "dark".into())], ..base.clone() }), 0, RED)[0][3], 10);
+        assert!(!fills(&plain, 0, LIME).is_empty() && fills(&with(Flow { no_canvas: true, ..base.clone() }), 0, LIME).is_empty());
+        // The paper lies as the rule says.
+        assert_eq!(with(Flow { size: Some((225.0, 300.0)), ..base.clone() }).page_size(0), (225.0, 300.0));
+        assert_eq!(with(Flow { size: Some((225.0, 300.0)), css_turns: true, ..base.clone() }).page_size(0), (300.0, 225.0));
+        let long = format!("{html}<div style='height: 2000px'></div>");
+        let one = open_page(long.as_bytes(), &|_| None, &Flow { one_page: Some(0.0), ..base.clone() });
+        assert!(one.page_count() == 1 && one.page_size(0).1 > 1500.0);
+        let picked = with(Flow { pick: "div, h1".into(), ..base.clone() }).picked().unwrap();
+        assert_eq!((picked.0, picked.1), (0, Rect::new(30.0, 45.0, 105.0, 82.5)));
+        let d = with(Flow { header: "<style>p { color: red }</style><p class=x><span class=pageNumber></span>/<span class=totalPages>?</span> <b class=title></b></p>".into(), footer: "<p style='margin-left: auto'>end</p>".into(), no_outline: true, ..base });
+        let mut texts = Vec::new();
+        walk(&d.pages[0].items, &mut |i, m| {
+            if let Item::Text { run, .. } = i {
+                let s: String = run.glyphs.iter().filter_map(|g| run.font.unicode(g.code, g.len as usize)).collect();
+                texts.push((s, run.glyphs[0].trm.concat(m).f, run.glyphs[0].trm.concat(m).e));
+            }
+        });
+        assert!(d.headings().is_empty());
+        let at = |s: &str| texts.iter().find(|t| t.0.contains(s)).unwrap_or_else(|| panic!("{s}: {texts:?}"));
+        assert!(at("The").1 < 40.0 && at("end").1 > 190.0 && at("end").2 > 250.0, "{texts:?}");
+        assert!(texts.iter().any(|t| t.0.starts_with('1')));
     }
 
     #[test]

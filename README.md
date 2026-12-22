@@ -12,6 +12,7 @@ It is a clean-room alternative to MuPDF: written from the public specifications,
 - **Draws** pages as images and **extracts** their text
 - **Converts** any of these to PDF, with the text still searchable
 - **Edits** PDF: clean, merge, linearize, fill forms, redact, run JavaScript
+- **Serves** all this over HTTP with the routes of Gotenberg: `mucraft serve`, see [docs/server.md](docs/server.md)
 - **Signs** PDF and verifies signatures, with time stamps and revocation checks
 
 Everything in detail: [docs/features.md](docs/features.md)

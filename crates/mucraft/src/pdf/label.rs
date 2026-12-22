@@ -44,16 +44,18 @@ pub struct Line {
 /// that has all the letters, or in installed fonts.
 pub fn lines(texts: &[String], font: &str, size: f32, color: [u8; 3]) -> Result<(Document, Vec<Line>), String> {
     let bytes: Option<Vec<Vec<u8>>> = STANDARD.contains(&font).then(|| texts.iter().map(|s| s.chars().map(western).collect()).collect()).flatten();
-    let doc = match bytes {
-        Some(b) => plain(&b, font, size, color),
-        None => shaped(texts, font, size, color)?,
+    // The first glyph of an installed font is for what it does not have; in
+    // standard fonts it can be a letter.
+    let (doc, installed) = match bytes {
+        Some(b) => (plain(&b, font, size, color), false),
+        None => (shaped(texts, font, size, color)?, true),
     };
     let mut out = Vec::new();
     for i in 0..texts.len() {
         let page = doc.page(i).map_err(|e| e.to_string())?;
         let mut ink = Ink::default();
         crate::render::run_page(&page, &mut ink, shown(&page), false);
-        if let Some(c) = ink.missing {
+        if let Some(c) = ink.missing.filter(|_| installed) {
             return Err(format!("no installed font has the character \"{c}\""));
         }
         let to = shown(&page).concat(&Matrix::translate(-ink.from, -ink.line));

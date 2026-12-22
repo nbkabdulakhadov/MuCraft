@@ -6,8 +6,10 @@
 
 mod about;
 mod forms;
+mod last;
 mod pages;
 mod print;
+pub mod read;
 pub mod select;
 mod stamps;
 
@@ -107,7 +109,7 @@ const fn need(name: &'static str, kind: Kind, help: &'static str) -> Opt {
 const DROP: Opt = opt("dropSignatures", Kind::Flag, "take the signatures of a signed file away; how they look stays on the page");
 
 /// All operations.
-pub const OPS: &[&[Op]] = &[pages::OPS, stamps::OPS, about::OPS, print::OPS, forms::OPS];
+pub const OPS: &[&[Op]] = &[pages::OPS, stamps::OPS, about::OPS, print::OPS, forms::OPS, last::OPS];
 
 pub fn find(name: &str) -> Option<&'static Op> {
     OPS.iter().flat_map(|o| o.iter()).find(|o| o.name == name)
@@ -462,7 +464,7 @@ pub fn run_with(stages: &[Stage], files: &[File], password: &str) -> Res<Vec<Fil
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// A document whose page `i` is `100 + i` wide and says so, with a

@@ -119,13 +119,13 @@ Tayyor: `qpdf --check` barcha natijalardan o'tadi, shifrlangan fayl qpdf va pdf.
 
 ### 3. HTTP server va pipe
 
-- ☐ `mucraft serve`: HTTP/1.1, multipart, navbat va concurrency chegarasi, timeout, graceful shutdown
-- ☐ Tizim route'lari: `/`, `/health`, `/version`, `/debug`, `/metrics`, `/openapi.yaml`
-- ☐ Pipe runner: 28 stage, tartib qoidalari, `dropSignatures`, bitta PDF yoki ZIP javob
-- ☐ `/forms/pdf/{op}`, `info`, `metadata`, `bookmarks`, `attachments`, `form`
+- ☑ `mucraft serve`: HTTP/1.1, multipart, navbat va concurrency chegarasi, timeout, graceful shutdown
+- ☑ Tizim route'lari: `/`, `/health`, `/version`, `/debug`, `/metrics`, `/openapi.yaml`
+- ☑ Pipe runner: 28 stage, tartib qoidalari, `dropSignatures`, bitta PDF yoki ZIP javob
+- ☑ `/forms/pdf/{op}`, `info`, `metadata`, `bookmarks`, `attachments`, `form`
 - ☐ `/forms/libreoffice/convert`: sahifa, kontent, rasm, watermark va viewer maydonlari
-- ☐ HTML va Markdown route'lari: sahifa maydonlari, header/footer, `{{ toHTML }}`, screenshot (PNG, JPEG, WebP)
-- ☐ `Gotenberg-Trace`, log formatlari
+- ☑ HTML va Markdown route'lari: sahifa maydonlari, header/footer, `{{ toHTML }}`, screenshot (PNG, JPEG, WebP)
+- ☑ `Gotenberg-Trace`, log formatlari
 
 Office maydonlari orasida konvertorning o'zida yangi ish talab qiladiganlari: `showTrackedChanges`, `exportNotes*`, `exportHiddenSlides`, `exportFormFields`, `updateIndexes`, `useTransitionEffects`.
 

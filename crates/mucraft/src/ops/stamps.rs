@@ -164,7 +164,9 @@ fn put(t: &Task, e: &mut Edit, pages: &[usize], which: impl Fn(usize) -> Stamp) 
         things.extend(seen.clone().map(|g| (&b"ExtGState"[..], g)));
         e.draw(p, false, &things, |n| {
             let state = n.get(1).map_or(String::new(), |g| format!("/{g} gs "));
-            places.iter().map(|m| format!("q {state}{} cm /{} Do Q\n", matrix(&s.to.concat(m).concat(&back)), n[0])).collect()
+            let all: String = places.iter().map(|m| format!("q {state}{} cm /{} Do Q\n", matrix(&s.to.concat(m).concat(&back)), n[0])).collect();
+            // It is not what the page says.
+            format!("/Artifact BMC\n{all}EMC\n")
         });
     }
     Ok(())

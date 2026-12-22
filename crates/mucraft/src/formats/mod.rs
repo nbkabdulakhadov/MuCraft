@@ -8,7 +8,7 @@ mod entities;
 pub mod html;
 mod htmltree;
 pub mod image_doc;
-mod markdown;
+pub(crate) mod markdown;
 pub mod office;
 mod palm;
 pub mod ps;
@@ -49,6 +49,48 @@ pub struct Flow {
     pub css: String,
     /// The document's own style rules are left out.
     pub plain: bool,
+    /// The paper lies the way that the rules say, also when its size is given.
+    pub css_turns: bool,
+    /// How large everything is drawn, 1 being as usual (web pages only, as
+    /// all that follows).
+    pub scale: Option<f32>,
+    /// Rules for screens apply, not those for paper.
+    pub screen: bool,
+    /// What media rules find: `prefers-color-scheme` and `dark`, say.
+    pub features: Vec<(String, String)>,
+    /// The background of the page itself is left out.
+    pub no_canvas: bool,
+    /// Pages of HTML that go into the margins of every page, at the top and
+    /// at the bottom. Elements of the classes `date`, `title`, `url`,
+    /// `pageNumber` and `totalPages` get these values.
+    pub header: String,
+    pub footer: String,
+    pub url: String,
+    /// All on one page as high as is needed, but at least so many points.
+    pub one_page: Option<f32>,
+    /// Headings do not become bookmarks.
+    pub no_outline: bool,
+    /// What `@page` rules say does not count.
+    pub no_page_rules: bool,
+    /// The element whose place is asked for, as a CSS selector.
+    pub pick: String,
+
+    // Of documents with pages of their own:
+    /// The paper sideways.
+    pub landscape: bool,
+    /// What opens a protected document.
+    pub password: String,
+    /// Each sheet of a spreadsheet on one page.
+    pub whole_sheets: bool,
+    /// Changes that were tracked are marked, not accepted.
+    pub tracked: bool,
+    /// With the slides that are hidden.
+    pub hidden_slides: bool,
+    /// With pages for the notes to slides, or with these only.
+    pub notes: bool,
+    pub only_notes: bool,
+    /// Comments become annotations.
+    pub comments: bool,
 }
 
 /// A paginated non-PDF document.
@@ -73,6 +115,11 @@ pub trait PagedDocument: Send + Sync {
     }
     fn info(&self) -> Info {
         Info::default()
+    }
+    /// Fonts that it asks for and that are not there, nor any that is as
+    /// wide.
+    fn missing_fonts(&self) -> Vec<String> {
+        Vec::new()
     }
     /// Caches that rendering its pages may share.
     fn caches(&self) -> Option<&DocCaches> {
@@ -226,6 +273,14 @@ impl AnyDocument {
             return Ok(AnyDocument::Other(office::plain::open(&shared, flow)?));
         }
         Err(Error::Unsupported("unknown document format".into()))
+    }
+
+    /// Fonts that it asks for and that are not there.
+    pub fn missing_fonts(&self) -> Vec<String> {
+        match self {
+            AnyDocument::Pdf(_) => Vec::new(),
+            AnyDocument::Other(d) => d.missing_fonts(),
+        }
     }
 
     pub fn page_count(&self) -> usize {

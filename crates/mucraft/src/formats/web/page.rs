@@ -51,9 +51,17 @@ pub struct Pages {
 
 const TINY: f32 = 0.05;
 
+/// The height of a page that has no end.
+const ENDLESS: f32 = 1e9;
+
 impl Pages {
     pub fn new(first: f32, rest: f32) -> Pages {
         Pages { first, rest, head: 0.0, foot: 0.0, columns: false }
+    }
+
+    /// One page that everything is on, whatever breaks there are.
+    pub fn endless() -> Pages {
+        Pages::new(ENDLESS, ENDLESS)
     }
 
     /// The page that a height is on.
@@ -126,7 +134,7 @@ fn lead(f: &Frag, depth: u32) -> f32 {
 }
 
 fn forced(b: Break, p: &Pages) -> bool {
-    if p.columns { matches!(b, Break::Column) } else { matches!(b, Break::Page | Break::Left | Break::Right) }
+    if p.columns { matches!(b, Break::Column) } else { p.rest < ENDLESS && matches!(b, Break::Page | Break::Left | Break::Right) }
 }
 
 /// Places a box at `(x, y)` or on a page after that. Returns it, and how

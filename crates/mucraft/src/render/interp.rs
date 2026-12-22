@@ -237,6 +237,8 @@ pub struct Interp<'a> {
     depth: u32,
     hidden: u32,
     mc: Vec<bool>,
+    /// How deep the marked content is that is an artifact.
+    artifacts: Vec<u32>,
     base_ctm: Matrix,
     forced_color: bool,
     oc: Arc<OcConfig>,
@@ -293,6 +295,7 @@ impl<'a> Interp<'a> {
             clip_runs: Vec::new(),
             depth: 0,
             hidden: 0,
+            artifacts: Vec::new(),
             mc: Vec::new(),
             base_ctm: ctm,
             forced_color: false,
@@ -906,8 +909,12 @@ impl<'a> Interp<'a> {
                 }
             }
             // Marked content
-            b"BMC" => self.mc.push(false),
+            b"BMC" => {
+                self.mark(ops);
+                self.mc.push(false)
+            }
             b"BDC" => {
+                self.mark(ops);
                 let mut hide = false;
                 if ops.first().map(|o| o.is_name(b"OC")).unwrap_or(false) {
                     let props = match ops.get(1) {
@@ -925,12 +932,24 @@ impl<'a> Interp<'a> {
                 self.mc.push(hide);
             }
             b"EMC" => {
+                if self.artifacts.last() == Some(&(self.mc.len() as u32)) {
+                    self.artifacts.pop();
+                    self.dev.marked(false);
+                }
                 if let Some(true) = self.mc.pop() {
                     self.hidden = self.hidden.saturating_sub(1);
                 }
             }
             b"MP" | b"DP" | b"BX" | b"EX" => {}
             _ => {}
+        }
+    }
+
+    /// Notes marked content that is an artifact.
+    fn mark(&mut self, ops: &[Object]) {
+        if ops.first().is_some_and(|o| o.is_name(b"Artifact")) {
+            self.artifacts.push(self.mc.len() as u32 + 1);
+            self.dev.marked(true);
         }
     }
 
@@ -1213,11 +1232,15 @@ impl<'a> Interp<'a> {
         self.base_ctm = ctm;
         self.depth += 1;
         let saved_mc = std::mem::take(&mut self.mc);
+        let outer = std::mem::take(&mut self.artifacts);
         let saved_text = (self.tm, self.tlm);
         self.run(&content, res.as_ref());
         self.tm = saved_text.0;
         self.tlm = saved_text.1;
         let inner_mc = std::mem::replace(&mut self.mc, saved_mc);
+        for _ in std::mem::replace(&mut self.artifacts, outer) {
+            self.dev.marked(false);
+        }
         // Unbalanced BDC inside the form: undo its hiding.
         for h in inner_mc {
             if h {

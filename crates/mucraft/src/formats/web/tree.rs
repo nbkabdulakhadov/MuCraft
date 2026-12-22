@@ -174,7 +174,11 @@ impl<'a> Dom<'a> {
         at
     }
 
-    fn matches(&self, s: &Selector, e: usize) -> bool {
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn matches(&self, s: &Selector, e: usize) -> bool {
         self.part(s, 0, e)
     }
 
@@ -360,6 +364,8 @@ pub struct Maker<'a> {
     old: bool,
     /// Without the styles of elements.
     pub plain: bool,
+    /// The element whose place is asked for.
+    pub pick: Option<usize>,
 }
 
 /// The sheet of the browser itself.
@@ -379,7 +385,7 @@ impl<'a> Maker<'a> {
             let x = Index::new(&s);
             (s, x)
         });
-        Maker { dom, sheets, fonts, load, path: path.into(), media, rem: 16.0, counters: Vec::new(), level: 0, quotes: 0, pics: RefCell::default(), css, depth: 0, old: quirks > 1, plain: false }
+        Maker { dom, sheets, fonts, load, path: path.into(), media, rem: 16.0, counters: Vec::new(), level: 0, quotes: 0, pics: RefCell::default(), css, depth: 0, old: quirks > 1, plain: false, pick: None }
     }
 
     /// The declarations for an element (or for a part that rules add to
@@ -596,6 +602,9 @@ impl<'a> Maker<'a> {
         let id = it.id.or_else(|| el.attr("name").filter(|_| it.tag == "a"));
         if let Some(id) = id.filter(|i| !i.is_empty()) {
             n.names.push(format!("{}#{id}", self.path).into());
+        }
+        if self.pick == Some(e) {
+            n.names.push(super::paint::PICK.into());
         }
         if let Some(l) = it.tag.strip_prefix('h').and_then(|l| l.parse::<u8>().ok()).filter(|l| (1..=6).contains(l)) {
             let t = el.text().split_whitespace().collect::<Vec<_>>().join(" ");

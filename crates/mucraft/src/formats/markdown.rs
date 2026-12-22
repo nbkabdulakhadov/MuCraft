@@ -18,6 +18,11 @@ const CSS: &str = "body{font-family:sans-serif;font-size:11pt;line-height:1.45}c
 
 /// A page of HTML from Markdown.
 pub fn to_html(text: &str) -> String {
+    format!("<!DOCTYPE html><html><head><style>{CSS}</style></head><body>{}</body></html>", fragment(text))
+}
+
+/// What goes into the body of such a page.
+pub fn fragment(text: &str) -> String {
     let text = text.trim_start_matches('\u{FEFF}').replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ");
     let mut lines: Vec<&str> = text.split('\n').collect();
     // What some tools keep before the text.
@@ -34,9 +39,8 @@ pub fn to_html(text: &str) -> String {
         }
         None => true,
     });
-    let mut out = format!("<!DOCTYPE html><html><head><style>{CSS}</style></head><body>");
+    let mut out = String::new();
     blocks(&mut out, &lines, &refs, 0, false);
-    out.push_str("</body></html>");
     out
 }
 

@@ -123,6 +123,9 @@ pub trait Device {
     /// drawn separately); used by text extraction.
     fn ignore_text(&mut self, _run: &TextRun) {}
 
+    /// Content that belongs to the page, not to what it says, starts or
+    /// ends: headers, page numbers and the like.
+    fn marked(&mut self, _artifact: bool) {}
     /// Told of each image that is an object before it is decoded; returns
     /// whether it is wanted.
     fn image_object(&mut self, _id: ObjRef, _ctm: &Matrix) -> bool {
