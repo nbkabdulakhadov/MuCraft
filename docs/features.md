@@ -123,6 +123,8 @@ MuCraft aims to be a permissively licensed alternative to MuPDF, with comparable
 ## Network
 
 - TLS 1.3 client (RFC 8446; no older versions): X25519 and P-256 key agreement, AES-128/256-GCM (with the processor's AES and carry-less multiplication where it has them) and ChaCha20-Poly1305, servers with ECDSA, RSA-PSS and Ed25519 keys, retries with a cookie or another key agreement, key updates. The certificate must be for the host (names, wildcards, addresses) and lead to an authority of the system's CA bundle, or of the file `SSL_CERT_FILE` names, with validity, CA flags, path lengths, key uses, name constraints and critical extensions checked; SHA-1 signatures and RSA keys under 2048 bits are refused.
+- HTTP client: connections kept and used again, redirects (sign-in headers and cookies stay with their origin), cookies with domain, path and expiry, headers for some addresses only, gzip, deflate and Brotli, chunked answers, international host names. Rules say which addresses may be loaded: allow and deny lists, private or public networks; the address that a name has when it is connected to counts, so that a name cannot change in between.
+- Web pages: stylesheets and pictures load side by side, fonts when a character that they are for is shown (`unicode-range`).
 
 ## JavaScript
 

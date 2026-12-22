@@ -295,11 +295,16 @@ fn copy_match(out: &mut [u8], op: usize, dist: usize, len: usize) {
     }
 }
 
-/// Grows the zero-initialised output region so that at least `min_len` bytes are addressable.
+/// Grows the zero-initialised output region so that at least `min_len` bytes are addressable;
+/// fails when that is more than `most`.
 #[cold]
-fn grow(out: &mut Vec<u8>, min_len: usize) {
+fn grow(out: &mut Vec<u8>, min_len: usize, most: usize) -> Result<(), FilterError> {
+    if min_len > most {
+        return Err(err("too much data"));
+    }
     let new_len = out.len().saturating_mul(2).max(min_len).max(4096);
-    out.resize(new_len, 0);
+    out.resize(new_len.min(most), 0);
+    Ok(())
 }
 
 struct Inflater<'a> {
@@ -312,6 +317,8 @@ struct Inflater<'a> {
     /// Zero-initialised output region; `out[..op]` is the decoded data.
     out: Vec<u8>,
     op: usize,
+    /// The most bytes that may come out.
+    most: usize,
 }
 
 impl<'a> Inflater<'a> {
@@ -386,7 +393,7 @@ impl<'a> Inflater<'a> {
         let p = p + 4;
         let n = (len as usize).min(d.len() - p);
         if self.op + n > self.out.len() {
-            grow(&mut self.out, self.op + n + FAST_OUT_MARGIN);
+            grow(&mut self.out, self.op + n + FAST_OUT_MARGIN, self.most)?;
         }
         self.out[self.op..self.op + n].copy_from_slice(&d[p..p + n]);
         self.op += n;
@@ -498,7 +505,9 @@ impl<'a> Inflater<'a> {
             // ------------------------------- fast path -------------------------------
             if pos + FAST_IN_MARGIN <= data.len() {
                 if op + FAST_OUT_MARGIN > out.len() {
-                    grow(&mut out, op + FAST_OUT_MARGIN);
+                    if let Err(e) = grow(&mut out, op + FAST_OUT_MARGIN, self.most) {
+                        break Err(e);
+                    }
                 }
                 let in_end = data.len() - FAST_IN_MARGIN;
                 let out_end = out.len() - FAST_OUT_MARGIN;
@@ -594,7 +603,9 @@ impl<'a> Inflater<'a> {
             consume!(used);
             if e & F_LIT != 0 {
                 if op >= out.len() {
-                    grow(&mut out, op + FAST_OUT_MARGIN);
+                    if let Err(e) = grow(&mut out, op + FAST_OUT_MARGIN, self.most) {
+                        break Err(e);
+                    }
                 }
                 out[op] = (e >> 16) as u8;
                 op += 1;
@@ -642,7 +653,9 @@ impl<'a> Inflater<'a> {
                 break Err(err("invalid distance too far back"));
             }
             if op + length + FAST_OUT_MARGIN > out.len() {
-                grow(&mut out, op + length + FAST_OUT_MARGIN);
+                if let Err(e) = grow(&mut out, op + length + FAST_OUT_MARGIN, self.most) {
+                    break Err(e);
+                }
             }
             copy_match(&mut out, op, dist, length);
             op += length;
@@ -668,13 +681,50 @@ fn initial_capacity(in_len: usize, size_hint: usize) -> usize {
 /// Decodes raw DEFLATE data (no zlib header). Returns the decoded bytes and, if the stream was
 /// corrupt or truncated, the error that stopped decoding (the bytes before it are still returned).
 pub fn inflate_raw(data: &[u8], size_hint: usize) -> (Vec<u8>, Option<FilterError>) {
+    inflate(data, size_hint, usize::MAX)
+}
+
+/// The same, ending with an error when more than about `most` bytes come out.
+pub fn inflate_most(data: &[u8], most: usize) -> (Vec<u8>, Option<FilterError>) {
+    inflate(data, 0, most.saturating_add(FAST_OUT_MARGIN))
+}
+
+/// Zlib or raw DEFLATE data in the same way.
+pub fn zlib_most(input: &[u8], most: usize) -> (Vec<u8>, Option<FilterError>) {
+    inflate_most(&input[zlib_header_len(input).unwrap_or(0).min(input.len())..], most)
+}
+
+/// Where the DEFLATE data of a gzip file starts (RFC 1952).
+pub fn gzip_start(d: &[u8]) -> Option<usize> {
+    if d.get(..3)? != [0x1F, 0x8B, 8] {
+        return None;
+    }
+    let flags = *d.get(3)?;
+    let mut at = 10;
+    if flags & 4 != 0 {
+        at += 2 + u16::from_le_bytes([*d.get(at)?, *d.get(at + 1)?]) as usize;
+    }
+    // A name and a remark, each ending in a zero.
+    for bit in [8, 16] {
+        if flags & bit != 0 {
+            at += d.get(at..)?.iter().position(|b| *b == 0)? + 1;
+        }
+    }
+    if flags & 2 != 0 {
+        at += 2;
+    }
+    (at <= d.len()).then_some(at)
+}
+
+fn inflate(data: &[u8], size_hint: usize, most: usize) -> (Vec<u8>, Option<FilterError>) {
     let mut st = Inflater {
         data,
         pos: 0,
         bb: 0,
         bc: 0,
-        out: vec![0u8; initial_capacity(data.len(), size_hint)],
+        out: vec![0u8; initial_capacity(data.len(), size_hint).min(most)],
         op: 0,
+        most,
     };
     let res = st.run();
     let mut out = st.out;
@@ -721,7 +771,7 @@ pub fn zlib_decode(input: &[u8], size_hint: usize) -> (Vec<u8>, Option<FilterErr
 pub fn zlib_decode_used(input: &[u8]) -> (Vec<u8>, usize, bool) {
     let skip = zlib_header_len(input).unwrap_or(0).min(input.len());
     let d = &input[skip..];
-    let mut st = Inflater { data: d, pos: 0, bb: 0, bc: 0, out: vec![0u8; initial_capacity(d.len(), 0)], op: 0 };
+    let mut st = Inflater { data: d, pos: 0, bb: 0, bc: 0, out: vec![0u8; initial_capacity(d.len(), 0)], op: 0, most: usize::MAX };
     let res = st.run();
     let mut out = st.out;
     out.truncate(st.op);

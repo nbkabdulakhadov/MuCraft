@@ -8,24 +8,8 @@ use std::collections::HashMap;
 
 /// The document in a gzip file.
 pub fn gunzip(d: &[u8]) -> Option<Vec<u8>> {
-    if d.get(..3)? != [0x1F, 0x8B, 8] {
-        return None;
-    }
-    let flags = d[3];
-    let mut at = 10;
-    if flags & 4 != 0 {
-        at += 2 + u16::from_le_bytes([*d.get(at)?, *d.get(at + 1)?]) as usize;
-    }
-    // A name and a remark, each ending in a zero.
-    for bit in [8, 16] {
-        if flags & bit != 0 {
-            at += d.get(at..)?.iter().position(|b| *b == 0)? + 1;
-        }
-    }
-    if flags & 2 != 0 {
-        at += 2;
-    }
-    let out = crate::filter::inflate::inflate_raw(d.get(at..)?, d.len() * 4).0;
+    let at = crate::filter::inflate::gzip_start(d)?;
+    let out = crate::filter::inflate::inflate_raw(&d[at..], d.len() * 4).0;
     (!out.is_empty()).then_some(out)
 }
 

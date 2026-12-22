@@ -134,11 +134,11 @@ Tayyor: chromiumly test to'plami JS va URL talab qilmaydigan qismda o'zgarishsiz
 ### 4. TLS, URL va operatsion imkoniyatlar
 
 - ☑ TLS 1.3 client (`crypt/tls.rs`): X25519 va P-256, AES-GCM, ChaCha20-Poly1305, HKDF, sertifikat zanjiri va host nomi tekshiruvi; `tools/tlstest.py` OpenSSL serveri bilan 37 holatni sinaydi
-- ☐ Resurs yuklovchi: cookies, header'lar, userAgent, redirect, gzip/brotli, URL allow/deny, private IP va `file://` taqiqi
-- ☐ `convert/url`, `screenshot/url`, `downloadFrom`
+- ☑ Resurs yuklovchi: cookies, header'lar, userAgent, redirect, gzip/brotli, URL allow/deny, private IP va `file://` taqiqi
+- ☑ `convert/url`, `screenshot/url`, `downloadFrom`
 - ☐ Webhook (4 marta retry, sync rejim), S3 SigV4
 - ☐ Basic auth, OIDC (JWT)
-- ☐ Xato shartlari: `failOnHttpStatusCodes`, `failOnResourceLoadingFailed` va boshqalar
+- ☑ Xato shartlari: `failOnHttpStatusCodes`, `failOnResourceLoadingFailed` va boshqalar (`failOnConsole*` JS bilan, 5-bosqichda)
 
 Izoh: ba'zi saytlar hali faqat TLS 1.2 bilan ishlaydi; topshiriqda faqat 1.3 so'ralgan.
 

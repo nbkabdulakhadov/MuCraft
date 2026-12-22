@@ -730,6 +730,10 @@ impl Regex {
 
     /// Finds the first match at or after `start`: captures (0 = whole match).
     pub fn exec_at(&self, s: &[char], start: usize) -> Option<Captures> {
+        self.search(s, start, &mut 0)
+    }
+
+    fn search(&self, s: &[char], start: usize, steps: &mut u64) -> Option<Captures> {
         let m = Matcher { re: self, s, steps: Cell::new(0) };
         // A sticky expression only matches at `start`.
         let last = if self.sticky { start.min(s.len()) } else { s.len() };
@@ -743,7 +747,8 @@ impl Regex {
                 caps[0] = Some((i, end.unwrap()));
                 return Some(caps);
             }
-            if m.steps.get() > MAX_STEPS {
+            *steps = m.steps.get();
+            if *steps > MAX_STEPS {
                 return None;
             }
         }
@@ -751,8 +756,15 @@ impl Regex {
     }
 
     pub fn is_match(&self, s: &str) -> bool {
+        self.decide(s) == Some(true)
+    }
+
+    /// Whether there is a match, or `None` when the search was given up.
+    pub fn decide(&self, s: &str) -> Option<bool> {
         let c: Vec<char> = s.chars().collect();
-        self.exec_at(&c, 0).is_some()
+        let mut steps = 0;
+        let found = self.search(&c, 0, &mut steps).is_some();
+        (found || steps <= MAX_STEPS).then_some(found)
     }
 }
 

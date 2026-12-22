@@ -346,7 +346,7 @@ pub type Load<'a> = &'a (dyn Fn(&str) -> Option<Vec<u8>> + Sync);
 pub struct Maker<'a> {
     pub dom: &'a Dom<'a>,
     sheets: [(Sheet, Index); 2],
-    pub fonts: &'a Fonts,
+    pub fonts: &'a Fonts<'a>,
     load: Load<'a>,
     /// What addresses in the page start from, and its name in a book.
     pub path: String,
@@ -373,7 +373,7 @@ const BROWSER: &str = include_str!("html.css");
 
 impl<'a> Maker<'a> {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(dom: &'a Dom<'a>, browser: &str, author: Sheet, css: String, fonts: &'a Fonts, load: Load<'a>, path: &str, media: Media, quirks: u8) -> Maker<'a> {
+    pub fn new(dom: &'a Dom<'a>, browser: &str, author: Sheet, css: String, fonts: &'a Fonts<'a>, load: Load<'a>, path: &str, media: Media, quirks: u8) -> Maker<'a> {
         let mut own = Sheet::default();
         let none: Import = &|_| None;
         own.add(BROWSER, &media, none);
@@ -497,6 +497,11 @@ impl<'a> Maker<'a> {
             return (!href.to_ascii_lowercase().starts_with("javascript:")).then(|| href.into());
         }
         let (file, id) = href.split_once('#').unwrap_or((href, ""));
+        if self.path.starts_with("http") {
+            if let Some(u) = crate::util::net::Url::parse(&self.path).ok().and_then(|p| p.join(file)).map(|u| u.to_string()).filter(|u| *u != self.path) {
+                return Some(if href.contains('#') { format!("{u}#{id}") } else { u }.into());
+            }
+        }
         let file = if file.is_empty() { self.path.clone() } else { super::resolve(&self.path, file) };
         (!href.is_empty()).then(|| format!("#{file}#{id}").into())
     }

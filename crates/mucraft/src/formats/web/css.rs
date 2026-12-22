@@ -315,7 +315,8 @@ fn declaration(s: &str) -> Option<Decl> {
         Some(r) if !matches!(r, "box-orient" | "line-clamp" | "appearance" | "text-fill-color" | "text-stroke" | "margin-start") => r.to_string(),
         _ => n,
     };
-    let mut value = tokens(v);
+    // Its ranges look like numbers and signs, but are not.
+    let mut value = if n == "unicode-range" { vec![Tok::Str(v.trim().into())] } else { tokens(v) };
     let mut important = false;
     if let [.., Tok::Delim('!'), Tok::Ident(i)] = &value[..] {
         if &**i == "important" {

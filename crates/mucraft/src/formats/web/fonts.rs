@@ -5,7 +5,7 @@ use super::css::{Decl, Tok};
 use super::style::{is_generic, Font};
 use crate::formats::office::fonts::{Face, Fonts as System};
 use crate::render::font::FontProgram;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -16,12 +16,28 @@ struct Own {
     weight: (u16, u16),
     italic: bool,
     ranges: Rc<[(u32, u32)]>,
-    face: Arc<Face>,
+    src: Rc<Vec<Tok>>,
+}
+
+/// A face of a font. One that the page brings is read when a character that
+/// it is for is shown.
+struct Slot {
+    face: OnceCell<Option<Arc<Face>>>,
+    /// Where it comes from, and whether it is to be bold and slanted, and is.
+    own: Option<(Rc<Vec<Tok>>, (bool, bool), (bool, bool))>,
+    ranges: Rc<[(u32, u32)]>,
+}
+
+impl Slot {
+    fn has(&self, c: char) -> bool {
+        self.ranges.is_empty() || self.ranges.iter().any(|r| (r.0..=r.1).contains(&(c as u32)))
+    }
 }
 
 /// The faces that show a font, best first, and the measures of the first.
 pub struct Set {
-    faces: Vec<(Arc<Face>, Rc<[(u32, u32)]>)>,
+    faces: Vec<Slot>,
+    first: Arc<Face>,
     /// In pixels: over and under the baseline, and the height of a line.
     pub ascent: f32,
     pub descent: f32,
@@ -39,40 +55,44 @@ pub struct Shared {
     loaded: Mutex<HashMap<String, Option<Arc<Face>>>>,
 }
 
-pub struct Fonts {
+/// Reads a file that the page names.
+pub type Read<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+
+pub struct Fonts<'a> {
     /// Characters that fonts lack are shown in one with serifs.
     pub serif: bool,
     shared: Arc<Shared>,
+    base: &'a str,
+    read: Read<'a>,
     own: Vec<Own>,
     /// By their styles, which are shared; and by what they say.
     sets: RefCell<HashMap<*const Font, (Rc<Font>, Rc<Set>)>>,
     by_font: RefCell<HashMap<String, Rc<Set>>>,
 }
 
-fn ranges(t: &[Tok], text: &str) -> Vec<(u32, u32)> {
-    let _ = t;
+/// What `unicode-range` says.
+fn ranges(text: &str) -> Vec<(u32, u32)> {
+    let hex = |s: &str| u32::from_str_radix(s.trim(), 16).ok().filter(|v| *v < 0x110_0000);
     text.split(',')
         .filter_map(|r| {
-            let r = r.trim().trim_start_matches(['u', 'U']).trim_start_matches('+');
-            if let Some(i) = r.find('?') {
-                let a = u32::from_str_radix(&r[..i], 16).unwrap_or(0);
-                let n = r.len() - i;
-                return Some((a << (4 * n), (a << (4 * n)) | ((1 << (4 * n)) - 1)));
+            let r = r.trim().strip_prefix(['u', 'U'])?.strip_prefix('+')?;
+            if r.contains('?') {
+                return Some((hex(&r.replace('?', "0"))?, hex(&r.replace('?', "F"))?));
             }
             let (a, b) = r.split_once('-').unwrap_or((r, r));
-            Some((u32::from_str_radix(a, 16).ok()?, u32::from_str_radix(b, 16).ok()?))
+            Some((hex(a)?, hex(b)?))
         })
         .collect()
 }
 
-impl Fonts {
-    pub fn new(shared: Arc<Shared>) -> Fonts {
-        Fonts { serif: false, shared, own: Vec::new(), sets: RefCell::default(), by_font: RefCell::default() }
+impl<'a> Fonts<'a> {
+    /// `read` reads a file, whose name is seen from `base`.
+    pub fn new(shared: Arc<Shared>, base: &'a str, read: Read<'a>) -> Fonts<'a> {
+        Fonts { serif: false, shared, base, read, own: Vec::new(), sets: RefCell::default(), by_font: RefCell::default() }
     }
 
-    /// Adds what an `@font-face` rule describes; `load` reads a file, whose
-    /// name is seen from `base`.
-    pub fn add(&mut self, rule: &[Decl], base: &str, load: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<()> {
+    /// Adds what an `@font-face` rule describes.
+    pub fn add(&mut self, rule: &[Decl]) -> Option<()> {
         let get = |n: &str| rule.iter().rev().find(|d| &*d.name == n).map(|d| &d.value[..]);
         let family: Rc<str> = match get("font-family")? {
             [Tok::Str(s)] => s.to_lowercase().into(),
@@ -87,49 +107,49 @@ impl Fonts {
         let w: Vec<u16> = get("font-weight").unwrap_or(&[]).iter().filter_map(number).collect();
         let weight = (w.first().copied().unwrap_or(400), w.last().copied().unwrap_or(400));
         let italic = get("font-style").is_some_and(|t| t.iter().any(|t| t.is("italic") || t.is("oblique")));
-        let text = |t: &[Tok]| -> String {
-            t.iter()
-                .map(|t| match t {
-                    Tok::Ident(s) => s.to_string(),
-                    Tok::Num(n) => format!("{n}"),
-                    Tok::Dim(n, _) => format!("{n}"),
-                    Tok::Delim(c) => c.to_string(),
-                    Tok::Comma => ",".into(),
-                    _ => String::new(),
-                })
-                .collect()
+        let src = Rc::new(get("src")?.to_vec());
+        let ranges: Rc<[(u32, u32)]> = match get("unicode-range") {
+            Some([Tok::Str(s)]) => ranges(s).into(),
+            _ => Rc::new([]),
         };
-        let src = get("src")?;
-        let real = (weight.0 >= 600, italic);
-        let key = format!("{base} {real:?} {src:?}");
-        let known = self.shared.loaded.lock().unwrap().get(&key).cloned();
-        let face = match known {
-            Some(f) => f?,
-            None => {
-                let program = super::css::split(src).find_map(|src| {
-                    src.iter().find_map(|t| match t {
-                        Tok::Url(u) => {
-                            let d = load(u)?;
-                            FontProgram::from_file_bytes(crate::font::woff::unpack(&d).unwrap_or(d)).map(Arc::new)
-                        }
-                        Tok::Func(n, a) if &**n == "local" => {
-                            let name: String = a.iter().map(|t| if let Tok::Str(s) | Tok::Ident(s) = t { s.to_string() } else { String::new() }).collect::<Vec<_>>().join(" ");
-                            let face = self.shared.system.exact(&name, weight.0 >= 600, italic)?;
-                            face.font.program.clone()
-                        }
-                        _ => None,
-                    })
-                });
-                let f = program.map(|p| Arc::new(Face::of(p, real, real)));
-                self.shared.loaded.lock().unwrap().insert(key, f.clone());
-                f?
-            }
-        };
-        let ranges: Rc<[(u32, u32)]> = get("unicode-range").map(|t| ranges(t, &text(t))).unwrap_or_default().into();
-        self.own.push(Own { family, weight, italic, ranges, face });
+        self.own.push(Own { family, weight, italic, ranges, src });
         self.sets.borrow_mut().clear();
         self.by_font.borrow_mut().clear();
         Some(())
+    }
+
+    /// The first of the files and faces that an `@font-face` rule names
+    /// which is there.
+    fn open(&self, src: &[Tok], real: (bool, bool)) -> Option<Arc<Face>> {
+        let key = format!("{} {real:?} {src:?}", self.base);
+        if let Some(f) = self.shared.loaded.lock().unwrap().get(&key) {
+            return f.clone();
+        }
+        let program = super::css::split(src).find_map(|src| {
+            src.iter().find_map(|t| match t {
+                Tok::Url(u) => {
+                    let d = (self.read)(u)?;
+                    FontProgram::from_file_bytes(crate::font::woff::unpack(&d).unwrap_or(d)).map(Arc::new)
+                }
+                Tok::Func(n, a) if &**n == "local" => {
+                    let name: String = a.iter().map(|t| if let Tok::Str(s) | Tok::Ident(s) = t { s.to_string() } else { String::new() }).collect::<Vec<_>>().join(" ");
+                    self.shared.system.exact(&name, real.0, real.1)?.font.program.clone()
+                }
+                _ => None,
+            })
+        });
+        let f = program.map(|p| Arc::new(Face::of(p, real, real)));
+        self.shared.loaded.lock().unwrap().insert(key, f.clone());
+        f
+    }
+
+    fn get(&self, s: &Slot) -> Option<Arc<Face>> {
+        let make = || {
+            let (src, want, real) = s.own.as_ref()?;
+            let face = self.open(src, *real)?;
+            Some(if want == real { face } else { Arc::new(Face::of(face.font.program.clone()?, *want, *real)) })
+        };
+        s.face.get_or_init(make).clone()
     }
 
     /// The faces of a font.
@@ -150,8 +170,8 @@ impl Fonts {
 
     fn make(&self, f: &Font) -> Set {
         let bold = f.weight >= 600;
-        let mut faces: Vec<(Arc<Face>, Rc<[(u32, u32)]>)> = Vec::new();
-        let all: Rc<[(u32, u32)]> = Rc::new([]);
+        let mut faces: Vec<Slot> = Vec::new();
+        let system = |f: Arc<Face>| Slot { face: OnceCell::from(Some(f)), own: None, ranges: Rc::new([]) };
         let mut generic = false;
         for n in f.families.iter() {
             let lower = n.to_lowercase();
@@ -179,14 +199,11 @@ impl Fonts {
                     }
                 };
                 let best = own.iter().map(|o| far(o)).min().unwrap();
-                for o in own.into_iter().filter(|o| far(o) == best) {
-                    let fake = (bold && o.weight.1 < 600, f.italic && !o.italic);
-                    let face = if fake != (false, false) {
-                        Arc::new(Face::of(o.face.font.program.clone().unwrap(), (bold, f.italic), (bold && !fake.0, o.italic)))
-                    } else {
-                        o.face.clone()
-                    };
-                    faces.push((face, o.ranges.clone()));
+                // The last of the rules for a character counts.
+                for o in own.into_iter().rev().filter(|o| far(o) == best) {
+                    let real = (o.weight.0 >= 600, o.italic);
+                    let want = (real.0 || bold && o.weight.1 < 600, f.italic || o.italic);
+                    faces.push(Slot { face: OnceCell::new(), own: Some((o.src.clone(), want, real)), ranges: o.ranges.clone() });
                 }
                 continue;
             }
@@ -214,7 +231,7 @@ impl Fonts {
             let special = if is_generic(&lower) { None } else { more.iter().find_map(|w| self.shared.system.exact(&format!("{name} {w}"), false, f.italic)) };
             let face = special.or_else(|| self.shared.system.exact(name, bold, f.italic)).or_else(|| is_generic(&lower).then(|| self.shared.system.face(name, bold, f.italic)));
             if let Some(face) = face {
-                faces.push((face, all.clone()));
+                faces.push(system(face));
             }
             if generic {
                 break;
@@ -222,34 +239,34 @@ impl Fonts {
         }
         if !generic {
             // What a browser shows when there is nothing better.
-            faces.push((self.shared.system.face("Times New Roman", bold, f.italic), all));
+            faces.push(system(self.shared.system.face("Times New Roman", bold, f.italic)));
         }
-        let m = measures(&faces[0].0);
+        let first = faces.iter().filter(|s| s.has(' ')).find_map(|s| self.get(s)).unwrap_or_else(|| self.shared.system.face("Times New Roman", bold, f.italic));
+        let m = measures(&first);
         let size = f.size;
         let round = |v: f32| if size > 0.0 { (v * size).round() } else { 0.0 };
         let (a, d) = (round(m.ascent), round(m.descent));
-        Set { ascent: a, descent: d, line: a + d + round(m.gap), x_height: m.x_height * size, under: (m.under.0 * size, m.under.1 * size), strike: m.strike * size, faces }
+        Set { ascent: a, descent: d, line: a + d + round(m.gap), x_height: m.x_height * size, under: (m.under.0 * size, m.under.1 * size), strike: m.strike * size, faces, first }
     }
 
     /// The face that shows a character.
     pub fn face(&self, s: &Set, c: char) -> Arc<Face> {
         let shown = if matches!(c, '\u{A0}' | '\u{202F}') { ' ' } else if matches!(c, '\u{2011}' | '\u{2010}') { '-' } else { c };
-        for (f, r) in &s.faces {
-            if (r.is_empty() || r.iter().any(|r| (r.0..=r.1).contains(&(c as u32)))) && (f.glyph(c).is_some() || f.glyph(shown).is_some()) {
-                return f.clone();
-            }
+        let has = |f: &Arc<Face>| f.glyph(c).is_some() || f.glyph(shown).is_some();
+        if let Some(f) = s.faces.iter().filter(|s| s.has(c)).find_map(|s| self.get(s).filter(has)) {
+            return f;
         }
         if crate::font::shape::is_ignored(c as u32) || c.is_whitespace() || c.is_control() {
-            return s.faces[0].0.clone();
+            return s.first.clone();
         }
-        self.shared.system.glyph(&s.faces[0].0, c, self.serif).map_or_else(|| s.faces[0].0.clone(), |f| f.0)
+        self.shared.system.glyph(&s.first, c, self.serif).map_or_else(|| s.first.clone(), |f| f.0)
     }
 
     /// The room over and under the baseline that a face takes which is not
     /// the first of a font.
     pub fn other(&self, f: &Rc<Font>, face: &Arc<Face>, size: f32) -> Option<(f32, f32)> {
         let s = self.set(f);
-        if Arc::ptr_eq(&s.faces[0].0, face) {
+        if Arc::ptr_eq(&s.first, face) {
             return None;
         }
         let m = measures(face);
@@ -261,7 +278,7 @@ impl Fonts {
     /// Widths of an x and a zero, as parts of the size.
     pub fn units(&self, f: &Font) -> (f32, f32) {
         let s = self.set(&Rc::new(f.clone()));
-        let zero = s.faces[0].0.glyph('0').map_or(0.5, |g| g.1);
+        let zero = s.first.glyph('0').map_or(0.5, |g| g.1);
         (if f.size > 0.0 { s.x_height / f.size } else { 0.5 }, zero)
     }
 }
@@ -310,4 +327,30 @@ fn measures(f: &Face) -> Measures {
         }
     }
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn faces_are_read_for_their_characters() {
+        assert_eq!(ranges("U+26, u+0025-00FF, U+4??,U+1E00-1EFF, U+20A0-20CF, U+2C60"), [(0x26, 0x26), (0x25, 0xFF), (0x400, 0x4FF), (0x1E00, 0x1EFF), (0x20A0, 0x20CF), (0x2C60, 0x2C60)]);
+        let sheet = |r: &str| super::super::css::declarations(&format!("font-family: F; src: url({}); unicode-range: {r}", r.trim_start_matches("U+")));
+        let read = RefCell::new(Vec::new());
+        let load = |u: &str| {
+            read.borrow_mut().push(u.to_string());
+            None
+        };
+        let mut fonts = Fonts::new(Arc::default(), "", &load);
+        for r in ["U+0000-00FF", "U+1E00-1EFF", "U+0400-04FF"] {
+            fonts.add(&sheet(r)).unwrap();
+        }
+        let set = fonts.set(&Rc::new(Font { families: Rc::new(["f".into()]), size: 16.0, weight: 400, italic: false, stretch: 1.0 }));
+        assert_eq!(*read.borrow(), ["0000-00FF"]);
+        fonts.face(&set, 'a');
+        fonts.face(&set, 'Ж');
+        fonts.face(&set, 'Я');
+        assert_eq!(*read.borrow(), ["0000-00FF", "0400-04FF"]);
+    }
 }

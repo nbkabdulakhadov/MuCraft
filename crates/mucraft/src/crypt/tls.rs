@@ -595,8 +595,8 @@ impl<S: Read + Write> TlsStream<S> {
         Ok(())
     }
 
-    pub fn get_ref(&self) -> &S {
-        &self.sock
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.sock
     }
 }
 

@@ -191,7 +191,7 @@ impl Space {
 type Key = (*const Node, [u32; 4], bool);
 
 pub struct Engine<'n> {
-    pub fonts: &'n Fonts,
+    pub fonts: &'n Fonts<'n>,
     /// Nodes that wait to be placed.
     nodes: Vec<&'n Node>,
     done: HashMap<Key, Rc<Frag>>,
@@ -221,7 +221,7 @@ pub fn sum(a: &[f32; 4]) -> (f32, f32) {
 }
 
 impl<'n> Engine<'n> {
-    pub fn new(fonts: &'n Fonts, page: (f32, f32)) -> Engine<'n> {
+    pub fn new(fonts: &'n Fonts<'n>, page: (f32, f32)) -> Engine<'n> {
         Engine { fonts, nodes: Vec::new(), done: HashMap::new(), contents: HashMap::new(), widths: HashMap::new(), page, sheet: page, depth: 0, quirks: false, tables: HashMap::new() }
     }
 

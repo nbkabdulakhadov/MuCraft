@@ -22,6 +22,7 @@ use super::xml::Element;
 use super::{Flow, Heading, Info, Link, PagedDocument, Target};
 use crate::geom::{Matrix, Rect};
 use crate::render::device::Device;
+use crate::util::net::Url;
 use css::{Decl, Media, Sheet};
 use fonts::Fonts;
 use layout::{Engine, Space};
@@ -159,6 +160,12 @@ pub fn resolve(base: &str, href: &str) -> String {
     if let Some(h) = href.strip_prefix(WHOLE) {
         return h.to_string();
     }
+    if let Ok(u) = Url::parse(href) {
+        return u.to_string();
+    }
+    if let Ok(b) = Url::parse(base) {
+        return b.join(href).map_or_else(|| href.to_string(), |u| u.to_string());
+    }
     let href = href.split(['#', '?']).next().unwrap_or("");
     let href = String::from_utf8_lossy(&percent(href)).into_owned();
     if let Some(p) = href.strip_prefix("file://") {
@@ -179,6 +186,16 @@ pub fn resolve(base: &str, href: &str) -> String {
         }
     }
     parts.join("/")
+}
+
+/// What the names in a page are seen from: its own name, or what `<base>`
+/// says.
+pub fn base_of(html: &Element, path: &str) -> String {
+    match html.find("base").and_then(|b| b.attr("href")) {
+        Some(h) if Url::parse(h).is_ok() || Url::parse(path).is_ok() => resolve(path, h),
+        Some(h) if !h.contains("://") => resolve(path, h) + if h.ends_with('/') { "/" } else { "" },
+        _ => path.to_string(),
+    }
 }
 
 /// What names in sheets start with once they are whole ones.
@@ -367,11 +384,13 @@ pub fn open_html(data: &[u8], dir: Option<std::path::PathBuf>, flow: &Flow) -> c
     Ok(WebDocument::open(&html, "index.html", &load, &Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks, flow }))
 }
 
-/// The same with `load` reading the files that it names.
-pub fn open_page(data: &[u8], load: Load, flow: &Flow) -> WebDocument {
+/// The same with `load` reading the files that it names, seen from `path`,
+/// which can be an http address. `first` gets the page before that.
+pub fn open_page(data: &[u8], path: &str, load: Load, flow: &Flow, first: &dyn Fn(&Element)) -> WebDocument {
     let html = super::html::parse_html(&super::html::decode(data));
     let quirks = quirks_of(&super::html::decode(&data[..data.len().min(4096)]));
-    WebDocument::open(&html, "index.html", load, &Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks, flow })
+    first(&html);
+    WebDocument::open(&html, path, load, &Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks, flow })
 }
 
 /// `11/1/26, 5:55 PM`, as browsers write the time of a print.
@@ -498,10 +517,7 @@ fn pages_of(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fo
 /// The pages of one file.
 fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fonts::Shared>) -> Vec<Page> {
     let mut pages_out = Vec::new();
-    let mut base = path.to_string();
-    if let Some(h) = html.find("base").and_then(|b| b.attr("href")).filter(|h| !h.contains("://")) {
-        base = resolve(path, h) + if h.ends_with('/') { "/" } else { "" };
-    }
+    let base = base_of(html, path);
     // The paper decides what rules apply, and rules what paper it is.
     let usual = o.usual();
     let zoom = o.flow.scale.filter(|s| *s > 0.0).unwrap_or(1.0);
@@ -524,10 +540,11 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
             sheet.pages.clear();
         }
     }
-    let mut fonts = Fonts::new(shared.clone());
+    let read = |u: &str| data_uri(u).or_else(|| load(&resolve(&base, u)));
+    let mut fonts = Fonts::new(shared.clone(), &base, &read);
     fonts.serif = !o.print;
     for f in &sheet.faces {
-        fonts.add(f, &base, &|u| data_uri(u).or_else(|| load(&resolve(&base, u))));
+        fonts.add(f);
     }
     let pages_rules = sheet.pages.clone();
     let wrapped;
@@ -1062,7 +1079,7 @@ mod tests {
     #[test]
     fn printed_as_asked() {
         let html = "<!doctype html><title>The title</title><style>@page { size: 400px 300px; margin: 40px } body { margin: 0; background: lime } #b { background: red; width: 100px; height: 50px; margin-top: 20px } @media screen { #b { width: 50px } } @media (prefers-color-scheme: dark) { #b { height: 10px } }</style><div id=b></div><h1>Head</h1>";
-        let with = |f: Flow| open_page(html.as_bytes(), &|_| None, &f);
+        let with = |f: Flow| open_page(html.as_bytes(), "", &|_| None, &f, &|_| {});
         let base = Flow { size: Some((300.0, 225.0)), ..Flow::default() };
         let plain = with(base.clone());
         assert_eq!((fills(&plain, 0, RED), plain.headings().len()), (vec![[40, 60, 100, 50]], 1));
@@ -1074,7 +1091,7 @@ mod tests {
         assert_eq!(with(Flow { size: Some((225.0, 300.0)), ..base.clone() }).page_size(0), (225.0, 300.0));
         assert_eq!(with(Flow { size: Some((225.0, 300.0)), css_turns: true, ..base.clone() }).page_size(0), (300.0, 225.0));
         let long = format!("{html}<div style='height: 2000px'></div>");
-        let one = open_page(long.as_bytes(), &|_| None, &Flow { one_page: Some(0.0), ..base.clone() });
+        let one = open_page(long.as_bytes(), "", &|_| None, &Flow { one_page: Some(0.0), ..base.clone() }, &|_| {});
         assert!(one.page_count() == 1 && one.page_size(0).1 > 1500.0);
         let picked = with(Flow { pick: "div, h1".into(), ..base.clone() }).picked().unwrap();
         assert_eq!((picked.0, picked.1), (0, Rect::new(30.0, 45.0, 105.0, 82.5)));
@@ -1096,6 +1113,9 @@ mod tests {
     fn addresses() {
         assert_eq!(resolve("a/b.html", "../c/d%20e.png#x"), "c/d e.png");
         assert_eq!(resolve("b.html", "c.css?v=1"), "c.css");
+        assert_eq!(resolve("b.html", "https://h/c.css?v=1"), "https://h/c.css?v=1");
+        assert_eq!(resolve("https://h/a/b", "../c.css?v=1#x"), "https://h/c.css?v=1");
+        assert_eq!(rebase("a{b:url(c.png)}", "https://h/s/x.css"), "a{b:url(whole:https://h/s/c.png)}");
         assert_eq!(rebase("a{background:url(x.png)} b{src:url('data:,') url(\"../y.woff\")}", "css/m.css"), "a{background:url(whole:css/x.png)} b{src:url('data:,') url(\"whole:y.woff\")}");
         assert_eq!(data_uri("data:text/plain,a%20b").unwrap(), b"a b");
         assert_eq!(quirks_of("<!-- x --><!doctype html><p>"), 0);
