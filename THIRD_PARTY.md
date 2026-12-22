@@ -76,6 +76,13 @@ The records of Pocket Excel workbooks
 converter of [Apache OpenOffice](https://github.com/apache/openoffice/tree/trunk/main/xmerge)
 (Apache-2.0).
 
+## StarMath
+
+What the records of StarMath documents are, and the words of its language
+(`crates/mucraft/src/formats/office/star/math.rs`), was learnt from
+[Apache OpenOffice](https://github.com/apache/openoffice/tree/AOO340/main)
+3.4 (`starmath` and `binfilter`, Apache-2.0).
+
 ## Office preset shapes, PowerPoint 95
 
 `crates/mucraft/src/formats/office/ppt95.rs` follows the notes on the records

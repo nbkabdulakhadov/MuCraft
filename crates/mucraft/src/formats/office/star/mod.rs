@@ -3,8 +3,11 @@
 
 mod calc;
 mod draw;
+mod math;
 mod pool;
 mod writer;
+
+pub use math::math;
 
 use super::cfb::Cfb;
 use super::package::Package;

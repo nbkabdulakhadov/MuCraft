@@ -136,6 +136,9 @@ pub fn open_old(d: &[u8], ext: &str, flow: &Flow) -> Option<Result<Box<dyn Paged
         if c.has("StarCalcDocument") {
             return star::calc(&c).map(|p| xlsx::open(p, "xl/workbook.xml", "SDC", flow));
         }
+        if c.has("StarMathDocument") {
+            return Some(star::math(&c).ok_or_else(|| Error::Unsupported("this version of StarMath".into())).and_then(|x| odf::open_flat(x.as_bytes(), flow)));
+        }
         if let Some(p) = legacy::works::read_cfb(&c) {
             return word(p, "WPS");
         }
