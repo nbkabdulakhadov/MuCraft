@@ -17,7 +17,7 @@ use crate::crypt::keys::{Identity, PrivateKey};
 use crate::crypt::tsp;
 use crate::crypt::x509::{self, Certificate};
 use crate::error::{Error, Result};
-use crate::geom::Rect;
+use crate::geom::{Matrix, Rect};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -40,13 +40,15 @@ pub struct SignOptions {
     pub certify: Option<u8>,
     /// Add validation data (certificates, OCSP/CRL) afterwards (PAdES LTV).
     pub ltv: bool,
+    /// An image file that shows in the place of the words.
+    pub image: Option<Arc<[u8]>>,
     /// Signing time (Unix); defaults to now.
     pub time: Option<i64>,
 }
 
 impl Default for SignOptions {
     fn default() -> Self {
-        SignOptions { field: None, page: 0, rect: None, reason: None, location: None, contact: None, digest: HashAlg::Sha256, pss: false, tsa: None, certify: None, ltv: false, time: None }
+        SignOptions { field: None, page: 0, rect: None, reason: None, location: None, contact: None, digest: HashAlg::Sha256, pss: false, tsa: None, certify: None, ltv: false, image: None, time: None }
     }
 }
 
@@ -112,6 +114,17 @@ fn appearance(w: f32, h: f32, lines: &[String]) -> Object {
     let raw = c.into_bytes();
     d.set(b"Length", Object::Int(raw.len() as i64));
     Object::Stream(Arc::new(Stream { dict: d, raw: Bytes::from_vec(raw), id: None }))
+}
+
+/// An image as large as fits, in the middle; or, without one, words.
+fn face(w: f32, h: f32, lines: &[String], image: Option<&Arc<[u8]>>) -> Result<Object> {
+    let Some(data) = image else { return Ok(appearance(w, h, lines)) };
+    let doc = super::label::document(data.clone(), "signature").map_err(Error::Other)?;
+    let page = doc.page(0)?;
+    let (pw, ph) = page.size();
+    let k = (w / pw.max(0.01)).min(h / ph.max(0.01));
+    let to = super::label::shown(&page).concat(&Matrix::new(k, 0.0, 0.0, k, (w - k * pw) / 2.0, (h - k * ph) / 2.0));
+    Ok(super::label::framed(super::label::nested(&page), &to, w, h, &Matrix::IDENTITY))
 }
 
 /// Signs `doc` and returns the file with the signature appended.
@@ -231,7 +244,7 @@ fn sign_impl(doc: &Document, id: Option<&Identity>, opts: &SignOptions) -> Resul
                 if let Some(r) = wd.get(b"Rect").and_then(|r| doc.rect(r)) {
                     if r.width() > 1.0 && r.height() > 1.0 {
                         let mut ap = Dict::new();
-                        ap.set(b"N", appearance(r.width(), r.height(), &lines));
+                        ap.set(b"N", face(r.width(), r.height(), &lines, opts.image.as_ref())?);
                         wd.set(b"AP", Object::from(ap));
                     }
                 }
@@ -270,7 +283,7 @@ fn sign_impl(doc: &Document, id: Option<&Identity>, opts: &SignOptions) -> Resul
             wd.set(b"V", Object::Ref(sig_ref));
             if opts.rect.is_some() && rect.width() > 1.0 && rect.height() > 1.0 {
                 let mut ap = Dict::new();
-                ap.set(b"N", appearance(rect.width(), rect.height(), &lines));
+                ap.set(b"N", face(rect.width(), rect.height(), &lines, opts.image.as_ref())?);
                 wd.set(b"AP", Object::from(ap));
             }
             let wref = iw.add(Object::from(wd));

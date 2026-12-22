@@ -186,7 +186,7 @@ fn parse_da(da: &str) -> (String, f32, String) {
 }
 
 /// Builds an appearance stream for a text/choice widget.
-pub(super) fn text_appearance(doc: &Document, widget: &Dict, field: &Dict, af: &Dict, value: &str) -> Option<Object> {
+pub(crate) fn text_appearance(doc: &Document, widget: &Dict, field: &Dict, af: &Dict, value: &str) -> Option<Object> {
     let rect = widget.get(b"Rect").and_then(|r| doc.rect(r))?;
     let (w, h) = (rect.width(), rect.height());
     let da = field
@@ -234,6 +234,33 @@ pub(super) fn text_appearance(doc: &Document, widget: &Dict, field: &Dict, af: &
     c.extend_from_slice(format!("/Tx BMC q 1 1 {} {} re W n BT /{} {} Tf {} {} {} Td ", w - 2.0, h - 2.0, font, size, color, x, y).as_bytes());
     escape(&mut c, &encode_text(value));
     c.extend_from_slice(b" Tj ET Q EMC");
+    // Other scripts in installed fonts.
+    let mut other = None;
+    if !value.chars().all(|c| super::label::western(c).is_some() || matches!(c, '\n' | '\r' | '\t')) {
+        let rgb = {
+            let v: Vec<f32> = color.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+            let c = match v.len() {
+                1 => [v[0]; 3],
+                3 => [v[0], v[1], v[2]],
+                4 => crate::render::colorspace::cmyk_to_rgb(v[0], v[1], v[2], v[3]),
+                _ => [0.0; 3],
+            };
+            c.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+        };
+        let text = [value.replace(['\n', '\r', '\t'], " ")];
+        if let Some(l) = super::label::lines(&text, "Helvetica", size, rgb).ok().and_then(|(_, l)| l.into_iter().next()) {
+            let x = match q {
+                1 => ((w - l.width) / 2.0).max(2.0),
+                2 => (w - l.width - 2.0).max(2.0),
+                _ => 2.0,
+            };
+            let at = c.windows(3).position(|t| t == b"BT ").unwrap_or(0);
+            c.truncate(at);
+            let m = l.to.concat(&crate::geom::Matrix::translate(x, y));
+            c.extend(format!("{} cm /In Do Q EMC", super::edit::matrix(&m)).bytes());
+            other = Some(super::label::nested(&l.page));
+        }
+    }
     let mut sd = Dict::new();
     sd.set(b"Type", Object::name(b"XObject"));
     sd.set(b"Subtype", Object::name(b"Form"));
@@ -253,6 +280,11 @@ pub(super) fn text_appearance(doc: &Document, widget: &Dict, field: &Dict, af: &
     fonts.set(font.as_bytes(), font_obj);
     let mut res = Dict::new();
     res.set(b"Font", Object::from(fonts));
+    if let Some(o) = other {
+        let mut things = Dict::new();
+        things.set(b"In", o);
+        res.set(b"XObject", Object::from(things));
+    }
     sd.set(b"Resources", Object::from(res));
     sd.set(b"Length", Object::Int(c.len() as i64));
     Some(Object::Stream(Arc::new(Stream { dict: sd, raw: Bytes::from_vec(c), id: None })))
@@ -348,7 +380,7 @@ pub fn fill_changes(doc: &Document, values: &[(String, String)]) -> Result<(Vec<
                 }
             }
             "Tx" | "Ch" | "" => {
-                nf.set(b"V", Object::String(Arc::from(encode_text(value))));
+                nf.set(b"V", super::acrobat::pdf_text(value));
                 for wid in &f.widgets {
                     let wo = if *wid == fid { Object::from(nf.clone()) } else { doc.get(*wid) };
                     let Some(wd) = wo.as_dict() else { continue };

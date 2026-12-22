@@ -1100,6 +1100,9 @@ impl<'a> Interp<'a> {
 
     fn do_image(&mut self, s: &Arc<Stream>, id: Option<ObjRef>, res: Option<&Arc<Dict>>) {
         let ctm = self.gs.ctm;
+        if id.is_some_and(|r| !self.dev.image_object(r, &ctm)) {
+            return;
+        }
         let want = ((ctm.a * ctm.a + ctm.b * ctm.b).sqrt(), (ctm.c * ctm.c + ctm.d * ctm.d).sqrt());
         let iw = self.doc.dict_get_int(&s.dict, b"Width").unwrap_or(0) as f32;
         let ih = self.doc.dict_get_int(&s.dict, b"Height").unwrap_or(0) as f32;

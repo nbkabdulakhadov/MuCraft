@@ -62,6 +62,30 @@ impl<'a> Edit<'a> {
         self.changes.insert(r, o);
     }
 
+    /// Adds an object with streams in it, which become objects of their own.
+    pub fn add_nested(&mut self, o: Object) -> ObjRef {
+        let o = self.apart(&o, 0);
+        self.add(o)
+    }
+
+    fn apart(&mut self, o: &Object, depth: u32) -> Object {
+        let mut entries = |d: &Dict| {
+            let mut out = Dict::with_capacity(d.len());
+            d.iter().for_each(|(k, v)| out.insert(k.clone(), self.apart(v, depth + 1)));
+            out
+        };
+        match o {
+            _ if depth > 60 => Object::Null,
+            Object::Dict(d) => Object::from(entries(d)),
+            Object::Stream(s) => {
+                let new = Object::Stream(Arc::new(Stream { dict: entries(&s.dict), raw: s.raw.clone(), id: s.id }));
+                if depth > 0 { Object::Ref(self.add(new)) } else { new }
+            }
+            Object::Array(a) => Object::from(a.iter().map(|o| self.apart(o, depth + 1)).collect::<Vec<_>>()),
+            o => o.clone(),
+        }
+    }
+
     pub fn add(&mut self, o: Object) -> ObjRef {
         let r = self.alloc();
         self.set(r, o);

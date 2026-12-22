@@ -4,7 +4,7 @@ use super::cff::cff_from_outlines;
 use super::sfnt::SfntFont;
 use crate::raster::path::Path;
 use crate::render::font::FontProgram;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A font program for a PDF's CIDFont, in which CIDs are glyph indices.
 pub enum FontFile {
@@ -46,6 +46,79 @@ pub fn subset(prog: &FontProgram, name: &str, gids: &[Option<u32>]) -> FontFile 
         .collect();
     let m = prog.matrix();
     FontFile::Cff(cff_from_outlines(name, [m.a, m.b, m.c, m.d, m.e, m.f], bbox, &glyphs))
+}
+
+/// The font with the glyphs that are used only; all keep their numbers.
+/// Nothing when it has no others, or is of a kind that stays as it is.
+pub fn thin(prog: &FontProgram, used: &HashSet<u32>) -> Option<Vec<u8>> {
+    match prog {
+        FontProgram::Sfnt(s) if s.has_glyf() => thin_truetype(s, used),
+        FontProgram::Cff(c) => c.thin(used),
+        _ => None,
+    }
+}
+
+fn thin_truetype(s: &SfntFont, used: &HashSet<u32>) -> Option<Vec<u8>> {
+    let (glyf, loca, head, hhea, maxp) = (s.table(b"glyf")?, s.table(b"loca")?, s.table(b"head")?, s.table(b"hhea")?, s.table(b"maxp")?);
+    let long = u16_at(head, 50)? != 0;
+    let count = u16_at(maxp, 4)? as usize;
+    let glyph = |g: usize| -> &[u8] {
+        let r = if long { u32_at(loca, g * 4).zip(u32_at(loca, g * 4 + 4)) } else { u16_at(loca, g * 2).zip(u16_at(loca, g * 2 + 2)).map(|(a, b)| (a as usize * 2, b as usize * 2)) };
+        r.and_then(|(a, b)| glyf.get(a..b.min(glyf.len()))).unwrap_or(&[])
+    };
+    let mut keep = vec![false; count];
+    let mut next: Vec<usize> = used.iter().map(|g| *g as usize).chain([0]).collect();
+    while let Some(g) = next.pop() {
+        match keep.get_mut(g) {
+            Some(k) if !*k => *k = true,
+            _ => continue,
+        }
+        let d = glyph(g);
+        if d.len() <= 10 || d[0] & 0x80 == 0 {
+            continue;
+        }
+        // The parts of a composite glyph.
+        let mut p = 10;
+        while let (Some(flags), Some(part)) = (u16_at(d, p), u16_at(d, p + 2)) {
+            next.push(part as usize);
+            p += 4 + if flags & 1 != 0 { 4 } else { 2 };
+            p += if flags & 8 != 0 { 2 } else if flags & 0x40 != 0 { 4 } else if flags & 0x80 != 0 { 8 } else { 0 };
+            if flags & 0x20 == 0 {
+                break;
+            }
+        }
+    }
+    let (mut out, mut offs) = (Vec::new(), vec![0u32]);
+    for (g, k) in keep.iter().enumerate() {
+        if *k {
+            out.extend_from_slice(glyph(g));
+            out.resize(out.len().next_multiple_of(4), 0);
+        }
+        offs.push(out.len() as u32);
+    }
+    let mut metrics = s.table(b"hmtx").unwrap_or(&[]).to_vec();
+    let full = u16_at(hhea, 34)?.max(1) as usize;
+    for (g, _) in keep.iter().enumerate().filter(|(_, k)| !**k) {
+        // The last full one counts for all that follow.
+        let r = if g + 1 < full { g * 4..g * 4 + 4 } else if g >= full { full * 4 + (g - full) * 2..full * 4 + (g - full) * 2 + 2 } else { continue };
+        if let Some(d) = metrics.get_mut(r) {
+            d.fill(0);
+        }
+    }
+    let short = out.len() < 0x2_0000;
+    let mut h = head.get(..54)?.to_vec();
+    h[8..12].fill(0);
+    h[50..52].copy_from_slice(&[0, !short as u8]);
+    let loca = if short { offs.iter().flat_map(|o| ((o / 2) as u16).to_be_bytes()).collect() } else { offs.iter().flat_map(|o| o.to_be_bytes()).collect() };
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"glyf", out), (b"head", h), (b"hmtx", metrics), (b"loca", loca)];
+    // What readers of PDF look at.
+    for t in [b"OS/2", b"cmap", b"cvt ", b"fpgm", b"hhea", b"maxp", b"post", b"prep"] {
+        if let Some(d) = s.table(t) {
+            tables.push((t, d.to_vec()));
+        }
+    }
+    tables.sort_by_key(|t| *t.0);
+    Some(sfnt(&tables))
 }
 
 fn u16_at(d: &[u8], p: usize) -> Option<u16> {

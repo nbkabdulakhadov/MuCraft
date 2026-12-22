@@ -73,7 +73,7 @@ fn look(e: &mut Edit, widget: &Dict, field: Option<&Field>, form: &Dict) -> Opti
         }
     };
     let s = e.stream_of(&ap)?;
-    let ap = if ap.as_ref().is_some() { ap } else { Object::Ref(e.add(ap)) };
+    let ap = if ap.as_ref().is_some() { ap } else { Object::Ref(e.add_nested(ap)) };
     let bbox = s.dict.get(b"BBox").and_then(|b| e.doc.rect(b)).unwrap_or(rect);
     let own = e.doc.dict_get(&s.dict, b"Matrix").to_f32_array::<6>().map(Matrix::from_array).unwrap_or_default();
     let t = own.transform_rect(&bbox);

@@ -3,21 +3,14 @@
 
 use super::{length, need, opt, paper, rewrite, File, Json, Kind, Op, Res, Run, Task, DROP};
 use super::Effect::{Rewrites, Updates};
-use crate::formats::{AnyDocument, Flow};
 use crate::geom::{Matrix, Rect};
 use crate::pdf::document::Document;
-use crate::pdf::edit::{matrix, number, Edit, Guest};
+use crate::pdf::edit::{matrix, Edit, Guest};
 use crate::pdf::object::{Dict, ObjRef, Object};
+use crate::pdf::label::{self, shown, Line};
 use crate::pdf::page::Page;
 use crate::pdf::pages::numbers;
 use crate::pdf::writer::{PdfWriter, WriteOptions};
-use crate::raster::path::Path;
-use crate::raster::pixmap::BlendMode;
-use crate::raster::stroke::StrokeState;
-use crate::render::device::{Device, PaintState, TextRun};
-use crate::render::image::Image;
-use crate::render::shading::Shading;
-use crate::util::codepage;
 use std::collections::HashMap;
 
 const PAGES: super::Opt = opt("pages", Kind::Pages, "the pages to stamp (all)");
@@ -85,6 +78,7 @@ pub const OPS: &[Op] = &[
             opt("paperWidth", Kind::Length, "inches, or with a unit: 15cm, 152mm, 432pt, 576px, 36pc"),
             opt("paperHeight", Kind::Length, "the same"),
             opt("placements", Kind::List, "[{\"source\": \"a.pdf\", \"sourcePage\": 1, \"page\": 1, \"x\": 0, \"y\": 0, \"scale\": 1, \"rotation\": 0}, …]"),
+            opt("orientation", Kind::Text, "of the paper with columns: portrait, landscape, or as the pages are"),
             opt("columns", Kind::Integer, "instead of placements: all pages in turn, so many beside each other"),
             opt("rows", Kind::Integer, "and so many below each other (1)"),
             opt("margin", Kind::Number, "points around the pages of a sheet (0)"),
@@ -94,11 +88,6 @@ pub const OPS: &[Op] = &[
         run: Run::All(compose),
     },
 ];
-
-/// A page as it is seen: from its own space to points from the lower left.
-fn shown(p: &Page) -> Matrix {
-    p.base_transform().concat(&Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, p.size().1))
-}
 
 /// Something to be drawn.
 struct Stamp {
@@ -199,11 +188,6 @@ fn form(e: &mut Edit, g: &mut Guest, p: &Page) -> ObjRef {
 // ---------------------------------------------------------------------------
 // Text
 
-const STANDARD: [&str; 14] = [
-    "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique", "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic", "Courier", "Courier-Bold", "Courier-Oblique",
-    "Courier-BoldOblique", "Symbol", "ZapfDingbats",
-];
-
 fn text(t: &Task) -> Res<Vec<File>> {
     let size = t.number("fontSize").unwrap_or(12.0);
     if !(0.1..=2000.0).contains(&size) {
@@ -229,27 +213,13 @@ fn text(t: &Task) -> Res<Vec<File>> {
         });
         of.insert(p, n);
     }
-    let bytes: Option<Vec<Vec<u8>>> = STANDARD.contains(&font).then(|| texts.iter().map(|s| s.chars().map(western).collect()).collect()).flatten();
-    let doc = match bytes {
-        Some(b) => plain(&b, font, size, color),
-        None => shaped(&texts, font, size, color)?,
-    };
-    let mut lines = Vec::new();
-    for i in 0..texts.len() {
-        let p = doc.page(i).map_err(|e| e.to_string())?;
-        let mut ink = Ink::default();
-        crate::render::run_page(&p, &mut ink, shown(&p), false);
-        if let Some(c) = ink.missing {
-            return Err(format!("no installed font has the character \"{c}\""));
-        }
-        lines.push((p, ink));
-    }
+    let (doc, lines) = label::lines(&texts, font, size, color)?;
     // All of them as high as the highest, so that numbers stand on one line.
-    let edge = |f: fn(f32, f32) -> f32, of: fn(&Ink) -> f32| lines.iter().map(|l| of(&l.1)).reduce(f).unwrap_or(0.0);
+    let edge = |f: fn(f32, f32) -> f32, of: fn(&Line) -> f32| lines.iter().map(of).reduce(f).unwrap_or(0.0);
     let (low, high) = (edge(f32::min, |i| i.low), edge(f32::max, |i| i.high));
     let mut e = Edit::new(&t.doc);
     let mut g = Guest::new(&doc);
-    let forms: Vec<(ObjRef, Matrix, f32)> = lines.iter().map(|(p, ink)| (g.form(&mut e, p), shown(p).concat(&Matrix::translate(-ink.from, -ink.line)), ink.to - ink.from)).collect();
+    let forms: Vec<(ObjRef, Matrix, f32)> = lines.iter().map(|l| (g.form(&mut e, &l.page), l.to, l.width)).collect();
     put(t, &mut e, &pages, |p| {
         let (form, to, width) = forms[of[&p]];
         Stamp { form, to, covers: Rect::new(0.0, low, width, high) }
@@ -257,143 +227,9 @@ fn text(t: &Task) -> Res<Vec<File>> {
     t.updated(e)
 }
 
-fn color(s: &str) -> Res<[u8; 3]> {
+pub(super) fn color(s: &str) -> Res<[u8; 3]> {
     let d = s.trim().strip_prefix('#').filter(|h| h.len() == 6 && h.is_ascii()).and_then(|h| u32::from_str_radix(h, 16).ok());
     d.map(|v| [(v >> 16) as u8, (v >> 8) as u8, v as u8]).ok_or_else(|| format!("\"color\" must be #rrggbb, got \"{s}\""))
-}
-
-/// The byte of a character in the encoding of western text.
-fn western(c: char) -> Option<u8> {
-    match c as u32 {
-        v @ (0x20..=0x7E | 0xA0..=0xFF) => Some(v as u8),
-        _ => (0x80..=0x9F).find(|b| codepage::char_of(1252, *b) == c && c as u32 > 0xFF),
-    }
-}
-
-/// A page for each text, in a font that is not in the file.
-fn plain(texts: &[Vec<u8>], font: &str, size: f32, color: [u8; 3]) -> Document {
-    let mut w = PdfWriter::new(Vec::new(), WriteOptions::default());
-    let mut f = Dict::new();
-    for (k, v) in [(&b"Type"[..], "Font"), (b"Subtype", "Type1"), (b"BaseFont", font)] {
-        f.set(k, Object::name(v.as_bytes()));
-    }
-    if !matches!(font, "Symbol" | "ZapfDingbats") {
-        f.set(b"Encoding", Object::name(b"WinAnsiEncoding"));
-    }
-    let f = w.add(Object::from(f));
-    let dict = |k: &[u8], v: Object| {
-        let mut d = Dict::new();
-        d.set(k, v);
-        Object::from(d)
-    };
-    let resources = w.add(dict(b"Font", dict(b"F", f)));
-    let tree = w.alloc();
-    let tree_ref = Object::Ref(ObjRef::new(tree, 0));
-    let paint = if color == [0; 3] { String::new() } else { color.map(|v| number((v as f32 / 255.0 * 1000.0).round() / 1000.0)).join(" ") + " rg " };
-    let kids: Vec<Object> = texts
-        .iter()
-        .map(|t| {
-            let mut c = format!("{paint}BT /F {} Tf ", number(size)).into_bytes();
-            crate::pdf::writer::write_obj(&mut c, &Object::string(t));
-            c.extend(b" Tj ET");
-            let c = w.add(crate::pdf::edit::packed(Dict::new(), c));
-            let mut d = Dict::new();
-            d.set(b"Type", Object::name(b"Page"));
-            d.set(b"Parent", tree_ref.clone());
-            // Room for the widest letters.
-            d.set(b"MediaBox", numbers(&[-size, -size, (t.len() as f32 + 1.0) * size * 1.2, 2.0 * size].map(f32::round)));
-            d.set(b"Resources", resources.clone());
-            d.set(b"Contents", c);
-            w.add(Object::from(d))
-        })
-        .collect();
-    let mut t = Dict::new();
-    t.set(b"Type", Object::name(b"Pages"));
-    t.set(b"Count", Object::Int(kids.len() as i64));
-    t.set(b"Kids", Object::from(kids));
-    w.set(tree, Object::from(t));
-    let mut c = Dict::new();
-    c.set(b"Type", Object::name(b"Catalog"));
-    c.set(b"Pages", tree_ref);
-    let root = w.add(Object::from(c));
-    Document::from_bytes(w.write(root, None)).expect("a file of our own")
-}
-
-/// The same in installed fonts, with letters that join and change places.
-fn shaped(texts: &[String], font: &str, size: f32, color: [u8; 3]) -> Res<Document> {
-    let (family, style) = font.split_once('-').filter(|_| STANDARD.contains(&font)).unwrap_or((font, ""));
-    let family = match family {
-        "Helvetica" => "Helvetica, Arial, sans-serif".to_string(),
-        "Times" => "Times, 'Times New Roman', serif".into(),
-        "Courier" => "Courier, 'Courier New', monospace".into(),
-        f => format!("'{}', sans-serif", f.replace(['\'', '\\', '<', '&', ';', '}'], "")),
-    };
-    let weight = if style.contains("Bold") { "bold" } else { "normal" };
-    let slant = if style.contains("Oblique") || style.contains("Italic") { "italic" } else { "normal" };
-    let longest = texts.iter().map(|t| t.chars().count()).max().unwrap_or(0) as f32;
-    let [r, g, b] = color;
-    let mut html = format!(
-        "<!doctype html><meta charset=utf-8><style>* {{ margin: 0 }} p {{ font: {slant} {weight} {size}pt/2 {family}; color: rgb({r},{g},{b}); white-space: pre; padding-left: {size}pt }} p + p {{ break-before: page }}</style>"
-    );
-    texts.iter().for_each(|t| html += &format!("<p>{}</p>", crate::text::page::escaped(t)));
-    let flow = Flow { size: Some((((longest + 2.0) * size * 1.5).min(14_400.0), 3.0 * size)), margin: [Some(0.0); 4], ..Flow::default() };
-    let doc = AnyDocument::from_shared_in(html.into_bytes().into(), "html", None, &flow).map_err(|e| e.to_string())?;
-    if doc.page_count() != texts.len() {
-        return Err("the text is too long".into());
-    }
-    made(&doc)
-}
-
-/// A document of any kind as PDF.
-fn made(doc: &AnyDocument) -> Res<Document> {
-    let mut out = Vec::new();
-    crate::output::write_pdf(doc, &(0..doc.page_count()).collect::<Vec<_>>(), &mut out).and_then(|_| Document::from_bytes(out)).map_err(|e| e.to_string())
-}
-
-/// Where a line of text is: from where to where it runs, its base line, and
-/// how far its letters go below and above that.
-#[derive(Default)]
-struct Ink {
-    from: f32,
-    to: f32,
-    line: f32,
-    low: f32,
-    high: f32,
-    some: bool,
-    missing: Option<String>,
-}
-
-impl Device for Ink {
-    fn fill_text(&mut self, run: &TextRun, _: &PaintState) {
-        for g in &run.glyphs {
-            let ((x, y), (x1, _)) = (g.trm.transform_xy(0.0, 0.0), g.trm.transform_xy(g.adv, 0.0));
-            if !self.some {
-                (self.from, self.to, self.line, self.low, self.high, self.some) = (x, x1, y, f32::MAX, f32::MIN, true);
-            }
-            (self.from, self.to) = (self.from.min(x), self.to.max(x1));
-            let said = run.font.unicode(g.code, g.len as usize);
-            if g.gid == 0 && said.as_ref().is_some_and(|s| !s.trim().is_empty()) {
-                self.missing = said;
-            }
-            if let Some(b) = run.font.outline(g.gid).map(|p| p.transformed_bounds(&g.trm)).filter(|b| b.height() > 0.0) {
-                (self.low, self.high) = (self.low.min(b.y0 - self.line), self.high.max(b.y1 - self.line));
-            } else if self.low > self.high {
-                // Without an outline, as high as capitals usually are.
-                (self.low, self.high) = (0.0, 0.72 * g.trm.d.abs());
-            }
-        }
-    }
-    fn fill_path(&mut self, _: &Path, _: bool, _: &Matrix, _: &PaintState) {}
-    fn stroke_path(&mut self, _: &Path, _: &StrokeState, _: &Matrix, _: &PaintState) {}
-    fn clip_path(&mut self, _: &Path, _: bool, _: &Matrix) {}
-    fn clip_stroke_path(&mut self, _: &Path, _: &StrokeState, _: &Matrix) {}
-    fn stroke_text(&mut self, _: &TextRun, _: &StrokeState, _: &Matrix, _: &PaintState) {}
-    fn clip_text(&mut self, _: &[TextRun]) {}
-    fn fill_image(&mut self, _: &Image, _: &Matrix, _: f32, _: BlendMode) {}
-    fn fill_image_mask(&mut self, _: &Image, _: &Matrix, _: &PaintState) {}
-    fn clip_image_mask(&mut self, _: &Image, _: &Matrix) {}
-    fn fill_shade(&mut self, _: &Shading, _: &Matrix, _: f32, _: BlendMode) {}
-    fn pop_clip(&mut self) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -412,9 +248,7 @@ fn stamp(e: &mut Edit, doc: &Document, n: usize, size: impl Fn(&Page) -> (f32, f
 
 fn image(t: &Task) -> Res<Vec<File>> {
     let file = t.asset("image")?;
-    let ext = file.name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    let doc = AnyDocument::from_shared_in(file.data.clone(), &ext, None, &Flow::default()).map_err(|e| format!("{}: {e}", file.name))?;
-    let doc = made(&doc)?;
+    let doc = label::document(file.data.clone(), &file.name)?;
     let (width, height) = (t.number("width"), t.number("height"));
     if [width, height].into_iter().flatten().any(|v| v <= 0.0) {
         return Err("\"width\" and \"height\" must be greater than 0".into());
@@ -485,12 +319,16 @@ fn compose(all: &[Task]) -> Res<File> {
             *(if k == 0 { &mut s.0 } else { &mut s.1 }) = v;
         }
     }
-    let (size, places) = match (t.options.get("placements").and_then(|v| v.as_arr()), t.has("columns") || t.has("rows")) {
-        (Some(list), false) => (size.ok_or("\"paperSize\", or \"paperWidth\" and \"paperHeight\", is needed")?, placed(all, list)?),
+    let (sizes, places) = match (t.options.get("placements").and_then(|v| v.as_arr()), t.has("columns") || t.has("rows")) {
+        (Some(list), false) => {
+            let size = size.ok_or("\"paperSize\", or \"paperWidth\" and \"paperHeight\", is needed")?;
+            let places = placed(all, list)?;
+            (vec![size; places.iter().map(|p| p.on + 1).max().unwrap_or(0)], places)
+        }
         (None, true) => sheets(all, size)?,
         _ => return Err("one of \"placements\" and \"columns\" with \"rows\" is needed".into()),
     };
-    if ![size.0, size.1].iter().all(|v| (3.0..=14_400.0).contains(v)) {
+    if !sizes.iter().flat_map(|s| [s.0, s.1]).all(|v| (3.0..=14_400.0).contains(&v)) {
         return Err("a page has from 3 to 14400 points each way".into());
     }
     // An empty document, for the pages to be put in.
@@ -503,9 +341,8 @@ fn compose(all: &[Task]) -> Res<File> {
     let mut guests: Vec<Guest> = all.iter().map(|t| Guest::new(&t.doc)).collect();
     let mut forms: HashMap<(usize, usize), ObjRef> = HashMap::new();
     let tree = e.alloc();
-    let count = places.iter().map(|p| p.on + 1).max().unwrap_or(0);
     let mut kids = Vec::new();
-    for n in 0..count {
+    for (n, size) in sizes.iter().enumerate() {
         let (mut things, mut content) = (Dict::new(), String::new());
         for p in places.iter().filter(|p| p.on == n) {
             let from = all[p.doc].doc.page(p.page).map_err(|_| format!("{} has no page {}", all[p.doc].file.name, p.page + 1))?;
@@ -574,7 +411,7 @@ fn placed(all: &[Task], list: &[Json]) -> Res<Vec<Place>> {
 }
 
 /// All pages in turn in columns and rows, each as large as fits.
-fn sheets(all: &[Task], size: Option<(f32, f32)>) -> Res<((f32, f32), Vec<Place>)> {
+fn sheets(all: &[Task], size: Option<(f32, f32)>) -> Res<(Vec<(f32, f32)>, Vec<Place>)> {
     let t = &all[0];
     let get = |n: &str| t.number(n).unwrap_or(1.0);
     let (columns, rows) = (get("columns"), get("rows"));
@@ -584,28 +421,44 @@ fn sheets(all: &[Task], size: Option<(f32, f32)>) -> Res<((f32, f32), Vec<Place>
     let (margin, gap) = (t.number("margin").unwrap_or(0.0).max(0.0), t.number("gap").unwrap_or(0.0).max(0.0));
     let cell = |(w, h): (f32, f32)| ((w - 2.0 * margin - gap * (columns - 1.0)) / columns, (h - 2.0 * margin - gap * (rows - 1.0)) / rows);
     let fit = |s: (f32, f32), (w, h): (f32, f32)| (cell(s).0 / w).min(cell(s).1 / h);
-    let first = t.doc.page(0).map_err(|e| e.to_string())?.size();
-    // Without paper that is given, that of the first page, turned if that
-    // makes the pages larger.
-    let size = size.unwrap_or_else(|| if fit((first.1, first.0), first) > fit(first, first) { (first.1, first.0) } else { first });
-    let (cw, ch) = cell(size);
-    if cw <= 1.0 || ch <= 1.0 {
-        return Err("there is no room between the margins".into());
-    }
-    let mut out = Vec::new();
+    let each = (columns * rows) as usize;
+    let mut pages = Vec::new();
     for (doc, t) in all.iter().enumerate() {
         for page in 0..t.doc.page_count() {
-            let (w, h) = t.doc.page(page).map_err(|e| e.to_string())?.size();
-            let n = out.len();
-            let each = (columns * rows) as usize;
-            let (i, j) = ((n % each % columns as usize) as f32, (n % each / columns as usize) as f32);
+            pages.push((doc, page, t.doc.page(page).map_err(|e| e.to_string())?.size()));
+        }
+    }
+    let paper = |first: (f32, f32)| -> Res<(f32, f32)> {
+        // Without paper that is given, that of the first page; alone on a
+        // sheet, a page has as much as it needs.
+        let own = if each == 1 { (first.0 + 2.0 * margin, first.1 + 2.0 * margin) } else { first };
+        let s = size.unwrap_or(own);
+        let (low, high) = (s.0.min(s.1), s.0.max(s.1));
+        Ok(match t.text("orientation").unwrap_or("auto") {
+            "portrait" => (low, high),
+            "landscape" => (high, low),
+            // The way that makes the pages larger.
+            "auto" | "" => if fit((s.1, s.0), first) > fit(s, first) * 1.001 { (s.1, s.0) } else { s },
+            o => return Err(format!("\"orientation\" must be portrait, landscape or auto, got \"{o}\"")),
+        })
+    };
+    let (mut sizes, mut out) = (Vec::new(), Vec::new());
+    for (on, sheet) in pages.chunks(each).enumerate() {
+        let size = if on > 0 && each > 1 { sizes[0] } else { paper(sheet[0].2)? };
+        let (cw, ch) = cell(size);
+        if cw <= 1.0 || ch <= 1.0 {
+            return Err("there is no room between the margins".into());
+        }
+        for (n, &(doc, page, (w, h))) in sheet.iter().enumerate() {
+            let (i, j) = ((n % columns as usize) as f32, (n / columns as usize) as f32);
             let k = (cw / w).min(ch / h);
             let x = margin + i * (cw + gap) + (cw - k * w) / 2.0;
             let y = size.1 - margin - j * (ch + gap) - ch + (ch - k * h) / 2.0;
-            out.push(Place { doc, page, on: n / each, how: Matrix::new(k, 0.0, 0.0, k, x, y) });
+            out.push(Place { doc, page, on, how: Matrix::new(k, 0.0, 0.0, k, x, y) });
         }
+        sizes.push(size);
     }
-    Ok((size, out))
+    Ok((sizes, out))
 }
 
 #[cfg(test)]
@@ -730,5 +583,20 @@ mod tests {
         let r = part(&d, 2, black).unwrap();
         assert!((r.x0 - 41.0).abs() < 2.0 && (r.y1 - (216.0 - 10.7)).abs() < 1.5, "{r:?}");
         assert!(run(&[s], &[files[0].clone(), files[1].clone(), File::new("c.pdf", sample(1, ""))]).unwrap_err().contains("\"c.pdf\" is not placed"));
+
+        // Images as pages of paper, or as large as they are with a margin.
+        let image = |w: usize, h: usize| crate::codec::png::encode_png(w as u32, h as u32, 3, &[255, 0, 0].repeat(w * h), 6);
+        let images = [File::new("d/wide.png", image(40, 20)), File::new("high.png", image(20, 40))];
+        let sizes = |s: Stage| {
+            let out = run(&[s], &images).unwrap();
+            assert_eq!((out.len(), out[0].name.as_str()), (1, "d/wide.pdf"));
+            let d = open(&out[0]);
+            (0..d.page_count()).map(|i| d.page(i).unwrap().size()).map(|(w, h)| (w.round(), h.round())).collect::<Vec<_>>()
+        };
+        let own = sizes(Stage::new("merge"));
+        assert_eq!(sizes(Stage::new("compose").with("columns", 1).with("margin", 10)), own.iter().map(|(w, h)| (w + 20.0, h + 20.0)).collect::<Vec<_>>());
+        assert_eq!(sizes(Stage::new("compose").with("columns", 1).with("paperSize", "a4").with("margin", 20)), [(842.0, 595.0), (595.0, 842.0)]);
+        assert_eq!(sizes(Stage::new("compose").with("columns", 1).with("paperSize", "A4").with("orientation", "portrait")), [(595.0, 842.0); 2]);
+        assert_eq!(sizes(Stage::new("compose").with("columns", 1).with("rows", 2).with("paperSize", "A4").with("orientation", "portrait")), [(595.0, 842.0)]);
     }
 }

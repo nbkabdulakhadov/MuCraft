@@ -257,6 +257,48 @@ impl CffFont {
     }
 }
 
+impl CffFont {
+    /// This font with the glyphs and subroutines that are not used made
+    /// empty. All stays in its place; what is empty takes no room once it
+    /// is compressed.
+    pub(crate) fn thin(&self, used: &std::collections::HashSet<u32>) -> Option<Vec<u8>> {
+        if self.charstring_type != 2 {
+            return None;
+        }
+        let d: &[u8] = &self.data;
+        let mut uses: Vec<Uses> = (0..self.privates.len()).map(|_| Uses::default()).collect();
+        let kept = |g: u32| g == 0 || used.contains(&g);
+        for g in (0..self.charstrings.count).filter(|g| kept(*g)) {
+            let fd = (self.fd_select.get(g as usize).copied().unwrap_or(0) as usize).min(self.privates.len() - 1);
+            let mut sink = NullSink;
+            let mut t = T2::new(self, &mut sink, false);
+            t.uses = Some(&mut uses[fd]);
+            t.glyph(g as u16, 0.0, 0.0).ok()?;
+        }
+        // Accents and their letters are named by another number.
+        if uses.iter().any(|u| u.seac) {
+            return None;
+        }
+        let mut out = d.to_vec();
+        let mut empty = |idx: &super::Index, used: &dyn Fn(u32) -> bool, with: u8| {
+            for i in (0..idx.count).filter(|i| !used(*i)) {
+                if let Some(s) = idx.get(d, i) {
+                    let at = s.as_ptr() as usize - d.as_ptr() as usize;
+                    out[at..at + s.len()].fill(with);
+                }
+            }
+        };
+        empty(&self.charstrings, &kept, 14);
+        empty(&self.gsubrs, &|i| uses.iter().any(|u| u.global.contains(&i)), 11);
+        for p in &self.privates {
+            // Those that other parts of the font share stay.
+            let shared = |i: u32| self.privates.iter().zip(&uses).any(|(q, u)| q.subrs.offsets == p.subrs.offsets && u.local.contains(&i));
+            empty(&p.subrs, &shared, 11);
+        }
+        Some(out)
+    }
+}
+
 /// A CID-keyed font of glyphs given by their advances and outlines, in
 /// units that `matrix` maps to the em.
 pub(crate) fn cff_from_outlines(name: &str, matrix: [f32; 6], bbox: [f32; 4], glyphs: &[(f32, Path)]) -> Vec<u8> {

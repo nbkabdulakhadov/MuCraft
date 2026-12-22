@@ -98,6 +98,11 @@ pub fn command(name: &str, argv: &[String]) -> bool {
                 let (given, inline) = f.split_once('=').map_or((f, None), |(a, b)| (a, Some(b.to_string())));
                 let known = short(name, given);
                 let long = given.trim_start_matches('-');
+                // `--no-dedup` for `--dedup=false`.
+                let (long, inline) = match long.strip_prefix("no-") {
+                    Some(l) if op.opts.iter().any(|o| o.kind == Kind::Flag && dashed(o.name) == l) => (l, Some("false".to_string())),
+                    _ => (long, inline),
+                };
                 let Some(o) = op.opts.iter().find(|o| known.map_or(o.name == long || dashed(o.name) == long, |k| k.0 == o.name)) else { die(format!("{name} has no option {given} (see mucraft {name} --help)")) };
                 let v = match known.and_then(|k| k.1).map(|v| v.to_string()).or(inline) {
                     Some(v) => v,

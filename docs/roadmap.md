@@ -109,11 +109,11 @@ Keyin amallar (CLI nomi = stage nomi = route nomi):
 - ☑ `compose` (n-up, yorliqlar)
 - ☑ `set-metadata`, `clear-metadata`, `set-bookmarks`, `attach`, `detach`, `extract-attachments`
 - ☑ `encrypt` (AES-256 R6, AES-128, RC4, ruxsatlar), `decrypt`, `clean -E`
-- ◐ `optimize` (dpi'gacha kichraytirish, JPEG sifati, grayscale, `--level low|recommended|extreme`)
-- ◐ `flatten-form`, yangi form maydoni, `annotate` (FreeText, Square, Ink, Stamp), imzoning rasm ko'rinishi
-- ☐ `flatten-transparency`, `convert-colors`
-- ◐ JPG → PDF opsiyalari (o'lcham, margin, orientatsiya, bir sahifada bir nechta rasm)
-- ◐ `info`: tagged, linearized, signed bayroqlari; `render` (PNG, JPEG, ZIP)
+- ☑ `optimize` (dpi'gacha kichraytirish, JPEG sifati, grayscale, `--level low|recommended|extreme`)
+- ☑ `flatten-form`, yangi form maydoni (`add-field`), `annotate` (FreeText, Square, Ink, Stamp va boshqalar), imzoning rasm ko'rinishi (`sign --image`)
+- ☑ `flatten-transparency`, `convert-colors`
+- ☑ JPG → PDF opsiyalari (o'lcham, margin, orientatsiya, bir sahifada bir nechta rasm): `compose --columns`
+- ☑ `info`: tagged, linearized, signed bayroqlari; `render` (PNG, JPEG, ZIP)
 
 Tayyor: `qpdf --check` barcha natijalardan o'tadi, shifrlangan fayl qpdf va pdf.js'da ochiladi.
 

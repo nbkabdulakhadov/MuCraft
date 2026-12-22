@@ -15,7 +15,7 @@ pub mod shading;
 
 use crate::error::Result;
 use crate::geom::{IRect, Matrix, Rect};
-use crate::pdf::object::Object;
+use crate::pdf::object::{Dict, ObjRef, Object, Stream};
 use crate::pdf::page::Page;
 use crate::raster::pixmap::Pixmap;
 use device::Device;
@@ -78,52 +78,86 @@ pub fn run_page(page: &Page, dev: &mut dyn Device, ctm: Matrix, annotations: boo
 }
 
 fn run_annotations(page: &Page, dev: &mut dyn Device, ctm: Matrix, oc: Arc<OcConfig>) {
+    for a in page.annotations() {
+        annotation(page, dev, ctm, &oc, a);
+    }
+}
+
+/// Runs one annotation of a page as it shows.
+pub fn run_annotation(page: &Page, dev: &mut dyn Device, ctm: Matrix, a: &Dict) {
+    annotation(page, dev, ctm, &oc_config(page), Arc::new(a.clone()))
+}
+
+fn annotation(page: &Page, dev: &mut dyn Device, ctm: Matrix, oc: &Arc<OcConfig>, mut a: Arc<Dict>) {
     let doc = &page.doc;
-    for mut a in page.annotations() {
-        let flags = doc.dict_get_int(&a, b"F").unwrap_or(0);
-        if flags & (2 | 32) != 0 {
-            continue;
+    let flags = doc.dict_get_int(&a, b"F").unwrap_or(0);
+    if flags & (2 | 32) != 0 || doc.dict_get(&a, b"Subtype").is_name(b"Popup") {
+        return;
+    }
+    if a.get(b"OC").is_some_and(|o| !oc.visible(doc, o)) {
+        return;
+    }
+    let ap = doc.dict_get(&a, b"AP");
+    let n = match ap.as_dict() {
+        Some(apd) => apd.get(b"N").cloned().unwrap_or(Object::Null),
+        None => {
+            let Some((d, ap)) = crate::pdf::acrobat::appearance(doc, &a) else { return };
+            a = Arc::new(d);
+            ap
         }
-        if doc.dict_get(&a, b"Subtype").is_name(b"Popup") {
-            continue;
-        }
-        if let Some(oco) = a.get(b"OC") {
-            if !oc.visible(doc, oco) {
-                continue;
-            }
-        }
+    };
+    let mut nref = n.as_ref();
+    let mut nobj = doc.resolve(&n);
+    if nobj.as_stream().is_none() {
+        // Appearance states.
+        let Some(states) = nobj.as_dict() else { return };
+        let Some(st) = doc.dict_get(&a, b"AS").as_name().map(|s| s.to_vec()) else { return };
+        let Some(o) = states.get(&st).cloned() else { return };
+        nref = o.as_ref();
+        nobj = doc.resolve(&o);
+    }
+    let Some(s) = nobj.as_stream().cloned() else { return };
+    run_appearance(page, dev, ctm, oc, &a, &s, nref);
+}
+
+/// Draws one of the appearances of an annotation.
+fn run_appearance(page: &Page, dev: &mut dyn Device, ctm: Matrix, oc: &Arc<OcConfig>, a: &Dict, s: &Arc<Stream>, id: Option<ObjRef>) {
+    let doc = &page.doc;
+    let Some(rect) = a.get(b"Rect").and_then(|r| doc.rect(r)) else { return };
+    let bbox = s.dict.get(b"BBox").and_then(|b| doc.rect(b)).unwrap_or(rect);
+    let fm = doc.dict_get(&s.dict, b"Matrix").to_f32_array::<6>().map(Matrix::from_array).unwrap_or_default();
+    let t = fm.transform_rect(&bbox);
+    if t.width() <= 0.0 || t.height() <= 0.0 {
+        return;
+    }
+    let sx = rect.width() / t.width();
+    let sy = rect.height() / t.height();
+    let am = Matrix::new(sx, 0.0, 0.0, sy, rect.x0 - t.x0 * sx, rect.y0 - t.y0 * sy);
+    let mut it = Interp::new(doc, dev, am.concat(&ctm), oc.clone());
+    it.run_form(s, id, page.resources().as_ref());
+}
+
+/// Runs all that a page has, also what does not show: every layer, and
+/// every appearance of its annotations.
+pub fn run_everything(page: &Page, dev: &mut dyn Device, ctm: Matrix) {
+    let doc = &page.doc;
+    let oc = Arc::new(OcConfig::default());
+    Interp::new(doc, dev, ctm, oc.clone()).run(&page.contents(), page.resources().as_ref());
+    for a in page.annotations() {
         let ap = doc.dict_get(&a, b"AP");
-        let n = match ap.as_dict() {
-            Some(apd) => apd.get(b"N").cloned().unwrap_or(Object::Null),
-            None => {
-                let Some((d, ap)) = crate::pdf::acrobat::appearance(doc, &a) else { continue };
-                a = Arc::new(d);
-                ap
+        for (_, o) in ap.as_dict().into_iter().flat_map(|d| d.iter()) {
+            match doc.resolve(o) {
+                Object::Stream(s) => run_appearance(page, dev, ctm, &oc, &a, &s, o.as_ref()),
+                Object::Dict(states) => {
+                    for (_, o) in states.iter() {
+                        if let Object::Stream(s) = doc.resolve(o) {
+                            run_appearance(page, dev, ctm, &oc, &a, &s, o.as_ref());
+                        }
+                    }
+                }
+                _ => {}
             }
-        };
-        let mut nref = n.as_ref();
-        let mut nobj = doc.resolve(&n);
-        if nobj.as_stream().is_none() {
-            // Appearance states.
-            let Some(states) = nobj.as_dict() else { continue };
-            let Some(st) = doc.dict_get(&a, b"AS").as_name().map(|s| s.to_vec()) else { continue };
-            let Some(o) = states.get(&st).cloned() else { continue };
-            nref = o.as_ref();
-            nobj = doc.resolve(&o);
         }
-        let Some(s) = nobj.as_stream().cloned() else { continue };
-        let Some(rect) = a.get(b"Rect").and_then(|r| doc.rect(r)) else { continue };
-        let bbox = s.dict.get(b"BBox").and_then(|b| doc.rect(b)).unwrap_or(rect);
-        let fm = doc.dict_get(&s.dict, b"Matrix").to_f32_array::<6>().map(Matrix::from_array).unwrap_or_default();
-        let t = fm.transform_rect(&bbox);
-        if t.width() <= 0.0 || t.height() <= 0.0 {
-            continue;
-        }
-        let sx = rect.width() / t.width();
-        let sy = rect.height() / t.height();
-        let am = Matrix::new(sx, 0.0, 0.0, sy, rect.x0 - t.x0 * sx, rect.y0 - t.y0 * sy);
-        let mut it = Interp::new(doc, dev, am.concat(&ctm), oc.clone());
-        it.run_form(&s, nref, page.resources().as_ref());
     }
 }
 

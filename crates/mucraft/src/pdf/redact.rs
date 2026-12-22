@@ -364,7 +364,7 @@ impl Ctx<'_> {
     }
 }
 
-fn parse_obj(lex: &mut Lexer<'_>, tok: Token<'_>, depth: u32) -> Option<Object> {
+pub(super) fn parse_obj(lex: &mut Lexer<'_>, tok: Token<'_>, depth: u32) -> Option<Object> {
     Some(match tok {
         Token::Int(i) => Object::Int(i),
         Token::Real(r) => Object::Real(r),
@@ -414,7 +414,7 @@ fn parse_obj(lex: &mut Lexer<'_>, tok: Token<'_>, depth: u32) -> Option<Object> 
     })
 }
 
-fn emit(out: &mut Vec<u8>, ops: &[Object], op: &[u8]) {
+pub(super) fn emit(out: &mut Vec<u8>, ops: &[Object], op: &[u8]) {
     for o in ops {
         write_obj(out, o);
         out.push(b' ');
@@ -423,7 +423,7 @@ fn emit(out: &mut Vec<u8>, ops: &[Object], op: &[u8]) {
     out.push(b'\n');
 }
 
-fn resource(doc: &Document, res: Option<&Dict>, cat: &[u8], name: &[u8]) -> Object {
+pub(super) fn resource(doc: &Document, res: Option<&Dict>, cat: &[u8], name: &[u8]) -> Object {
     let Some(r) = res else { return Object::Null };
     let c = doc.dict_get(r, cat);
     c.as_dict().and_then(|d| d.get(name).cloned()).unwrap_or(Object::Null)
@@ -441,7 +441,7 @@ fn find_ei(d: &[u8], from: usize) -> Option<usize> {
 }
 
 /// Expands inline image abbreviations.
-fn expand_inline(doc: &Document, d: &Dict, res: Option<&Dict>) -> Dict {
+pub(super) fn expand_inline(doc: &Document, d: &Dict, res: Option<&Dict>) -> Dict {
     fn name(n: &[u8]) -> &[u8] {
         match n {
             b"G" => b"DeviceGray",
@@ -491,6 +491,54 @@ fn expand_inline(doc: &Document, d: &Dict, res: Option<&Dict>) -> Dict {
         }
     }
     out
+}
+
+/// Reads an inline image after its `BI`, to its end: its dictionary with
+/// the full names, and its data.
+pub(super) fn inline_data(doc: &Document, lex: &mut Lexer<'_>, res: Option<&Dict>) -> (Dict, Vec<u8>) {
+    let mut d = Dict::new();
+    loop {
+        match lex.next_token() {
+            Token::Keyword(b"ID") | Token::Eof => break,
+            Token::Name(k) => {
+                let t = lex.next_token();
+                if matches!(t, Token::Keyword(b"ID")) {
+                    break;
+                }
+                if let Some(v) = parse_obj(lex, t, 0) {
+                    d.insert(Name::new(&k), v);
+                }
+            }
+            _ => {}
+        }
+    }
+    let dd = expand_inline(doc, &d, res);
+    let data = lex.data;
+    let dstart = (lex.pos + 1).min(data.len());
+    let mut end = None;
+    if !dd.contains(b"Filter") {
+        let w = dd.get_int(b"Width").unwrap_or(0).max(0) as usize;
+        let h = dd.get_int(b"Height").unwrap_or(0).max(0) as usize;
+        let mask = dd.get_bool(b"ImageMask").unwrap_or(false);
+        let bpc = if mask { 1 } else { dd.get_int(b"BitsPerComponent").unwrap_or(8).max(1) as usize };
+        let ncomp = if mask {
+            1
+        } else {
+            dd.get(b"ColorSpace").and_then(|c| crate::render::colorspace::ColorSpace::load(doc, c, res)).map(|c| c.n()).unwrap_or(1)
+        };
+        let len = h * (w * ncomp * bpc).div_ceil(8);
+        if dstart + len <= data.len() {
+            end = Some(dstart + len);
+        }
+    }
+    let data_end = end.unwrap_or_else(|| find_ei(data, dstart).unwrap_or(data.len()));
+    let raw = data[dstart..data_end].to_vec();
+    let mut p = data_end;
+    if let Some(e) = find_ei(data, data_end.saturating_sub(1).max(dstart)) {
+        p = e + 2;
+    }
+    lex.pos = p.min(data.len());
+    (dd, raw)
 }
 
 /// Paints the pixels of `img` that fall in the regions; returns whether any did.
@@ -1039,49 +1087,9 @@ impl Filter<'_, '_> {
     }
 
     fn inline_image(&mut self, lex: &mut Lexer<'_>, start: usize, out: &mut Vec<u8>) {
-        let mut d = Dict::new();
-        loop {
-            match lex.next_token() {
-                Token::Keyword(b"ID") | Token::Eof => break,
-                Token::Name(k) => {
-                    let t = lex.next_token();
-                    if matches!(t, Token::Keyword(b"ID")) {
-                        break;
-                    }
-                    if let Some(v) = parse_obj(lex, t, 0) {
-                        d.insert(Name::new(&k), v);
-                    }
-                }
-                _ => {}
-            }
-        }
         let doc = self.ctx.doc;
-        let dd = expand_inline(doc, &d, self.res);
         let data = lex.data;
-        let dstart = (lex.pos + 1).min(data.len());
-        let mut end = None;
-        if !dd.contains(b"Filter") {
-            let w = dd.get_int(b"Width").unwrap_or(0).max(0) as usize;
-            let h = dd.get_int(b"Height").unwrap_or(0).max(0) as usize;
-            let mask = dd.get_bool(b"ImageMask").unwrap_or(false);
-            let bpc = if mask { 1 } else { dd.get_int(b"BitsPerComponent").unwrap_or(8).max(1) as usize };
-            let ncomp = if mask {
-                1
-            } else {
-                dd.get(b"ColorSpace").and_then(|c| crate::render::colorspace::ColorSpace::load(doc, c, self.res)).map(|c| c.n()).unwrap_or(1)
-            };
-            let len = h * (w * ncomp * bpc).div_ceil(8);
-            if dstart + len <= data.len() {
-                end = Some(dstart + len);
-            }
-        }
-        let data_end = end.unwrap_or_else(|| find_ei(data, dstart).unwrap_or(data.len()));
-        let raw = data[dstart..data_end].to_vec();
-        let mut p = data_end;
-        if let Some(e) = find_ei(data, data_end.saturating_sub(1).max(dstart)) {
-            p = e + 2;
-        }
-        lex.pos = p.min(data.len());
+        let (dd, raw) = inline_data(doc, lex, self.res);
         let ctm = self.g.ctm;
         let hit = mapped_box(&ctm, &Rect::new(0.0, 0.0, 1.0, 1.0)).is_some_and(|b| self.ctx.regions.touches(&b));
         if !hit || self.ctx.opts.images == ImageMode::Keep || self.dry {

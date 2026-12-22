@@ -44,8 +44,17 @@ mucraft attach --file data.xml --relationship Data in.pdf out.pdf      # detach 
 mucraft extract-attachments in.pdf files/    # all of them, or --name data.xml
 mucraft encrypt --user-password open --owner-password all --permissions '{"print":false}' in.pdf out.pdf   # AES-256
 mucraft decrypt --password open in.pdf out.pdf
+mucraft optimize --level recommended in.pdf out.pdf   # smaller: low, recommended, extreme; or --dpi 150 --quality 75 --grayscale; without them nothing is lost
+mucraft convert-colors --target cmyk in.pdf out.pdf  # rgb, gray, cmyk or output-intent
+mucraft flatten-transparency --dpi 300 in.pdf out.pdf
+mucraft flatten-form in.pdf out.pdf
+mucraft add-field --name who --type text --x 100 --y 700 --width 200 --height 20 in.pdf out.pdf   # also checkbox, radio, combo, list, signature
+mucraft annotate --type FreeText --text "Checked" --x 100 --y 600 --width 120 --height 30 --color '#cc0000' in.pdf out.pdf   # also Square, Circle, Line, Ink, Stamp, Highlight, Link …; --flatten draws it into the page
+mucraft render --dpi 150 --format jpeg --quality 85 -o pages.zip in.pdf
+mucraft compose --columns 1 --paper-size A4 --margin 20 -o out.pdf a.jpg b.png   # images as pages; --orientation portrait, --rows 2 for several on a page
 mucraft pipe -s '[{"op":"merge"},{"op":"select","pages":"1-3"}]' -o out.pdf a.pdf b.pdf   # several operations in turn
 mucraft clean -E secret in.pdf out.pdf         # encrypted with a password (AES-256); also with -s, -O, -z
+mucraft sign -c id.p12 -P pass -g 1:100,100,250,150 --image hand.png in.pdf out.pdf   # a signature that looks like an image
 mucraft merge -o all.pdf a.pdf b.pdf 2-5 c.pdf N
 mucraft overlay -o out.pdf in.pdf stamp.pdf # a watermark or letterhead over all pages (-u: under them)
 mucraft extract -o dir in.pdf 1-5           # images and fonts, as they are in the file

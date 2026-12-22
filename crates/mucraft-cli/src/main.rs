@@ -31,7 +31,7 @@ mucraft convert [-o OUT.pdf] [-T THREADS] [-p PASSWORD] FILE [PAGES]   (a docume
 mucraft clean [-s] [-O] [-d] [-z] [-L] [-p PASSWORD] [-E PASSWORD] IN OUT [PAGES]   (rewrite: -s the smallest file, -O small and quick, -d decompress, -z compress,\n                -L linearize; drops encryption, -E encrypts with a new password)\n  \
 mucraft merge [-z] [-O] [-L] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft poster [-x 2] [-y 2] [-m OVERLAP] IN OUT [PAGES]   (pages cut into pieces)\n  mucraft form  FILE                 (list form fields)\n  \
 mucraft fill  [-g [-z]] [-p PASSWORD] IN OUT NAME=VALUE ...  (incremental update; -g rewrites the file)\n  mucraft verify [-t CA.pem]... [-T] [-o] FILE   (signatures, time stamps, trust, revocation; -T: no system CAs, -o: online revocation)\n  \
-mucraft sign  -c CERT.p12|CERT.pem [-k KEY.pem] [-P PASS] [-f FIELD | -g PAGE:x0,y0,x1,y1]\n                [-r REASON] [-l LOCATION] [-C CONTACT] [-H sha256|sha384|sha512] [--pss]\n                [--tsa URL] [--certify 1|2|3] [--ltv] IN OUT\n  mucraft timestamp --tsa URL [--ltv] IN OUT   (document time stamp)\n  mucraft ltv   IN OUT               (add certificates and OCSP/CRL data for all signatures)\n  mucraft js    [-r [-o OUT [-g]]] FILE (list JavaScript; -r runs document scripts, -o saves their changes)\n  \
+mucraft sign  -c CERT.p12|CERT.pem [-k KEY.pem] [-P PASS] [-f FIELD | -g PAGE:x0,y0,x1,y1]\n                [-r REASON] [-l LOCATION] [-C CONTACT] [-H sha256|sha384|sha512] [--pss]\n                [--tsa URL] [--certify 1|2|3] [--ltv] [--image FILE] IN OUT\n  mucraft timestamp --tsa URL [--ltv] IN OUT   (document time stamp)\n  mucraft ltv   IN OUT               (add certificates and OCSP/CRL data for all signatures)\n  mucraft js    [-r [-o OUT [-g]]] FILE (list JavaScript; -r runs document scripts, -o saves their changes)\n  \
 mucraft redact [-s TEXT]... [-S TEXT]... [-a PAGE:x0,y0,x1,y1]... [-i keep|remove|pixels] [-l keep|covered|touched]\n                [-k] [-n] [-t OVERLAY] [-m] [-z] [-p PASSWORD] IN OUT\n                (applies Redact annotations and the given areas: -s/-S text, case-insensitive with -S;\n                 -k keeps text, -n draws no boxes, -m only marks the areas with Redact annotations)\n\n\
 Operations on PDF files (mucraft NAME --help says more):\n{}\n\
 OUT may contain %d for the page number (default: out%d.png).\n\
@@ -268,6 +268,10 @@ fn cmd_info(a: &Args) {
         }
     }
     println!("Encrypted: {}", if doc.is_encrypted() { "yes" } else { "no" });
+    let f = mucraft::pdf::facts::of(&doc);
+    for (name, on) in [("Tagged", f.tagged), ("Linearized", f.linearized), ("Form", f.form), ("Signed", f.signed)] {
+        println!("{name}: {}", if on { "yes" } else { "no" });
+    }
     if doc.was_repaired() {
         println!("Repaired: yes (broken xref)");
     }
@@ -771,6 +775,16 @@ fn cmd_sign(argv: &[String], doc_timestamp: bool) {
             "-C" => opts.contact = Some(val(&mut i)),
             "--pss" => opts.pss = true,
             "--ltv" => opts.ltv = true,
+            "--image" => {
+                let f = val(&mut i);
+                match std::fs::read(&f) {
+                    Ok(d) => opts.image = Some(d.into()),
+                    Err(e) => {
+                        eprintln!("error: cannot read {f}: {e}");
+                        exit(1)
+                    }
+                }
+            }
             "--tsa" => opts.tsa = Some(val(&mut i)),
             "--certify" => {
                 let v = val(&mut i);

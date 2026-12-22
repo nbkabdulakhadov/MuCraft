@@ -1,18 +1,23 @@
 //! PDF file structure: objects, parsing, cross references, documents, pages.
 
 pub mod acrobat;
+pub mod colors;
 pub mod copy;
 pub mod document;
 pub mod edit;
 pub mod extract;
+pub mod facts;
 pub mod files;
 pub mod flatten;
 pub mod forms;
 pub mod incremental;
 pub mod javascript;
+pub mod label;
 pub mod lexer;
 pub mod linearize;
+pub mod lossy;
 pub mod object;
+pub mod opaque;
 pub mod overlay;
 pub mod page;
 pub mod pages;

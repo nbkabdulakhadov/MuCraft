@@ -1287,7 +1287,7 @@ pub(crate) fn appearance(doc: &Document, annot: &Dict) -> Option<(Dict, Object)>
 
 /// The normal appearance of an annotation, when its type is drawn by
 /// MuCraft; the rectangle may grow to fit what is drawn.
-fn synthesize(d: &mut Dict) -> Option<Object> {
+pub(crate) fn synthesize(d: &mut Dict) -> Option<Object> {
     let sub = d.get_name(b"Subtype")?.to_vec();
     let rect = d.get(b"Rect").and_then(|r| r.to_f32_array::<4>()).map(|r| Rect::from_corners(r[0], r[1], r[2], r[3])).unwrap_or(Rect::EMPTY);
     let n = |k: &[u8]| d.get(k).and_then(|o| o.as_array()).map(|a| a.iter().filter_map(num).collect::<Vec<f32>>()).unwrap_or_default();

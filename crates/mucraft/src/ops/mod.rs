@@ -5,13 +5,16 @@
 //! options. [`run`] takes files through a list of stages.
 
 mod about;
+mod forms;
 mod pages;
+mod print;
 pub mod select;
 mod stamps;
 
 use crate::pdf::document::Document;
 use crate::pdf::edit::Edit;
-use crate::pdf::flatten;
+use crate::pdf::pages::{gather, Leaf};
+use crate::pdf::{flatten, label};
 use crate::pdf::writer::WriteOptions;
 use crate::util::json::Json;
 use std::sync::Arc;
@@ -104,7 +107,7 @@ const fn need(name: &'static str, kind: Kind, help: &'static str) -> Opt {
 const DROP: Opt = opt("dropSignatures", Kind::Flag, "take the signatures of a signed file away; how they look stays on the page");
 
 /// All operations.
-pub const OPS: &[&[Op]] = &[pages::OPS, stamps::OPS, about::OPS];
+pub const OPS: &[&[Op]] = &[pages::OPS, stamps::OPS, about::OPS, print::OPS, forms::OPS];
 
 pub fn find(name: &str) -> Option<&'static Op> {
     OPS.iter().flat_map(|o| o.iter()).find(|o| o.name == name)
@@ -311,8 +314,13 @@ fn rewrite(e: Edit) -> Res<Vec<u8>> {
     e.rewrite(WriteOptions::default()).map(|o| o.into_vec()).map_err(|e| e.to_string())
 }
 
+fn is_pdf(d: &[u8]) -> bool {
+    d[..d.len().min(1024)].windows(5).any(|w| w == b"%PDF-")
+}
+
 fn open(f: &File, word: &str) -> Res<Document> {
-    let doc = Document::from_shared(f.data.clone()).map_err(|e| format!("{}: {e}", f.name))?;
+    // Documents of other kinds as PDF.
+    let doc = if is_pdf(&f.data) { Document::from_shared(f.data.clone()).map_err(|e| format!("{}: {e}", f.name))? } else { label::document(f.data.clone(), &f.name)? };
     if doc.needs_password() && !doc.authenticate("") && !doc.authenticate(word) {
         return Err(format!("{} is encrypted: a decrypt stage with its password has to come first", f.name));
     }
@@ -378,8 +386,27 @@ pub fn run_with(stages: &[Stage], files: &[File], password: &str) -> Res<Vec<Fil
         }
     }
     let mut now: Vec<File> = files.iter().filter(|f| !used.contains(&f.name.as_str())).cloned().collect();
+    for f in now.iter_mut().filter(|f| !is_pdf(&f.data)) {
+        // As PDF from here on, under the name that this has.
+        let doc = label::document(f.data.clone(), &f.name)?;
+        let folder = f.name.rfind(['/', '\\']).map_or("", |i| &f.name[..=i]);
+        *f = File::new(format!("{folder}{}.pdf", f.stem()), doc.data().to_vec());
+    }
     if now.is_empty() {
         return Err("there is no PDF file".into());
+    }
+    // Damaged files get a sound structure first.
+    if stages[0].op != "decrypt" {
+        for f in now.iter_mut() {
+            let doc = open(f, &word)?;
+            if doc.page_count() == 0 {
+                return Err(format!("{} has no pages", f.name));
+            }
+            if doc.was_repaired() && !doc.is_encrypted() && !flatten::is_signed(&doc) {
+                let leaves: Vec<Leaf> = (0..doc.page_count()).map(Leaf::copy).collect();
+                f.data = rewrite(gather(&[&doc], &leaves, None).map_err(|e| e.to_string())?)?.into();
+            }
+        }
     }
     let opened = stages.iter().any(|s| matches!(s.op.as_str(), "decrypt" | "encrypt"));
     for (i, s) in stages.iter().enumerate() {

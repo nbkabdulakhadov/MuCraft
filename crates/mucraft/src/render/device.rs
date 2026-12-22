@@ -6,6 +6,7 @@ use super::font::PdfFont;
 use super::image::Image;
 use super::shading::Shading;
 use crate::geom::{Matrix, Rect};
+use crate::pdf::object::ObjRef;
 use crate::raster::path::Path;
 use crate::raster::pixmap::BlendMode;
 use crate::raster::stroke::StrokeState;
@@ -122,6 +123,11 @@ pub trait Device {
     /// drawn separately); used by text extraction.
     fn ignore_text(&mut self, _run: &TextRun) {}
 
+    /// Told of each image that is an object before it is decoded; returns
+    /// whether it is wanted.
+    fn image_object(&mut self, _id: ObjRef, _ctm: &Matrix) -> bool {
+        true
+    }
     fn fill_image(&mut self, img: &Image, ctm: &Matrix, alpha: f32, blend: BlendMode);
     /// Paints an image file without decoding it, when the device can keep
     /// it; returns whether it did.

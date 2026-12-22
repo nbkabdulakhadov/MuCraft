@@ -332,6 +332,66 @@ fn decode_raw(doc: &Document, d: &Dict, data: Vec<u8>, codec: Option<ImageCodec>
     }
 }
 
+/// The pixels of an image in the colours that it has in the file.
+pub(crate) struct Samples {
+    pub w: usize,
+    pub h: usize,
+    /// Bytes to a pixel, one for each colour.
+    pub n: usize,
+    pub px: Vec<u8>,
+    /// Another colour space than the dictionary names.
+    pub space: Option<Object>,
+    /// The entry `Decode` has been followed.
+    pub plain: bool,
+    pub jpeg: bool,
+}
+
+/// Decodes an image without a change of its colours; those of a palette
+/// become colours of its base.
+pub(crate) fn samples(doc: &Document, s: &Stream) -> Option<Samples> {
+    let (data, codec) = stream::decode(doc, s, true).ok()?;
+    let d = &s.dict;
+    let jpeg = matches!(codec, Some(ImageCodec::Dct { .. }));
+    let mut raw = decode_raw(doc, d, data, codec, false, (0.0, 0.0))?;
+    if raw.jpx_alpha.is_some() || (raw.w as u64) * (raw.h as u64) > MAX_SAMPLES {
+        return None;
+    }
+    let cs_obj = doc.dict_get(d, b"ColorSpace");
+    let cs = if cs_obj.is_null() { None } else { ColorSpace::load(doc, &cs_obj, None) };
+    let n = cs.as_ref().map_or(raw.comps, |c| c.n());
+    if n == 0 || raw.comps != 0 && raw.comps != n {
+        return None;
+    }
+    if raw.packed {
+        raw.samples = unpack(std::mem::take(&mut raw.samples), raw.w, raw.h, n, raw.bpc);
+    }
+    raw.samples.resize(raw.w * raw.h * n, 0);
+    let mut out = Samples { w: raw.w, h: raw.h, n, px: raw.samples, space: None, plain: false, jpeg };
+    let max = if raw.bpc >= 8 { 255 } else { (1u32 << raw.bpc) - 1 };
+    match cs.as_deref() {
+        Some(ColorSpace::Indexed { base, hival, lookup }) => {
+            let k = base.n();
+            let decode = doc.dict_get(d, b"Decode");
+            let (d0, d1) = decode.as_array().and_then(|a| Some((a.first()?.as_f32()?, a.get(1)?.as_f32()?))).unwrap_or((0.0, max as f32));
+            let at = |v: u8| ((d0 + v as f32 * (d1 - d0) / max as f32).round().max(0.0) as usize).min(*hival) * k;
+            let table: Vec<Vec<u8>> = (0..=255).map(|v| (0..k).map(|i| lookup.get(at(v) + i).copied().unwrap_or(0)).collect()).collect();
+            out.px = out.px.iter().flat_map(|v| table[*v as usize].iter().copied()).collect();
+            out.n = k;
+            out.space = Some(doc.resolve(cs_obj.as_array()?.get(1)?));
+            out.plain = true;
+        }
+        None if raw.jpx_cs.is_some() => out.space = Some(Object::name(match n {
+            1 => b"DeviceGray",
+            3 => b"DeviceRGB",
+            4 => b"DeviceCMYK",
+            _ => return None,
+        })),
+        _ if max < 255 => out.px.iter_mut().for_each(|v| *v = (*v as u32 * 255 / max) as u8),
+        _ => {}
+    }
+    Some(out)
+}
+
 impl Image {
     /// Loads an image XObject. `want` is its approximate device size (for
     /// reduced-resolution decoding), `res` resources for named colour spaces.

@@ -23,6 +23,24 @@ pub enum Effort {
     Best,
 }
 
+/// What is done to make a file small.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Passes {
+    pub effort: Effort,
+    /// Objects go into object streams.
+    pub pack: bool,
+    /// Equal objects become one.
+    pub merge: bool,
+    /// Images, and other streams, are compressed.
+    pub images: bool,
+    pub streams: bool,
+}
+
+impl From<Effort> for Passes {
+    fn from(effort: Effort) -> Passes {
+        Passes { effort, pack: true, merge: true, images: true, streams: true }
+    }
+}
 
 impl Effort {
     /// How much text goes into an object stream.
@@ -133,7 +151,8 @@ fn filtered(d: &[u8], row: usize, bpp: usize, how: Option<u8>) -> Vec<u8> {
 }
 
 /// A stream with its data as small as it gets.
-fn tight(doc: &Document, s: &Stream, effort: Effort) -> (Dict, Bytes) {
+fn tight(doc: &Document, s: &Stream, p: &Passes) -> (Dict, Bytes) {
+    let effort = p.effort;
     let mut dict = s.dict.clone();
     let mut raw = s.raw.clone();
     let names: Vec<Vec<u8>> = match doc.dict_get(&dict, b"Filter") {
@@ -141,7 +160,9 @@ fn tight(doc: &Document, s: &Stream, effort: Effort) -> (Dict, Bytes) {
         Object::Array(a) => a.iter().filter_map(|x| doc.resolve(x).as_name().map(|n| n.to_vec())).collect(),
         _ => vec![],
     };
-    if effort == Effort::Quick && matches!(names.last().map(|n| &n[..]), Some(b"FlateDecode" | b"DCTDecode" | b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode")) && names.len() == 1 {
+    let is_image = doc.dict_get(&dict, b"Subtype").is_name(b"Image");
+    let stays = if is_image { !p.images } else { !p.streams };
+    if stays || effort == Effort::Quick && matches!(names.last().map(|n| &n[..]), Some(b"FlateDecode" | b"DCTDecode" | b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode")) && names.len() == 1 {
         dict.set(b"Length", Object::Int(raw.len() as i64));
         return (dict, raw);
     }
@@ -269,7 +290,9 @@ fn shape(o: &Object) -> Vec<u8> {
 }
 
 /// The document as a file that is as small as it gets.
-pub fn smallest(doc: &Document, changes: &Changes, effort: Effort) -> Output {
+pub fn smallest(doc: &Document, changes: &Changes, passes: impl Into<Passes>) -> Output {
+    let p = passes.into();
+    let effort = p.effort;
     let (found, to, root, info) = super::copy::reachable(doc, changes);
     // Streams as they are without encryption and without their old length.
     let parts: Vec<&[Object]> = found.chunks(64).collect();
@@ -289,20 +312,20 @@ pub fn smallest(doc: &Document, changes: &Changes, effort: Effort) -> Output {
             .collect::<Vec<_>>()
     })
     .concat();
-    let first = merge(&objects, &*to);
+    let first = if p.merge { merge(&objects, &*to) } else { (0..objects.len() as u32).collect() };
     // The largest streams first: the last ones to start are short.
     let mut order: Vec<usize> = (0..objects.len()).filter(|&i| first[i] == i as u32 && objects[i].as_stream().is_some()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(objects[i].as_stream().map_or(0, |s| s.raw.len())));
     let made: HashMap<usize, Object> = par_map(&order, |&i| {
         let s = objects[i].as_stream().expect("a stream");
-        let (dict, raw) = tight(doc, s, effort);
+        let (dict, raw) = tight(doc, s, &p);
         (i, Object::Stream(Arc::new(Stream { dict, raw, id: None })))
     })
     .into_iter()
     .collect();
     let objects: Vec<Object> = objects.into_iter().enumerate().map(|(i, o)| made.get(&i).cloned().unwrap_or(o)).collect();
     // What was compressed in different ways may be equal now.
-    let first: Vec<u32> = if effort == Effort::Best {
+    let first: Vec<u32> = if effort == Effort::Best && p.merge {
         let again = merge(&objects, &|r| match to(r) {
             0 => 0,
             n => first[n as usize - 1] + 1,
@@ -346,7 +369,7 @@ pub fn smallest(doc: &Document, changes: &Changes, effort: Effort) -> Output {
     .concat();
     let mut packs: Vec<(usize, usize)> = Vec::new();
     let (mut from, mut size) = (0, 0);
-    for (i, t) in texts.iter().enumerate() {
+    for (i, t) in texts.iter().enumerate().filter(|_| p.pack) {
         size += t.len() + 1;
         if size >= effort.group() || i + 1 == texts.len() {
             packs.push((from, i + 1));
@@ -401,6 +424,13 @@ pub fn smallest(doc: &Document, changes: &Changes, effort: Effort) -> Output {
         out.text(t);
         out.lend(s.raw.clone());
         out.text(b"\nendstream\nendobj\n".to_vec());
+    }
+    for (i, text) in texts.iter().enumerate().filter(|_| !p.pack) {
+        table[i + 1] = (1, out.len() as u64, 0);
+        let mut t = open(i + 1);
+        t.extend_from_slice(text);
+        t.extend_from_slice(b"\nendobj\n");
+        out.text(t);
     }
     for (k, (p, &(a, b))) in packed.into_iter().zip(&packs).enumerate() {
         let n = count + 1 + k;
