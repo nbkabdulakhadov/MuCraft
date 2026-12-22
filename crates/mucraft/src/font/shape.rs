@@ -140,7 +140,7 @@ pub fn compose(a: char, b: char) -> Option<char> {
     M.get_or_init(|| triples().map(|[a, b, c]| ((a, b), c)).collect()).get(&(a, b)).copied()
 }
 
-fn decompose(c: char) -> Option<(char, char)> {
+pub(crate) fn decompose(c: char) -> Option<(char, char)> {
     type Map = HashMap<char, (char, char)>;
     static M: std::sync::OnceLock<Map> = std::sync::OnceLock::new();
     M.get_or_init(|| triples().map(|[a, b, c]| (c, (a, b))).collect()).get(&c).copied()

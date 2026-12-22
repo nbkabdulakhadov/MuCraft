@@ -14,6 +14,7 @@
 
 pub mod codec;
 pub mod crypt;
+pub mod ecma;
 pub mod error;
 pub mod filter;
 pub mod font;
