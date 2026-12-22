@@ -486,7 +486,9 @@ impl<'n> Content<'n> {
                 tail += most;
             } else {
                 tail = 0.0;
-                word += least;
+                // A space that is kept needs no room at the end of a line.
+                let kept = c.space && c.c != '\u{A0}' && matches!(&self.pieces[c.piece as usize], Piece::Text(s) if s.text.wrap);
+                word += if kept { 0.0 } else { least };
             }
             min = min.max(word);
             match c.end {
@@ -600,8 +602,10 @@ impl<'n> Engine<'n> {
                             let x = if style.text.rtl { width } else { -f.w };
                             out.kids.push(Kid { x: x + x0 - at.0, y: y + strut.0 - b, frag: f });
                         } else if k.is_placed() {
-                            let x = if solid { x0 - at.0 + used } else { x0 - at.0 + indent };
-                            out.placed.push((x, if solid && k.is_block() { y + lh } else { y }, *k));
+                            // A block would have been under the line.
+                            let flat = k.style.own.flat;
+                            let x = x0 - at.0 + if !flat { 0.0 } else if solid { used } else { indent };
+                            out.placed.push((x, if solid && !flat { y + lh } else { y }, *k));
                         } else {
                             let f = self.layout_float(k, width);
                             let m = self.margins(k, width);

@@ -351,6 +351,7 @@ pub struct Own {
     pub align_items: Put,
     pub justify_self: Put,
     pub align_self: Put,
+    /// Between rows and between columns; [`NORMAL`] when nothing is said.
     pub gap: (Len, Len),
     // Grids.
     pub rows: Rc<Tracks>,
@@ -367,6 +368,11 @@ pub struct Own {
     pub column_rule: (f32, Pen, Option<Color>),
     pub span_all: bool,
     pub balance: bool,
+    /// What is in the box has nothing to do with its size, and it is never
+    /// cut.
+    pub sized: bool,
+    /// It was part of a line before it was placed elsewhere.
+    pub flat: bool,
     pub page: Rc<str>,
     /// The box is drawn whole on each page that it is on.
     pub clone_box: bool,
@@ -499,7 +505,7 @@ impl Default for Own {
             align_items: Put::Normal,
             justify_self: Put::Auto,
             align_self: Put::Auto,
-            gap: (Len::Px(0.0), Len::Px(0.0)),
+            gap: (Len::Px(NORMAL), Len::Px(NORMAL)),
             rows: Rc::default(),
             cols: Rc::default(),
             areas: Rc::new([]),
@@ -513,6 +519,8 @@ impl Default for Own {
             column_rule: (3.0, Pen::None, None),
             span_all: false,
             balance: true,
+            sized: false,
+            flat: false,
             page: "".into(),
             clone_box: false,
             svg: Rc::new([]),
@@ -522,6 +530,10 @@ impl Default for Own {
 }
 
 /// What styles are computed with.
+/// The gap that is nothing but between the columns of text, a zero that can
+/// be told from others.
+pub const NORMAL: f32 = -0.0;
+
 pub struct Context<'a> {
     /// The size of the root's font, and of the page.
     pub rem: f32,
@@ -718,6 +730,7 @@ impl Style {
             o.float = Side::None;
         }
         if o.float != Side::None || matches!(o.position, Position::Absolute | Position::Fixed) || root {
+            o.flat = o.display.inline();
             o.display = o.display.blockified();
         }
         if let Some(mut r) = o.decoration.take() {
@@ -863,7 +876,8 @@ impl Style {
             "outline" | "outline-width" | "outline-style" | "outline-color" | "outline-offset" => take!(o.outline),
             "table-layout" => take!(o.fixed_table),
             "filter" => take!(o.filters),
-            "backdrop-filter" | "will-change" | "cursor" | "pointer-events" | "user-select" | "transition" | "animation" | "animation-name" | "appearance" | "resize" | "scroll-behavior" | "contain" => {}
+            "backdrop-filter" | "will-change" | "cursor" | "pointer-events" | "user-select" | "transition" | "animation" | "animation-name" | "appearance" | "resize" | "scroll-behavior" => {}
+            "contain" => take!(o.sized),
             "mix-blend-mode" => take!(o.blend),
             "isolation" => take!(o.isolate),
             "clip-path" => take!(o.clip),
@@ -1393,6 +1407,7 @@ impl Style {
             "break-before" | "page-break-before" => o.break_before = one(v, BREAKS)?,
             "break-after" | "page-break-after" => o.break_after = one(v, BREAKS)?,
             "break-inside" | "page-break-inside" => o.break_inside = one(v, BREAKS)?,
+            "contain" => o.sized = v.iter().any(|t| t.is("size") || t.is("strict")),
             "object-fit" => o.fit = one(v, &[("fill", ObjectFit::Fill), ("contain", ObjectFit::Contain), ("cover", ObjectFit::Cover), ("none", ObjectFit::None), ("scale-down", ObjectFit::ScaleDown)])?,
             "object-position" => o.fit_at = u.place(v)?,
             "aspect-ratio" => {
@@ -1512,8 +1527,8 @@ impl Style {
                 let a = one(first)?;
                 o.gap = (a.clone(), v.get(1).and_then(one).unwrap_or(a));
             }
-            "row-gap" | "grid-row-gap" => o.gap.0 = if first.is("normal") { Len::Px(0.0) } else { u.len(first)? },
-            "column-gap" | "grid-column-gap" => o.gap.1 = if first.is("normal") { Len::Px(0.0) } else { u.len(first)? },
+            "row-gap" | "grid-row-gap" => o.gap.0 = if first.is("normal") { Len::Px(NORMAL) } else { u.len(first)? },
+            "column-gap" | "grid-column-gap" => o.gap.1 = if first.is("normal") { Len::Px(NORMAL) } else { u.len(first)? },
             "grid-template-columns" => o.cols = Rc::new(u.tracks(v)?),
             "grid-template-rows" => o.rows = Rc::new(u.tracks(v)?),
             "grid-template-areas" => o.areas = areas(v),
@@ -1594,7 +1609,7 @@ impl Style {
             "column-rule-color" => o.column_rule.2 = u.color(first),
             "column-span" => o.span_all = first.is("all"),
             "column-fill" => o.balance = !first.is("auto"),
-            "page" => o.page = first.ident()?.into(),
+            "page" => o.page = first.ident().map(|n| if n == "auto" { "" } else { n })?.into(),
             "box-decoration-break" => o.clone_box = first.is("clone"),
             "fill" | "stroke" | "stroke-width" | "stroke-dasharray" | "stroke-linecap" | "stroke-linejoin" | "stroke-opacity" | "fill-opacity" | "fill-rule" => {
                 let mut l = o.svg.to_vec();

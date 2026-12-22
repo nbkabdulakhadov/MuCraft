@@ -11,6 +11,8 @@ pub mod fonts;
 pub mod grid;
 pub mod inline;
 pub mod layout;
+mod leaf;
+mod margin;
 pub mod page;
 pub mod paint;
 pub mod script;
@@ -24,9 +26,10 @@ use super::{Flow, Heading, Info, Link, PagedDocument, Target};
 use crate::geom::{Matrix, Rect};
 use crate::render::device::Device;
 use crate::util::net::Url;
-use css::{Decl, Media, Sheet};
+use css::{Media, Sheet};
 use fonts::Fonts;
-use layout::{Engine, Space};
+use layout::Engine;
+use leaf::{Leaf, Leaves};
 use paint::Item;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -274,107 +277,17 @@ fn sheets(root: &Element, path: &str, load: Load, media: &Media, flow: &Flow) ->
     (sheet, all)
 }
 
-/// What `@page` rules say of the paper: for all pages, and for the first.
-/// They do not change the size when it is `given`.
-fn papers(sheet: &Sheet, usual: Paper, given: bool, turn: bool) -> (Paper, [f32; 4]) {
-    let mut p = Paper { w: usual.w / PT, h: usual.h / PT, margin: usual.margin.map(|m| m / PT) };
-    let mut first = None;
-    let u = value::Units { em: 16.0, rem: 16.0, ex: 8.0, ch: 8.0, lh: 18.0, vw: p.w, vh: p.h, color: color::BLACK };
-    let read = |d: &[Decl], p: &mut Paper, size: bool| {
-        for d in d {
-            let v = &d.value;
-            match &*d.name {
-                "size" if size => {
-                    let mut sides = Vec::new();
-                    let mut wide = None;
-                    for t in v.iter() {
-                        let mm = |a: f32, b: f32| Some((a * 96.0 / 25.4, b * 96.0 / 25.4));
-                        let named = match t.ident() {
-                            Some("a3") => mm(297.0, 420.0),
-                            Some("a4") => mm(210.0, 297.0),
-                            Some("a5") => mm(148.0, 210.0),
-                            Some("a6") => mm(105.0, 148.0),
-                            Some("a2") => mm(420.0, 594.0),
-                            Some("a1") => mm(594.0, 841.0),
-                            Some("a0") => mm(841.0, 1189.0),
-                            Some("b4") => mm(250.0, 353.0),
-                            Some("b5") => mm(176.0, 250.0),
-                            Some("jis-b4") => mm(257.0, 364.0),
-                            Some("jis-b5") => mm(182.0, 257.0),
-                            Some("letter") => Some((816.0, 1056.0)),
-                            Some("legal") => Some((816.0, 1344.0)),
-                            Some("ledger" | "tabloid") => Some((1056.0, 1632.0)),
-                            _ => None,
-                        };
-                        match (named, t.ident()) {
-                            (Some(s), _) => (p.w, p.h) = s,
-                            (_, Some("landscape")) => wide = Some(true),
-                            (_, Some("portrait")) => wide = Some(false),
-                            _ => sides.extend(u.px(t).filter(|v| *v > 10.0)),
-                        }
-                    }
-                    if let Some(w) = sides.first() {
-                        (p.w, p.h) = (*w, *sides.last().unwrap());
-                    }
-                    if wide.is_some_and(|w| w != (p.w > p.h)) {
-                        (p.w, p.h) = (p.h, p.w);
-                    }
-                }
-                n if n.starts_with("margin") => {
-                    let l: Vec<Option<f32>> = v.iter().map(|t| if t.is("auto") { Some(0.0) } else { u.len(t).map(|l| l.of(p.w)) }).collect();
-                    let g = |i: usize| l.get(i).copied().flatten();
-                    let m = &mut p.margin;
-                    match n {
-                        "margin" => {
-                            if let Some(a) = g(0) {
-                                let b = g(1).unwrap_or(a);
-                                let c = g(2).unwrap_or(a);
-                                *m = [a, b, c, g(3).unwrap_or(b)];
-                            }
-                        }
-                        "margin-top" => m[0] = g(0).unwrap_or(m[0]),
-                        "margin-right" => m[1] = g(0).unwrap_or(m[1]),
-                        "margin-bottom" => m[2] = g(0).unwrap_or(m[2]),
-                        "margin-left" => m[3] = g(0).unwrap_or(m[3]),
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-        }
-    };
-    for r in sheet.pages.iter().filter(|r| r.pseudo.is_empty() && r.name.is_empty()) {
-        read(&r.decls, &mut p, !given);
+/// The name of the pages that a document starts on: that of the first box in
+/// it that has one.
+fn first_name(n: &Node, around: &Rc<str>, depth: u32) -> Rc<str> {
+    let own = if n.style.own.page.is_empty() { around } else { &n.style.own.page };
+    if depth > 100 || !matches!(n.style.own.display, Display::Block | Display::FlowRoot | Display::ListItem) {
+        return own.clone();
     }
-    if given && turn {
-        // Only which way the paper lies.
-        let mut own = Paper { w: 0.0, h: 0.0, margin: p.margin };
-        sheet.pages.iter().filter(|r| r.pseudo.is_empty() && r.name.is_empty()).for_each(|r| read(&r.decls, &mut own, true));
-        if own.w > 0.0 && own.w != own.h && p.w != p.h && (own.w > own.h) != (p.w > p.h) {
-            (p.w, p.h) = (p.h, p.w);
-        }
+    match n.kids.iter().find(|k| !k.is_blank() && !k.is_out() && !matches!(k.kind, Kind::Marker)) {
+        Some(k) if !matches!(k.kind, Kind::Text(_)) && !k.style.own.display.inline() => first_name(k, own, depth + 1),
+        _ => own.clone(),
     }
-    let mut q = p;
-    for r in sheet.pages.iter().filter(|r| r.pseudo == "first" && r.name.is_empty()) {
-        read(&r.decls, &mut q, false);
-        first = Some(q.margin);
-    }
-    let least = if given { 1.0 } else { 40.0 };
-    (p.w, p.h) = (p.w.clamp(least, 20_000.0), p.h.clamp(least, 20_000.0));
-    let fix = |m: &mut [f32; 4]| {
-        // Some room for the text remains.
-        m.iter_mut().for_each(|v| *v = v.max(0.0));
-        if m[1] + m[3] > p.w - 20.0 {
-            (m[1], m[3]) = (0.0, 0.0);
-        }
-        if m[0] + m[2] > p.h - 20.0 {
-            (m[0], m[2]) = (0.0, 0.0);
-        }
-    };
-    fix(&mut p.margin);
-    let mut f = first.unwrap_or(p.margin);
-    fix(&mut f);
-    (p, f)
 }
 
 /// Opens a file of HTML; `dir` is where the files are that it names.
@@ -445,7 +358,7 @@ fn strip(template: &Element, bottom: bool, values: &[(&str, String)], size: (f32
     // As high as the page, of which the strip has the top or the bottom.
     let flow = Flow { size: Some(size), margin: [Some(0.0); 4], screen: !media.print, features: media.features.to_vec(), ..Flow::default() };
     let o = Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks: 0, flow: &flow, drawings: None };
-    lay_out(&html, "header.html", &|_| None, &o, shared).into_iter().next().map(|p| p.items).unwrap_or_default()
+    lay_out(&html, "header.html", &|_| None, &o, shared, None).into_iter().next().map(|p| p.items).unwrap_or_default()
 }
 
 /// A formula as a picture.
@@ -525,7 +438,7 @@ impl WebDocument {
 /// The pages of one file, made with room for deeply nested elements.
 fn pages_of(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fonts::Shared>) -> Vec<Page> {
     std::thread::scope(|s| {
-        let made = std::thread::Builder::new().stack_size(128 << 20).spawn_scoped(s, || lay_out(html, path, load, o, shared));
+        let made = std::thread::Builder::new().stack_size(128 << 20).spawn_scoped(s, || lay_out(html, path, load, o, shared, None));
         match made {
             Ok(t) => t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
             Err(_) => Vec::new(),
@@ -533,31 +446,26 @@ fn pages_of(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fo
     })
 }
 
-/// The pages of one file.
-fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fonts::Shared>) -> Vec<Page> {
+/// What of a document decides how its first page looks: the style of its root
+/// and the name of the page.
+type Start = (Rc<Style>, Rc<str>);
+
+/// The pages of one file. What is not known of its start is found first.
+fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fonts::Shared>, start: Option<Start>) -> Vec<Page> {
     let mut pages_out = Vec::new();
     let base = base_of(html, path);
-    // The paper decides what rules apply, and rules what paper it is.
     let usual = o.usual();
     let zoom = o.flow.scale.filter(|s| *s > 0.0).unwrap_or(1.0);
-    let mut media = Media { width: (usual.w - usual.margin[1] - usual.margin[3]) / PT / zoom, height: (usual.h - usual.margin[0] - usual.margin[2]) / PT / zoom, print: o.print && !o.flow.screen, features: Rc::new(o.flow.features.clone()) };
-    let (mut sheet, mut text) = sheets(html, &base, load, &media, o.flow);
-    if o.flow.no_page_rules {
-        sheet.pages.clear();
-    }
-    let (paper, first) = papers(&sheet, usual, o.flow.size.is_some() && !o.flow.prefer_css, o.flow.css_turns);
     // Whole pixels, as browsers print: what flows has the one that is
     // begun, too, what is placed on the sheet has not.
     let whole = |v: f32| if o.print { (v - 0.01).ceil() } else { v };
-    let room = ((paper.w - paper.margin[1] - paper.margin[3]) / zoom, (paper.h - paper.margin[0] - paper.margin[2]) / zoom);
-    let size = (whole(room.0), whole(room.1));
-    let view = if o.print { ((room.0 + 0.01).floor(), (room.1 + 0.01).floor()) } else { room };
-    if (view.0 - media.width).abs() > 0.1 || (view.1 - media.height).abs() > 0.1 {
-        (media.width, media.height) = view;
-        (sheet, text) = sheets(html, &base, load, &media, o.flow);
-        if o.flow.no_page_rules {
-            sheet.pages.clear();
-        }
+    let seen = |(w, h): (f32, f32)| if o.print { ((w + 0.01).floor(), (h + 0.01).floor()) } else { (w, h) };
+    // Rules for some papers go by the usual one, whatever `@page` says.
+    let sight = seen(((usual.w - usual.margin[1] - usual.margin[3]) / PT / zoom, (usual.h - usual.margin[0] - usual.margin[2]) / PT / zoom));
+    let mut media = Media { width: sight.0, height: sight.1, print: o.print && !o.flow.screen, features: Rc::new(o.flow.features.clone()) };
+    let (mut sheet, text) = sheets(html, &base, load, &media, o.flow);
+    if o.flow.no_page_rules {
+        sheet.pages.clear();
     }
     let read = |u: &str| data_uri(u).or_else(|| load(&resolve(&base, u)));
     let mut fonts = Fonts::new(shared.clone(), &base, read);
@@ -565,7 +473,18 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
     for f in &sheet.faces {
         fonts.add(f);
     }
-    let pages_rules = sheet.pages.clone();
+    let rules = sheet.pages.clone();
+    let metrics = |f: &Font| fonts.units(f);
+    let known = start.is_some() || rules.is_empty();
+    let (style, name) = start.unwrap_or_else(|| (Rc::new(Style::root()), "".into()));
+    let leaves = Leaves::new(&rules, usual, o.flow.size.is_some() && !o.flow.prefer_css, o.flow.css_turns, style.clone(), &metrics);
+    let first = leaves.leaf(0, &name, false);
+    let room = |l: &Leaf| (l.room().0 / zoom, l.room().1 / zoom);
+    // The first page can be of another size than most.
+    let most = leaves.leaf(1, &name, false);
+    let size = (whole(room(&most).0), whole(room(&first).1));
+    let view = seen(room(&first));
+    (media.width, media.height) = view;
     let wrapped;
     let html = if html.tag() == "html" || html.find("body").is_none() {
         html
@@ -586,54 +505,97 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
             boxes::quirks(b, true);
         }
     }
+    if !known {
+        let name = first_name(&root, &"".into(), 0);
+        let same = |a: &Style, b: &Style| a.text.font.size == b.text.font.size && a.text.rtl == b.text.rtl && a.text.vars.is_empty() && b.text.vars.is_empty() && a.own.margin == b.own.margin && a.text.color == b.text.color && a.own.reset == b.own.reset;
+        if !name.is_empty() || !same(&style, &root.style) {
+            let start = (root.style.clone(), name);
+            return lay_out(html, path, load, o, shared, Some(start));
+        }
+    }
     // Wider than the page: all of it is made smaller, as browsers do.
     let mut width = size.0;
     let mut scale = 1.0;
-    let mut engine = Engine::new(&fonts, size);
-    engine.sheet = view;
-    engine.quirks = o.quirks > 0;
-    let (mut flow, mut fixed) = engine.run(&root);
-    let wide = reach(&flow, 0.0, 0).min(size.0 * 1.5);
-    if o.print && wide > size.0 + 1.0 {
-        scale = size.0 / wide;
-        width = wide;
-        engine = Engine::new(&fonts, (width, size.1 / scale));
-        engine.sheet = (view.0 / scale, view.1 / scale);
-        engine.quirks = o.quirks > 0;
-        (flow, fixed) = engine.run(&root);
+    let wide = |name: &Rc<str>| whole(room(&leaves.leaf(1, name, false)).0);
+    let engine = |size: (f32, f32), view: (f32, f32), leaves| {
+        let mut e = Engine::new(&fonts, size);
+        (e.sheet, e.quirks, e.leaves, e.leaf, e.paged) = (view, o.quirks > 0, leaves, name.clone(), o.print && o.flow.one_page.is_none());
+        e
+    };
+    let varied = !rules.is_empty() && o.flow.one_page.is_none();
+    let named = varied && rules.iter().any(|r| !r.name.is_empty());
+    let mut e = engine(size, view, named.then_some(&wide as &dyn Fn(&Rc<str>) -> f32));
+    let wider = whole(room(&first).0) - wide(&name);
+    if varied && wider != 0.0 {
+        e.first = Some((whole(room(&first).1), wider));
     }
-    let height = size.1 / scale;
-    let first_height = whole((paper.h - first[0] - first[2]) / zoom) / scale;
-    let mut pages = page::Pages::new(first_height, height);
+    let (mut flow, mut fixed) = e.run(&root);
+    let reached = reach(&flow, 0.0, 0).min(size.0 * 1.5);
+    if o.print && reached > size.0 + 1.0 && !named && wider <= 0.0 {
+        scale = size.0 / reached;
+        width = reached;
+        e = engine((width, size.1 / scale), (view.0 / scale, view.1 / scale), None);
+        (flow, fixed) = e.run(&root);
+    }
+    let high = |n: usize, name: &Rc<str>, blank: bool| whole(room(&leaves.leaf(n, name, blank)).1) / scale;
+    let mut pages = page::Pages::book(&high, leaves.left(0), &name);
     let (mut placed, _) = page::set(&flow, 0.0, 0.0, &pages);
-    let (mut paper, mut first) = (paper, first);
+    // The height of one page for everything.
+    let mut one = None;
     if let Some(least) = o.flow.one_page {
         pages = page::Pages::endless();
         placed = page::set(&flow, 0.0, 0.0, &pages).0;
-        first = paper.margin;
         let end = placed.h.max(content_end(&placed, 0)).ceil() * scale * zoom;
-        paper.h = (end + first[0] + first[2]).max(least / PT);
-        pages = page::Pages::endless();
+        let m = first.around();
+        one = Some((end + m[0] + m[2]).max(least / PT));
     }
+    // What is only a margin at the end needs no page.
+    let end = placed.kids.iter().map(|k| last_end(k)).fold(0.0, f32::max);
+    // Browsers leave an empty page after the last break, books do not.
+    let count = if one.is_some() { 1 } else { pages.number((end - 0.5).max(0.0)).max(if o.print { pages.last() } else { 0 }) + 1 };
+    let endless = page::Pages::endless();
+    let fixed: Vec<page::Placed> = fixed.iter().map(|k| page::set(&k.frag, k.x, k.y, &endless).0).collect();
     // From here on both sizes in one.
-    let scale = scale * zoom;
-    let fixed: Vec<page::Placed> = fixed.iter().map(|k| page::set(&k.frag, k.x, k.y, &page::Pages::endless()).0).collect();
-    let count = if o.flow.one_page.is_some() { 1 } else { pages.number((placed.h.max(content_end(&placed, 0)) - 0.5).max(0.0)) + 1 };
+    let shown = scale * zoom;
     let pictures = |u: &str| maker.picture(u);
     // The background of the root is that of the page.
     let back = [Some(&root), root.kids.iter().find(|k| k.style.own.display != Display::Inline && matches!(k.kind, Kind::Box))].into_iter().flatten().map(|n| &n.style).find(|s| s.own.back[3] > 0 || !s.own.layers.is_empty()).filter(|_| !o.flow.no_canvas).cloned();
-    let bare: Vec<Rc<Style>> = if o.flow.no_canvas { [Some(&root), root.kids.iter().find(|k| matches!(k.kind, Kind::Box))].into_iter().flatten().map(|n| n.style.clone()).collect() } else { Vec::new() };
+    let bare: Vec<Rc<Style>> = if let Some(b) = &back { vec![b.clone()] } else if o.flow.no_canvas { [Some(&root), root.kids.iter().find(|k| matches!(k.kind, Kind::Box))].into_iter().flatten().map(|n| n.style.clone()).collect() } else { Vec::new() };
+    let mut kinds = Vec::new();
     for n in 0..count {
-        let m = (if n == 0 { first } else { paper.margin }).map(|v| if o.print { v.round() } else { v });
+        let (name, blank) = if one.is_some() { (name.clone(), false) } else { pages.name(n) };
+        let leaf = leaves.leaf(n, &name, blank);
+        let (pw, ph) = (leaf.w, one.unwrap_or(leaf.h));
+        let round = |v: f32| if o.print { v.round() } else { v };
+        let m = leaf.around().map(round);
         // On one page the background goes to its end.
-        let high = if o.flow.one_page.is_some() { (paper.h - m[0] - m[2]) / scale } else { height };
-        let mut p = paint::Painter::new(&pictures, (width, high));
-        p.high = o.flow.one_page.map(|_| high);
+        let high = if one.is_some() { (ph - m[0] - m[2]) / shown } else { pages.start(n + 1) - pages.start(n) };
+        let wide = if varied { whole(room(&leaf).0) / scale } else { width };
+        let mut items = Vec::new();
+        if !root.kids.is_empty() || root.style.own.display != Display::Block {
+            around(&mut items, &leaf, (pw, ph), &pictures);
+        }
+        let start = items.len();
+        items.push(Item::Space(Matrix::new(PT * shown, 0.0, 0.0, PT * shown, m[3] * PT, m[0] * PT)));
+        let mut p = paint::Painter::new(&pictures, (wide, high));
+        p.high = one.map(|_| high);
         p.bare = bare.clone();
-        p.page(&placed, &fixed, &pages, n, back.as_deref());
-        let mut items = vec![Item::Space(Matrix::new(PT * scale, 0.0, 0.0, PT * scale, m[3] * PT, m[0] * PT))];
+        if let Some(s) = &back {
+            // Up to the border of the page, with its pictures by the root.
+            let b = &leaf.style.own.border;
+            let pad: [f32; 4] = std::array::from_fn(|i| (leaf.frame[i] - b[i]).max(0.0) / shown);
+            let r = Rect::new(-pad[3], -pad[0], wide + pad[1], high + pad[2]);
+            // Margins of what is in the root are in it.
+            let top = if let value::Size::Len(l) = &root.style.own.margin[0] { l.of(width) } else { 0.0 } - pages.start(n);
+            let at = placed.kids.first().map_or(r, |k| Rect::new(k.x, top, k.x + k.frag.w, (k.y + k.h - pages.start(n)).max(top + 1.0)));
+            let b = root.style.own.border;
+            let frame = placed.kids.first().map_or([0.0; 4], |k| k.frag.frame);
+            p.sheet(s, &r, &at, &b, &std::array::from_fn(|i| frame[i] - b[i]));
+            items.append(&mut p.out);
+        }
+        p.page(&placed, &fixed, &pages, n);
         let mut cut = crate::raster::path::Path::new();
-        cut.rect(-m[3] / scale, 0.0, paper.w / scale, if o.flow.one_page.is_some() { high } else { pages.start(n + 1) - pages.start(n) });
+        cut.rect(-m[3] / shown, 0.0, pw / shown, high);
         items.push(Item::Clip(cut, false));
         if n == 0 {
             items.push(Item::Place(0.0, 0.0, format!("{base}#").into()));
@@ -641,9 +603,17 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
         items.append(&mut p.out);
         items.push(Item::Pop);
         items.push(Item::Back);
-        pages_out.push(Page { size: (paper.w * PT, paper.h * PT), items, text: page_text(&placed, pages.start(n), pages.start(n + 1)) });
+        pages_out.push(Page { size: (pw * PT, ph * PT), items, text: page_text(&placed, pages.start(n), pages.start(n + 1)) });
+        kinds.push((leaf, name, blank, start));
     }
-    margins(&mut pages_out, &pages_rules, &maker, &fonts, &paper, &first, &pictures);
+    margin::fill(&mut pages_out, &leaves, &kinds, &mut maker, &fonts);
+    for (p, (leaf, ..)) in pages_out.iter_mut().zip(&kinds).filter(|p| p.1.0.turn != 0) {
+        let (w, h) = p.size;
+        let m = if leaf.turn == 1 { Matrix::new(0.0, 1.0, -1.0, 0.0, h, 0.0) } else { Matrix::new(0.0, -1.0, 1.0, 0.0, 0.0, w) };
+        p.items.insert(0, Item::Space(m));
+        p.items.push(Item::Back);
+        p.size = (h, w);
+    }
     let strips: Vec<(Element, bool)> = [(&o.flow.header, false), (&o.flow.footer, true)].into_iter().filter(|s| !s.0.trim().is_empty()).map(|(t, b)| (super::html::parse_html(t), b)).collect();
     if !strips.is_empty() {
         let title = html.find("title").map(|t| t.text().split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
@@ -732,108 +702,31 @@ pub fn places(html: &Element, path: &str, load: Load, view: (f32, f32), quirks: 
     Places { spots, styles: maker.marks.take().unwrap_or_default(), view, height: placed.h.max(content_end(&placed, 0)) }
 }
 
-/// What `@page` rules put in the margins.
-#[allow(clippy::too_many_arguments)]
-fn margins(pages: &mut [Page], rules: &[css::PageRule], maker: &Maker, fonts: &Fonts, paper: &Paper, first: &[f32; 4], pictures: &dyn Fn(&str) -> Option<Rc<Pic>>) {
-    if rules.iter().all(|r| r.boxes.is_empty()) {
+/// What a page has of its own around the text: its background, its border
+/// and its outline.
+fn around(items: &mut Vec<Item>, leaf: &Leaf, (w, h): (f32, f32), pictures: &dyn Fn(&str) -> Option<Rc<Pic>>) {
+    let o = &leaf.style.own;
+    let (back, line) = (o.back[3] > 0 || !o.layers.is_empty(), o.border.iter().any(|b| *b > 0.0) || o.outline.0 > 0.0 || !o.shadows.is_empty());
+    if !back && !line {
         return;
     }
-    let count = pages.len();
-    for n in 0..count {
-        let m = if n == 0 { *first } else { paper.margin };
-        let applies = |r: &&css::PageRule| r.name.is_empty() && match &r.pseudo[..] {
-            "" => true,
-            "first" => n == 0,
-            "left" => n % 2 == 1,
-            "right" => n % 2 == 0,
-            _ => false,
-        };
-        let mut found: HashMap<&str, Vec<&Decl>> = HashMap::new();
-        let mut list: Vec<&css::PageRule> = rules.iter().filter(applies).collect();
-        list.sort_by_key(|r| match &r.pseudo[..] {
-            "" => 0,
-            "first" => 2,
-            _ => 1,
-        });
-        let mut own: Vec<&Decl> = Vec::new();
-        for r in list {
-            own.extend(&r.decls);
-            for (name, d) in &r.boxes {
-                found.entry(name).or_default().extend(d);
-            }
-        }
-        let (iw, ih) = (paper.w - m[1] - m[3], paper.h - m[0] - m[2]);
-        for (name, decls) in found {
-            let (area, align, down) = match name {
-                "top-left-corner" => ((0.0, 0.0, m[3], m[0]), Align::Right, 0.5),
-                "top-left" => ((m[3], 0.0, iw, m[0]), Align::Left, 0.5),
-                "top-center" => ((m[3], 0.0, iw, m[0]), Align::Center, 0.5),
-                "top-right" => ((m[3], 0.0, iw, m[0]), Align::Right, 0.5),
-                "top-right-corner" => ((paper.w - m[1], 0.0, m[1], m[0]), Align::Left, 0.5),
-                "bottom-left-corner" => ((0.0, paper.h - m[2], m[3], m[2]), Align::Right, 0.5),
-                "bottom-left" => ((m[3], paper.h - m[2], iw, m[2]), Align::Left, 0.5),
-                "bottom-center" => ((m[3], paper.h - m[2], iw, m[2]), Align::Center, 0.5),
-                "bottom-right" => ((m[3], paper.h - m[2], iw, m[2]), Align::Right, 0.5),
-                "bottom-right-corner" => ((paper.w - m[1], paper.h - m[2], m[1], m[2]), Align::Left, 0.5),
-                "left-top" => ((0.0, m[0], m[3], ih), Align::Center, 0.0),
-                "left-middle" => ((0.0, m[0], m[3], ih), Align::Center, 0.5),
-                "left-bottom" => ((0.0, m[0], m[3], ih), Align::Center, 1.0),
-                "right-top" => ((paper.w - m[1], m[0], m[1], ih), Align::Center, 0.0),
-                "right-middle" => ((paper.w - m[1], m[0], m[1], ih), Align::Center, 0.5),
-                "right-bottom" => ((paper.w - m[1], m[0], m[1], ih), Align::Center, 1.0),
-                _ => continue,
-            };
-            let parent = Style::root();
-            let metrics = |f: &Font| fonts.units(f);
-            let c = Context { rem: 16.0, vw: paper.w, vh: paper.h, metrics: &metrics, attr: &|_| None };
-            let mut page = parent.child();
-            page.apply(&own.iter().copied().filter(|d| !d.name.starts_with("margin") && &*d.name != "size").collect::<Vec<_>>(), &parent, &c);
-            let mut s = Style { text: page.text.clone(), own: Own::default() };
-            (s.own.display, s.text.align) = (Display::Block, align);
-            s.apply(&decls, &page, &c);
-            s.settle(false);
-            let Some(content) = s.own.content.clone().filter(|c| !c.is_empty()) else { continue };
-            let s = Rc::new(s);
-            let mut node = Node::new(s.clone(), Kind::Box);
-            let inner = Rc::new(s.child());
-            for c in content.iter() {
-                let text = match c {
-                    Content::Text(t) => t.to_string(),
-                    Content::Counter(n2, _, st) => match &**n2 {
-                        "page" => maker.number(n as i32 + 1, st),
-                        "pages" => maker.number(count as i32, st),
-                        _ => maker.number(0, st),
-                    },
-                    Content::Image(value::Image::Url(u)) => {
-                        let mut p = s.child();
-                        p.own.display = Display::InlineBlock;
-                        node.kids.push(Node::new(Rc::new(p), Kind::Picture(pictures(u))));
-                        continue;
-                    }
-                    _ => continue,
-                };
-                node.kids.push(Node::new(inner.clone(), Kind::Text(text)));
-            }
-            boxes::arrange(&mut node);
-            let mut e = Engine::new(fonts, (area.2, area.3));
-            let frame = e.margins(&node, area.2);
-            let f = e.layout(&node, Space::of(area.2, Some(area.3)));
-            let down = match s.own.valign {
-                VAlign::Top => 0.0,
-                VAlign::Bottom => 1.0,
-                VAlign::Middle => 0.5,
-                _ => down,
-            };
-            let y = area.1 + frame[0] + ((area.3 - f.h - frame[0] - frame[2]) * down).max(0.0);
-            let (b, _) = page::set(&f, area.0 + frame[3], y, &page::Pages::endless());
-            let mut p = paint::Painter::new(pictures, (paper.w, paper.h));
-            p.page(&b, &[], &page::Pages::endless(), 0, None);
-            let page = &mut pages[n];
-            page.items.push(Item::Space(Matrix::scale(PT, PT)));
-            page.items.append(&mut p.out);
-            page.items.push(Item::Back);
-        }
+    let m = &leaf.margin;
+    let mut p = paint::Painter::new(pictures, (w, h));
+    if back {
+        let at = Rect::new(m[3], m[0], w - m[1], h - m[2]);
+        p.sheet(&leaf.style, &Rect::new(0.0, 0.0, w, h), &at, &o.border, &std::array::from_fn(|i| leaf.frame[i] - o.border[i]));
     }
+    if line {
+        let mut s = (*leaf.style).clone();
+        (s.own.back, s.own.layers) = (color::CLEAR, Rc::new([]));
+        let mut f = layout::Frag::new(w - m[1] - m[3], h - m[0] - m[2], Rc::new(s), layout::What::Box);
+        f.frame = leaf.frame;
+        let endless = page::Pages::endless();
+        p.page(&page::set(&Rc::new(f), m[3], m[0], &endless).0, &[], &endless, 0);
+    }
+    items.push(Item::Space(Matrix::scale(PT, PT)));
+    items.append(&mut p.out);
+    items.push(Item::Back);
 }
 
 /// How far to the right what is in a box goes.
@@ -847,6 +740,17 @@ fn reach(f: &layout::Frag, x: f32, depth: u32) -> f32 {
         return own;
     }
     f.kids.iter().filter(|k| !(matches!(k.frag.what, layout::What::Box) && k.frag.style.own.position == Position::Absolute)).map(|k| reach(&k.frag, x + k.x, depth + 1)).fold(if depth == 0 { 0.0 } else { own }, f32::max)
+}
+
+/// Where the page ends, but for the margins at its end.
+fn last_end(p: &page::Placed) -> f32 {
+    let o = &p.frag.style.own;
+    if o.height != value::Size::Auto || !matches!(o.min_height, value::Size::Auto) || !matches!(p.frag.what, layout::What::Box) || o.display != Display::Block || p.kids.is_empty() {
+        // An empty box at the end is nothing.
+        return if p.h > 0.0 || !p.kids.is_empty() { content_end(p, 0) } else { 0.0 };
+    }
+    let end = p.kids.iter().map(last_end).fold(p.y, f32::max);
+    end + p.frag.frame[2]
 }
 
 /// How far down there is something to see.
@@ -1110,6 +1014,39 @@ mod tests {
         let d = page("footer { position: fixed; bottom: 0; height: 10px; width: 10px; background: lime }", &format!("<footer></footer><table><thead><tr><th>HEAD</th></tr></thead>{rows}</table>"));
         assert!(d.page_count() == 2 && d.page_text(1).starts_with("HEAD"), "{}", d.page_text(1));
         assert!((0..2).all(|i| fills(&d, i, LIME) == [[0, 790, 10, 10]]));
+    }
+
+    /// Sheets with names, sides, borders and margins of their own.
+    #[test]
+    fn sheets_of_their_own() {
+        let d = page("@page wide { size: 900px 400px; margin: 50px 100px } @page :left { margin-top: 30px } i { display: block; height: 20px; background: red } .w { page: wide }", "<i></i><div><div class=w><i></i></div></div><i></i>");
+        let size = |n: usize| (d.pages[n].size.0 / PT, d.pages[n].size.1 / PT);
+        assert_eq!((d.pages.len(), size(0), size(1), size(2)), (3, (600.0, 800.0), (900.0, 400.0), (600.0, 800.0)));
+        // A name counts more than a side.
+        assert_eq!((fills(&d, 0, RED), fills(&d, 1, RED), fills(&d, 2, RED)), (vec![[0, 0, 600, 20]], vec![[100, 50, 700, 20]], vec![[0, 0, 600, 20]]));
+        // Border, padding and background of the sheet, and that of the root
+        // up to its border.
+        let d = page("@page { margin: 10px; border: 5px solid blue; padding: 20px; background: red } html { background: lime }", "x");
+        assert_eq!((fills(&d, 0, RED), fills(&d, 0, LIME)), (vec![[0, 0, 600, 800]], vec![[15, 15, 570, 770]]));
+        // The first page is as wide as it is, others as they are.
+        let d = page("@page :first { margin: 0 100px } i { display: block; height: 700px; background: red; break-inside: avoid }", "<i></i><i></i>");
+        assert_eq!((fills(&d, 0, RED), fills(&d, 1, RED)), (vec![[100, 0, 400, 700]], vec![[0, 0, 600, 700]]));
+        // Turned, and one left blank.
+        let d = page("@page t { page-orientation: rotate-right } @page :blank { size: 100px }", "a<p style='page: t'>b<p style='page: t; break-before: right'>c<p style='page: t; break-before: right'>d");
+        assert_eq!(d.pages.iter().map(|p| (p.size.0 / PT, p.text.trim().to_string())).collect::<Vec<_>>(), [(600.0, "a".to_string()), (800.0, "b".to_string()), (800.0, "c".to_string()), (100.0, String::new()), (800.0, "d".to_string())]);
+        // A break after nothing, and margins that end with a page.
+        assert_eq!(page("", "<div style='break-after: page'></div>x").pages.len(), 2);
+        assert_eq!(page("", "<div style='height: 500px; margin-bottom: 900px'></div>").pages.len(), 1);
+    }
+
+    /// The boxes in the margins share their side by what they need.
+    #[test]
+    fn boxes_in_margins() {
+        let d = page("@page { margin: 100px; counter-increment: page 2; @top-left { content: ''; background: red } @top-right { content: ''; width: 25%; background: lime } @bottom-center { content: ''; width: 100px; height: 20px; margin-bottom: auto; background: blue } @left-middle { content: counter(page) '/' counter(pages) } }", "a<p style='break-before: page'>b");
+        assert_eq!((fills(&d, 0, RED), fills(&d, 0, LIME), fills(&d, 0, BLUE)), (vec![[100, 0, 300, 100]], vec![[400, 0, 100, 100]], vec![[250, 700, 100, 20]]));
+        let d = crate::formats::AnyDocument::Other(Box::new(d));
+        let text = |n: usize| crate::output::trace::page(&d, n).unwrap().split("unicode=\"").skip(1).filter_map(|t| t.chars().next()).collect::<String>();
+        assert_eq!((text(0), text(1)), ("a2/2".to_string(), "b4/2".to_string()));
     }
 
     #[test]

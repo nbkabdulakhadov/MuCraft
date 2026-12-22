@@ -6,7 +6,7 @@ use super::inline::{Content, Run};
 use super::style::*;
 use super::tree::{Kind, Node, Pic};
 use super::value::{Len, Size};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -106,6 +106,7 @@ impl Margin {
     }
 }
 
+#[derive(Clone)]
 struct Float {
     left: bool,
     x0: f32,
@@ -115,9 +116,11 @@ struct Float {
 }
 
 /// The floats of a block that keeps them in.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Floats {
     list: Vec<Float>,
+    /// Where those end that are on other pages.
+    past: f32,
 }
 
 impl Floats {
@@ -159,7 +162,13 @@ impl Floats {
     }
 
     fn bottom(&self) -> f32 {
-        self.end(true, true)
+        if self.past > 0.0 { self.end(true, true).max(self.past) } else { self.end(true, true) }
+    }
+
+    /// What comes is on another page, with no floats beside it.
+    fn forget(&mut self) {
+        self.past = self.bottom().max(0.0);
+        self.list.clear();
     }
 
     fn is_empty(&self) -> bool {
@@ -204,6 +213,16 @@ pub struct Engine<'n> {
     /// Lines without text are only as high as what is in them.
     pub quirks: bool,
     pub tables: HashMap<*const Node, Rc<super::table::Grid<'n>>>,
+    /// How wide the sheets of a name are, and the name where it is.
+    pub leaves: Option<&'n dyn Fn(&Rc<str>) -> f32>,
+    pub leaf: Rc<str>,
+    /// The name that the box around has said.
+    used: Rc<str>,
+    /// Boxes go on pages: where these end for sure, there are no floats
+    /// from before.
+    pub paged: bool,
+    /// The height of the first page, and how much wider it is than others.
+    pub first: Option<(f32, f32)>,
 }
 
 /// The flow in a block.
@@ -222,7 +241,7 @@ pub fn sum(a: &[f32; 4]) -> (f32, f32) {
 
 impl<'n> Engine<'n> {
     pub fn new(fonts: &'n Fonts<'n>, page: (f32, f32)) -> Engine<'n> {
-        Engine { fonts, nodes: Vec::new(), done: HashMap::new(), contents: HashMap::new(), widths: HashMap::new(), page, sheet: page, depth: 0, quirks: false, tables: HashMap::new() }
+        Engine { fonts, nodes: Vec::new(), done: HashMap::new(), contents: HashMap::new(), widths: HashMap::new(), page, sheet: page, depth: 0, quirks: false, tables: HashMap::new(), leaves: None, leaf: "".into(), used: "".into(), paged: false, first: None }
     }
 
     /// The whole page as one long box, and what is fixed to each sheet.
@@ -240,16 +259,21 @@ impl<'n> Engine<'n> {
         style.own.display = Display::Block;
         let mut page = Frag::new(w, own.max(floats.bottom()).max(0.0), Rc::new(style), What::Box);
         let mut fixed = Vec::new();
-        let waiting: Vec<_> = f.waiting.iter().map(|p| (p.0 + at.0, p.1 + at.1, p.2)).collect();
+        let mut waiting: VecDeque<_> = f.waiting.iter().map(|p| (p.0 + at.0, p.1 + at.1, p.2)).collect();
         page.kids.push(Kid { x: at.0, y: at.1, frag: f });
-        for (x, y, i) in waiting {
+        while let Some((x, y, i)) = waiting.pop_front() {
             let n = self.nodes[i];
             let still = n.style.own.position == Position::Fixed;
             // The sheet is the base of both, the first one for what is
             // not fixed.
             let k = self.settle(n, (x, y), self.sheet, page.kids[0].frag.style.text.rtl);
             // What waits in it finds its place there, too.
-            if still { fixed.push(k) } else { page.kids.push(k) }
+            waiting.extend(k.frag.waiting.iter().map(|w| (w.0 + k.x, w.1 + k.y, w.2)));
+            if still {
+                fixed.push(k);
+            } else {
+                page.kids.push(k);
+            }
         }
         (Rc::new(page), fixed)
     }
@@ -921,6 +945,7 @@ impl<'n> Engine<'n> {
         let mut carry = Margin::default();
         // Nothing yet that keeps the margins from meeting the one outside.
         let mut first = meets;
+        let mut ends = false;
         for k in kids {
             if k.is_blank() {
                 continue;
@@ -948,11 +973,38 @@ impl<'n> Engine<'n> {
                 out.kids.push(kid);
                 continue;
             }
+            // On sheets of its own it is as wide as these.
+            let (mut w, around) = (w, (self.leaf.clone(), self.used.clone()));
+            let mut other = false;
+            if self.paged {
+                if !k.style.own.page.is_empty() {
+                    self.used = k.style.own.page.clone();
+                }
+                let name = super::first_name(k, &self.used, 0);
+                other = name != self.leaf;
+                if let (true, Some(wide)) = (other, self.leaves) {
+                    w += wide(&name) - wide(&self.leaf);
+                }
+                self.leaf = name;
+            }
+            let forced = |b: Break| matches!(b, Break::Page | Break::Left | Break::Right);
+            let breaks = self.paged && (ends || other || forced(k.style.own.break_before));
+            if breaks {
+                floats.forget();
+                if !out.through || !out.kids.is_empty() {
+                    self.first = None;
+                }
+            }
+            ends = other || forced(k.style.own.break_after);
             let mut m = Margin::default();
             self.leading(k, w, &mut m);
             let mut joined = carry;
             joined.join(m);
             let mut top = if first { y } else { y + joined.sum() };
+            if breaks {
+                // Its margin goes from the start of the page.
+                top = top.max(y);
+            }
             let clear = self.clearance(k, floats);
             let moved = clear > at.1 + top;
             if moved {
@@ -960,16 +1012,36 @@ impl<'n> Engine<'n> {
                 first = false;
             }
             let own = self.margins(k, w);
-            let (f, x) = if self.is_root(k) {
-                self.beside(k, w, h, floats, at, &mut top, &n.style)
-            } else {
-                let s = Space::of(w, h);
-                let f = self.block_in(k, s, floats, at, top, &n.style);
-                let x = self.across(k, f.w, w, &n.style);
+            let lay = |e: &mut Self, w: f32, floats: &mut Floats, top: &mut f32| {
+                if e.is_root(k) {
+                    return e.beside(k, w, h, floats, at, top, &n.style);
+                }
+                let f = e.block_in(k, Space::of(w, h), floats, at, *top, &n.style);
+                let x = e.across(k, f.w, w, &n.style);
                 (f, x)
+            };
+            // What is all on the first page is as wide as that.
+            let mut made = None;
+            if let Some((high, wider)) = self.first.filter(|f| f.1 != 0.0 && at.1 + top < f.0) {
+                let old = (self.nodes.len(), floats.clone(), top);
+                self.first = Some((high, 0.0));
+                let new = lay(self, w + wider, floats, &mut top);
+                if self.first.is_some() && at.1 + top + new.0.h <= high + 0.5 {
+                    w += wider;
+                    made = Some(new);
+                } else {
+                    self.nodes.truncate(old.0);
+                    (*floats, top) = (old.1, old.2);
+                }
+                self.first = Some((high, wider));
+            }
+            let (f, x) = match made {
+                Some(m) => m,
+                None => lay(self, w, floats, &mut top),
             };
             let mut kid = Kid { x, y: top, frag: f.clone() };
             self.nudge(k, &mut kid, w, h);
+            (self.leaf, self.used) = around;
             if f.through {
                 if moved {
                     // What comes next is below the floats, too.
@@ -1165,7 +1237,7 @@ impl<'n> Engine<'n> {
 
     fn column_gap(&self, n: &Node, w: f32) -> f32 {
         match &n.style.own.gap.1 {
-            Len::Px(v) if *v == 0.0 => n.style.text.font.size,
+            Len::Px(v) if *v == 0.0 && v.is_sign_negative() => n.style.text.font.size,
             l => l.of(w),
         }
     }

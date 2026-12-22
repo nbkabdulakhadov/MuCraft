@@ -456,12 +456,14 @@ impl<'a> Maker<'a> {
         if pseudo.is_some() && decls.is_empty() {
             return None;
         }
-        // Where an animation ends is what stays on paper.
+        // Where an animation ends is what stays on paper, or where it starts
+        // when it has no end.
         if let Some(d) = decls.iter().rev().find(|d| matches!(&*d.name, "animation" | "animation-name")) {
             let ends = d.value.iter().any(|t| t.is("forwards") || t.is("both")) || decls.iter().any(|d| &*d.name == "animation-fill-mode" && d.value.iter().any(|t| t.is("forwards") || t.is("both")));
-            let last = d.value.iter().filter_map(|t| t.ident()).find_map(|n| self.sheets[1].0.frames.get(n));
-            if let (true, Some(l)) = (ends, last) {
-                decls.extend(l.iter().cloned());
+            let endless = d.value.iter().any(|t| t.is("infinite")) || decls.iter().any(|d| &*d.name == "animation-iteration-count" && d.value.iter().any(|t| t.is("infinite")));
+            let frames = d.value.iter().filter_map(|t| t.ident()).find_map(|n| self.sheets[1].0.frames.get(n));
+            if let (true, Some(f)) = (ends || endless, frames) {
+                decls.extend(f[!endless as usize].iter().cloned());
             }
         }
         let mut s = parent.start();
@@ -472,6 +474,11 @@ impl<'a> Maker<'a> {
         let list: Vec<&Decl> = decls.iter().collect();
         s.apply(&list, parent, &c);
         s.settle(root);
+        // What is in a grid or a flexible box can be over others as it is.
+        if s.own.z.is_some() && s.own.position == Position::Static && matches!(parent.own.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid) {
+            s.own.position = Position::Relative;
+            s.own.inset = Default::default();
+        }
         s.own.usual = usual;
         if let Some(l) = el.attr("lang") {
             s.text.lang = l.to_ascii_lowercase().into();
@@ -988,6 +995,14 @@ impl<'a> Maker<'a> {
         if !text.is_empty() {
             out.push(Node::new(s.clone(), Kind::Text(text)));
         }
+    }
+
+    /// The same where these counters are, outside of the document.
+    pub fn words(&mut self, list: &[Content], s: &Rc<Style>, counters: Vec<(Rc<str>, i32)>) -> Vec<Node> {
+        let mut out = Vec::new();
+        (self.counters, self.quotes) = (counters, 0);
+        self.contents(list, s, &mut out);
+        out
     }
 
     /// A box that a rule adds before or after what is in an element.

@@ -249,18 +249,30 @@ impl<'a> Painter<'a> {
         Painter { out: Vec::new(), range: (0.0, 0.0), shift: 0.0, pictures, filters: Vec::new(), link: None, depth: 0, page, high: None, bare: Vec::new() }
     }
 
+    /// The background of a sheet, over all of `r`, with its pictures by a
+    /// box at `at` with this border and padding.
+    pub fn sheet(&mut self, s: &Style, r: &Rect, at: &Rect, border: &[f32; 4], pad: &[f32; 4]) {
+        let mut s = s.clone();
+        s.own.radius = Own::default().radius;
+        self.range = (f32::MIN, f32::MAX);
+        s.own.layers = s.own.layers.iter().map(|l| Layer { clip: Area::Border, ..l.clone() }).collect();
+        self.background(&s, r, at, border, pad, None);
+    }
+
     /// Draws what is on a page.
-    pub fn page(&mut self, root: &Placed, fixed: &[Placed], pages: &Pages, n: usize, back: Option<&Style>) {
+    pub fn page(&mut self, root: &Placed, fixed: &[Placed], pages: &Pages, n: usize) {
         self.range = (pages.start(n), pages.start(n + 1));
         self.shift = self.range.0;
-        if let Some(s) = back {
-            let r = Rect::new(0.0, 0.0, self.page.0, self.high.unwrap_or(self.range.1 - self.range.0));
-            self.background(s, &r, &r, &[0.0; 4], &[0.0; 4], None);
+        self.stack(root, true, fixed);
+    }
+
+    /// What is on every page, up to this level.
+    fn still(&mut self, fixed: &mut std::iter::Peekable<std::vec::IntoIter<&Placed>>, below: i32) {
+        while let Some(f) = fixed.next_if(|f| f.frag.style.own.z.unwrap_or(0) < below) {
+            let old = (std::mem::replace(&mut self.range, (0.0, f32::MAX)), std::mem::take(&mut self.shift));
+            self.context(f, true);
+            (self.range, self.shift) = old;
         }
-        self.context(root, true);
-        self.range = (0.0, f32::MAX);
-        self.shift = 0.0;
-        fixed.iter().for_each(|f| self.context(f, true));
     }
 
     fn seen(&self, p: &Placed) -> bool {
@@ -269,6 +281,11 @@ impl<'a> Painter<'a> {
 
     /// A box with a level of its own, and all in it.
     fn context(&mut self, p: &Placed, force: bool) {
+        self.stack(p, force, &[]);
+    }
+
+    /// The same with those that are fixed to the page, at their levels.
+    fn stack(&mut self, p: &Placed, force: bool, fixed: &[Placed]) {
         if !self.seen(p) && !force || self.depth > 300 {
             return;
         }
@@ -335,15 +352,21 @@ impl<'a> Painter<'a> {
         self.own(p);
         let cut = self.cut(p);
         let mut rest = layers.list.into_iter().peekable();
+        let mut fixed: Vec<&Placed> = fixed.iter().collect();
+        fixed.sort_by_key(|f| f.frag.style.own.z.unwrap_or(0));
+        let mut fixed = fixed.into_iter().peekable();
         while let Some((_, q, cuts)) = rest.next_if(|l| l.0 < 0) {
             self.layer(q, &cuts);
         }
+        self.still(&mut fixed, 0);
         self.blocks(p);
         self.floats(p);
         self.texts(p);
-        for (_, q, cuts) in rest {
+        for (z, q, cuts) in rest {
+            self.still(&mut fixed, z);
             self.layer(q, &cuts);
         }
+        self.still(&mut fixed, i32::MAX);
         if cut {
             self.out.push(Item::Pop);
         }
@@ -443,7 +466,7 @@ impl<'a> Painter<'a> {
                 self.out.push(Item::Space(m));
                 let (range, shift) = (self.range, self.shift);
                 (self.range, self.shift) = ((f32::MIN, f32::MAX), 0.0);
-                let (b, _) = super::page::set(f, 0.0, 0.0, &Pages::new(1e9, 1e9));
+                let (b, _) = super::page::set(f, 0.0, 0.0, &Pages::endless());
                 self.context(&b, true);
                 (self.range, self.shift) = (range, shift);
                 self.out.push(Item::Back);

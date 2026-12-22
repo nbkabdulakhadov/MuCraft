@@ -4,6 +4,7 @@
 
 use super::layout::{Frag, Kid, What};
 use super::style::*;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 /// A box at its place, counted from the start of the first page on through
@@ -36,17 +37,38 @@ impl Placed {
     }
 }
 
-/// The heights of the pages: that of the first, and of the others.
-#[derive(Clone, Copy, Debug)]
-pub struct Pages {
-    pub first: f32,
-    pub rest: f32,
+/// The pages that a flow is cut into.
+#[derive(Clone)]
+pub struct Pages<'a> {
+    /// The height of all pages, where there is no book of them.
+    high: f32,
     /// Room kept at the start and the end of each page after the first,
     /// for the head and the foot of a table.
     head: f32,
     foot: f32,
     /// Columns, for which other breaks count.
     columns: bool,
+    /// Boxes with other names go to other pages.
+    named: bool,
+    book: Option<Rc<Book<'a>>>,
+}
+
+/// Pages that each have a height of their own.
+pub struct Book<'a> {
+    /// The height of a page: its number, its name, and whether it is blank.
+    high: &'a dyn Fn(usize, &Rc<str>, bool) -> f32,
+    /// The first page is a left one.
+    left: bool,
+    sheets: RefCell<Vec<Sheet>>,
+}
+
+struct Sheet {
+    start: f32,
+    high: f32,
+    name: Rc<str>,
+    blank: bool,
+    /// Something was put on it on purpose.
+    kept: bool,
 }
 
 const TINY: f32 = 0.05;
@@ -54,23 +76,87 @@ const TINY: f32 = 0.05;
 /// The height of a page that has no end.
 const ENDLESS: f32 = 1e9;
 
-impl Pages {
-    pub fn new(first: f32, rest: f32) -> Pages {
-        Pages { first, rest, head: 0.0, foot: 0.0, columns: false }
+impl<'a> Pages<'a> {
+    /// Pages of one height.
+    pub fn new(high: f32) -> Pages<'a> {
+        Pages { high, head: 0.0, foot: 0.0, columns: false, named: false, book: None }
     }
 
     /// One page that everything is on, whatever breaks there are.
-    pub fn endless() -> Pages {
-        Pages::new(ENDLESS, ENDLESS)
+    pub fn endless() -> Pages<'a> {
+        Pages::new(ENDLESS)
+    }
+
+    /// Pages that differ, the first with the name `first`.
+    pub fn book(high: &'a dyn Fn(usize, &Rc<str>, bool) -> f32, left: bool, first: &Rc<str>) -> Pages<'a> {
+        let sheet = Sheet { start: 0.0, high: high(0, first, false).max(1.0), name: first.clone(), blank: false, kept: true };
+        Pages { named: true, book: Some(Rc::new(Book { high, left, sheets: RefCell::new(vec![sheet]) })), ..Pages::new(0.0) }
+    }
+
+    fn with<T>(&self, get: impl Fn(&[Sheet]) -> Option<T>) -> T {
+        let b = self.book.as_ref().unwrap();
+        loop {
+            let mut s = b.sheets.borrow_mut();
+            if let Some(v) = get(&s) {
+                return v;
+            }
+            // The next one is like the last.
+            let (n, l) = (s.len(), s.last().unwrap());
+            let next = Sheet { start: l.start + l.high, high: (b.high)(n, &l.name, false).max(1.0), name: l.name.clone(), blank: false, kept: false };
+            s.push(next);
+        }
     }
 
     /// The page that a height is on.
     pub fn number(&self, y: f32) -> usize {
-        if y < self.first - TINY { 0 } else { ((y - self.first + TINY) / self.rest).floor() as usize + 1 }
+        if self.book.is_none() {
+            return ((y + TINY) / self.high).floor().max(0.0) as usize;
+        }
+        self.with(|s| {
+            let l = s.last().unwrap();
+            (y < l.start + l.high - TINY).then(|| s.partition_point(|p| p.start <= y + TINY).max(1) - 1)
+        })
     }
 
     pub fn start(&self, page: usize) -> f32 {
-        if page == 0 { 0.0 } else { self.first + (page - 1) as f32 * self.rest }
+        if self.book.is_none() { page as f32 * self.high } else { self.with(|s| s.get(page).map(|p| p.start)) }
+    }
+
+    fn high(&self, page: usize) -> f32 {
+        if self.book.is_none() { self.high } else { self.with(|s| s.get(page).map(|p| p.high)) }
+    }
+
+    /// The name of a page, and whether it is left blank.
+    pub fn name(&self, page: usize) -> (Rc<str>, bool) {
+        if self.book.is_none() { ("".into(), false) } else { self.with(|s| s.get(page).map(|p| (p.name.clone(), p.blank))) }
+    }
+
+    /// The last page that something was put on on purpose.
+    pub fn last(&self) -> usize {
+        self.book.as_ref().and_then(|b| b.sheets.borrow().iter().rposition(|s| s.kept)).unwrap_or(0)
+    }
+
+    /// Begins a page with what is on pages of this name.
+    fn open(&self, page: usize, name: Option<&Rc<str>>, blank: bool) {
+        let Some(b) = &self.book else { return };
+        self.start(page);
+        let mut s = b.sheets.borrow_mut();
+        let after = s[page + 1..].iter().any(|s| s.kept);
+        let p = &mut s[page];
+        let name = name.unwrap_or(&p.name).clone();
+        if p.kept || after {
+            return;
+        }
+        p.kept = true;
+        if p.name != name || p.blank != blank {
+            p.high = (b.high)(page, &name, blank).max(1.0);
+            (p.name, p.blank) = (name, blank);
+            s.truncate(page + 1);
+        }
+    }
+
+    fn left(&self, page: usize) -> bool {
+        (page % 2 == 1) != self.book.as_ref().is_some_and(|b| b.left)
     }
 
     fn end(&self, y: f32) -> f32 {
@@ -87,9 +173,64 @@ impl Pages {
         y <= self.start(n) + if n > 0 { self.head } else { 0.0 } + TINY
     }
 
-    fn room(&self) -> f32 {
-        self.rest - self.head - self.foot
+    /// The room on the page that starts here, or on the next.
+    fn room(&self, y: f32) -> f32 {
+        self.high(self.number(y) + !self.at_start(y) as usize) - self.head - self.foot
     }
+
+    fn endless_here(&self) -> bool {
+        self.book.is_none() && self.high >= ENDLESS
+    }
+}
+
+/// The names of the pages that a box starts and ends on: those of the first
+/// and the last box in it, or its own.
+fn names(f: &Frag, around: &Rc<str>, depth: u32) -> (Rc<str>, Rc<str>) {
+    let own = if f.style.own.page.is_empty() { around } else { &f.style.own.page };
+    if let What::Columns(p, _) = &f.what {
+        return names(&p.frag, own, depth + 1);
+    }
+    if depth > 100 || !stacks(f) {
+        return (own.clone(), own.clone());
+    }
+    let mut kids = f.kids.iter().filter(|k| flows(&k.frag));
+    let Some(first) = kids.next() else { return (own.clone(), own.clone()) };
+    let (start, mut end) = names(&first.frag, own, depth + 1);
+    if let Some(last) = kids.next_back() {
+        end = names(&last.frag, own, depth + 1).1;
+    }
+    (start, end)
+}
+
+/// Whether what is in a box is one under the other, so that it can go on on
+/// a page of another name.
+fn stacks(f: &Frag) -> bool {
+    match f.what {
+        What::Box => matches!(f.style.own.display, Display::Block | Display::FlowRoot | Display::ListItem),
+        // The flow of columns.
+        What::Line => f.kids.iter().any(|k| is_box(&k.frag) && !k.frag.style.own.display.inline()),
+        _ => false,
+    }
+}
+
+fn flows(f: &Frag) -> bool {
+    matches!(f.what, What::Line) || is_box(f) && !is_placed(f) && f.style.own.float == Side::None
+}
+
+/// Whether pages of other names begin in a box.
+fn changes(f: &Frag, around: &Rc<str>, depth: u32) -> bool {
+    if depth > 100 || !matches!(f.what, What::Box) {
+        return false;
+    }
+    let own = if f.style.own.page.is_empty() { around } else { &f.style.own.page };
+    let mut last: Option<Rc<str>> = None;
+    let stacks = stacks(f);
+    f.kids.iter().filter(|k| is_box(&k.frag)).any(|k| changes(&k.frag, own, depth + 1))
+        || stacks
+            && f.kids.iter().filter(|k| flows(&k.frag)).any(|k| {
+                let (a, b) = names(&k.frag, own, 0);
+                last.replace(b).is_some_and(|l| l != a)
+            })
 }
 
 fn is_box(f: &Frag) -> bool {
@@ -105,7 +246,7 @@ fn whole(f: &Frag) -> bool {
     match f.what {
         What::Box => {
             let o = &f.style.own;
-            o.break_inside == Break::Avoid || o.display == Display::Row || o.scrolls || !o.steps.is_empty()
+            o.break_inside == Break::Avoid || o.sized || o.display == Display::Row || o.scrolls || !o.steps.is_empty()
         }
         What::Line => f.kids.iter().all(|k| !matches!(k.frag.what, What::Box) || k.frag.style.own.display.inline()),
         _ => true,
@@ -133,20 +274,60 @@ fn lead(f: &Frag, depth: u32) -> f32 {
     }
 }
 
+/// The break before or after a box: its own, or that of the first or last box
+/// in it.
+fn edge(f: &Frag, before: bool, depth: u32) -> Break {
+    let o = &f.style.own;
+    let own = if before { o.break_before } else { o.break_after };
+    if depth > 100 || !matches!(own, Break::Auto | Break::Avoid) || !stacks(f) || !matches!(f.what, What::Box) {
+        return own;
+    }
+    let mut kids = f.kids.iter().filter(|k| flows(&k.frag));
+    let kid = if before { kids.next() } else { kids.next_back() };
+    match kid.filter(|k| is_box(&k.frag)).map(|k| edge(&k.frag, before, depth + 1)) {
+        Some(b) if !matches!(b, Break::Auto | Break::Avoid) => b,
+        _ => own,
+    }
+}
+
+/// The margin over a box, one with those of the first boxes in it.
+fn top_margin(f: &Frag, depth: u32) -> f32 {
+    let o = &f.style.own;
+    let own = if let super::value::Size::Len(l) = &o.margin[0] { l.of(f.w) } else { 0.0 };
+    if depth > 100 || o.display != Display::Block || !matches!(f.what, What::Box) || o.hidden || f.frame[0] > 0.0 {
+        return own;
+    }
+    match f.kids.iter().find(|k| flows(&k.frag)).filter(|k| is_box(&k.frag)) {
+        Some(k) => {
+            let kid = top_margin(&k.frag, depth + 1);
+            if own < 0.0 && kid < 0.0 { own.min(kid) } else if own < 0.0 || kid < 0.0 { own + kid } else { own.max(kid) }
+        }
+        None => own,
+    }
+}
+
 fn forced(b: Break, p: &Pages) -> bool {
-    if p.columns { matches!(b, Break::Column) } else { p.rest < ENDLESS && matches!(b, Break::Page | Break::Left | Break::Right) }
+    if p.columns { matches!(b, Break::Column) } else { !p.endless_here() && matches!(b, Break::Page | Break::Left | Break::Right) }
 }
 
 /// Places a box at `(x, y)` or on a page after that. Returns it, and how
 /// much higher it has become.
 pub fn set(f: &Rc<Frag>, x: f32, y: f32, p: &Pages) -> (Placed, f32) {
-    set_in(f, x, y, p, 0, true)
+    let mut p = p.clone();
+    p.named &= changes(f, &"".into(), 0);
+    set_in(f, x, y, &p, 0, true, &"".into())
 }
 
 /// `fresh`: nothing is above on the page yet but margins.
-fn set_in(f: &Rc<Frag>, x: f32, mut y: f32, p: &Pages, depth: u32, fresh: bool) -> (Placed, f32) {
-    let room = p.room();
+fn set_in(f: &Rc<Frag>, x: f32, mut y: f32, p: &Pages, depth: u32, fresh: bool, around: &Rc<str>) -> (Placed, f32) {
+    let used = if f.style.own.page.is_empty() { around } else { &f.style.own.page };
+    let room = p.room(y);
     let fits = f.h <= room + TINY;
+    // Under the head of the table.
+    let page = p.number(y);
+    if p.head > 0.0 && page > 0 && y > p.start(page) + TINY && !is_placed(f) {
+        y = y.max(p.start(page) + p.head);
+    }
     if depth > 0 && !is_placed(f) && !p.at_start(y) {
         let need = if whole(f) && fits { f.h } else { lead(f, 0) };
         if y + need > p.end(y) + TINY && need <= room + TINY {
@@ -158,7 +339,7 @@ fn set_in(f: &Rc<Frag>, x: f32, mut y: f32, p: &Pages, depth: u32, fresh: bool) 
         return (out, 0.0);
     }
     // What is whole needs no more care.
-    if y + f.h <= p.end(y) + TINY && !has_breaks(f, 0, p) || (whole(f) && fits) || !matches!(f.what, What::Box | What::Line) {
+    if y + f.h <= p.end(y) + TINY && !has_breaks(f, 0, p) && !(p.named && changes(f, around, 0)) || (whole(f) && fits) || f.style.own.sized || !matches!(f.what, What::Box | What::Line) {
         fill(&mut out);
         return (out, 0.0);
     }
@@ -173,6 +354,10 @@ fn set_in(f: &Rc<Frag>, x: f32, mut y: f32, p: &Pages, depth: u32, fresh: bool) 
     let (mut old_end, mut new_end) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
     let mut line = 0;
     let mut broken = false;
+    // The name of the pages before, and where the last box began.
+    let mut name: Option<Rc<str>> = None;
+    let (mut began, mut flow_end) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let stacks = p.named && stacks(f);
     let mut made: Vec<(usize, Placed)> = Vec::with_capacity(f.kids.len());
     for (n, &i) in order.iter().enumerate() {
         let k = &f.kids[i];
@@ -186,26 +371,43 @@ fn set_in(f: &Rc<Frag>, x: f32, mut y: f32, p: &Pages, depth: u32, fresh: bool) 
         let mut shift = above.map_or(0.0, |a| a.1 - a.0);
         let own = is_box(&k.frag);
         let o = &k.frag.style.own;
-        if own && !is_placed(&k.frag) {
+        if is_placed(&k.frag) && o.inset[0] != super::value::Size::Auto {
+            // It stands where the page is, not where the text is.
+            shift = 0.0;
+        }
+        let mut turn = false;
+        let mut next_name = None;
+        if stacks && flows(&k.frag) {
+            let (a, b) = names(&k.frag, used, 0);
+            turn = name.replace(b).is_some_and(|n| n != a);
+            next_name = Some(a);
+        }
+        if own && !is_placed(&k.frag) || turn {
             let mut at = y + k.y + shift;
             // Margins do not go over a break.
-            if new_end > f32::NEG_INFINITY && k.y >= old_end - TINY && p.number(at) > p.number((new_end - TINY * 2.0).max(y)) && !p.at_start(at) && o.float == Side::None {
-                let start = p.next((new_end - TINY * 2.0).max(y));
+            let from = if new_end == f32::NEG_INFINITY { y + f.frame[0] } else { (new_end - TINY * 2.0).max(y) };
+            if k.y >= old_end - TINY && p.number(at) > p.number(from) && own && o.float == Side::None {
+                let start = p.next(from);
                 if start < at {
                     shift -= at - start;
                     at = start;
                 }
             }
-            if (broken || forced(o.break_before, p)) && !p.at_start(at) && !(fresh && new_end == f32::NEG_INFINITY && p.number(at) == p.number(y)) {
-                let mut to = p.next(at);
+            let before = if own { edge(&k.frag, true, 0) } else { Break::Auto };
+            let must = broken || forced(before, p) || turn;
+            let here = p.number(at);
+            if must && !(fresh && flow_end == f32::NEG_INFINITY && here == p.number(y)) {
+                // After the page where what is before ends; what has no
+                // height is something, too.
+                let mut page = if flow_end == f32::NEG_INFINITY { here + !p.at_start(at) as usize } else { p.number((flow_end - TINY * 2.0).max(began)) + 1 };
                 // A left or a right page.
-                let odd = p.number(to) % 2 == 1;
-                if o.break_before == Break::Right && odd || o.break_before == Break::Left && !odd {
-                    to = p.next(to);
+                if matches!(before, Break::Left | Break::Right) && p.left(page) != (before == Break::Left) {
+                    p.open(page, None, true);
+                    page += 1;
                 }
+                p.open(page, next_name.as_ref(), false);
                 // The margin after such a break stays.
-                let margin = if let super::value::Size::Len(l) = &o.margin[0] { l.of(0.0).max(0.0) } else { 0.0 };
-                shift += to + margin - at;
+                shift += p.start(page) + p.head + if own { top_margin(&k.frag, 0) } else { 0.0 } - at;
             } else {
                 // Those that want to stay with the next.
                 let mut need = None;
@@ -219,12 +421,12 @@ fn set_in(f: &Rc<Frag>, x: f32, mut y: f32, p: &Pages, depth: u32, fresh: bool) 
                     }
                 }
                 if let Some(need) = need {
-                    if !p.at_start(at) && at + need > p.end(at) + TINY && need <= room {
+                    if !p.at_start(at) && at + need > p.end(at) + TINY && need <= p.room(at) {
                         shift += p.next(at) - at;
                     }
                 }
             }
-            broken = forced(o.break_after, p);
+            broken = own && forced(edge(&k.frag, false, 0), p);
         }
         if matches!(k.frag.what, What::Line) {
             if let Some(s) = lines.get(line) {
@@ -233,23 +435,27 @@ fn set_in(f: &Rc<Frag>, x: f32, mut y: f32, p: &Pages, depth: u32, fresh: bool) 
             line += 1;
         }
         // The rows of a table leave room for its head and foot.
-        let mut pages = *p;
+        let mut pages = p.clone();
         if f.head > 0 && i + 1 != f.head && matches!(k.frag.what, What::Box) {
             let h = f.kids[f.head - 1].frag.h;
-            if h < p.rest / 3.0 {
+            if h < p.high(p.number(y)) / 3.0 {
                 pages.head += h;
             }
         }
         if f.foot > 0 && i + 1 != f.foot && matches!(k.frag.what, What::Box) {
             let h = f.kids[f.foot - 1].frag.h;
-            if h < p.rest / 3.0 {
+            if h < p.high(p.number(y)) / 3.0 {
                 pages.foot += h;
             }
         }
         let at = y + k.y + shift;
         let alone = new_end == f32::NEG_INFINITY || p.number(new_end - TINY * 2.0) < p.number(at);
-        let (b, grown) = set_in(&k.frag, x + k.x, at, &pages, depth + 1, alone && (fresh || p.number(at) > p.number(y)));
+        let (b, grown) = set_in(&k.frag, x + k.x, at, &pages, depth + 1, alone && (fresh || p.number(at) > p.number(y)), used);
         let total = b.y - y - k.y + grown;
+        if flows(&k.frag) {
+            began = b.y;
+            flow_end = flow_end.max(y + k.y + k.frag.h + total);
+        }
         if !is_placed(&k.frag) {
             open.push((k.y + k.frag.h, k.y + k.frag.h + total));
             old_end = old_end.max(k.y + k.frag.h);
@@ -338,7 +544,7 @@ fn shifts(f: &Frag, y: f32, p: &Pages) -> Vec<f32> {
     let (mut shift, mut start, mut i) = (0.0, 0, 0);
     while i < n {
         let at = y + lines[i].y + shift;
-        if at + lines[i].frag.h > p.end(at) + TINY && !p.at_start(at) && lines[i].frag.h <= p.room() {
+        if at + lines[i].frag.h > p.end(at) + TINY && !p.at_start(at) && lines[i].frag.h <= p.room(at) {
             let mut b = i;
             if n - b < widows {
                 // Lines before count more than lines after.
@@ -370,27 +576,30 @@ fn repeat(t: &mut Placed, p: &Pages) {
     if f.head == 0 && f.foot == 0 {
         return;
     }
-    let get = |i: usize| f.kids.get(i.wrapping_sub(1)).filter(|k| k.frag.h < p.rest / 3.0);
+    let get = |i: usize| f.kids.get(i.wrapping_sub(1)).filter(|k| k.frag.h < p.high(p.number(t.y)) / 3.0);
     let (head, foot) = (get(f.head), get(f.foot));
     let first = p.number(t.y);
     let last = p.number(t.y + t.h - TINY);
+    let bare = Pages { head: 0.0, foot: 0.0, named: false, ..p.clone() };
     let mut heads = Vec::new();
     for n in first..=last {
         // Only where there are rows.
         let (a, b) = (p.start(n), p.start(n + 1));
-        let rows = t.kids.iter().enumerate().any(|(i, k)| i + 1 != f.head && i + 1 != f.foot && matches!(k.frag.what, What::Box) && k.kids.iter().any(|r| r.y >= a - TINY && r.y < b - TINY));
-        if !rows {
+        let rows = |goes: bool| t.kids.iter().enumerate().any(|(i, k)| i + 1 != f.head && i + 1 != f.foot && matches!(k.frag.what, What::Box) && k.kids.iter().any(|r| r.y < b - TINY && if goes { r.y + r.h > a + TINY } else { r.y >= a - TINY }));
+        let begins = rows(false);
+        if !begins && !rows(true) {
             continue;
         }
         if let (Some(h), true) = (head, n > first) {
-            let (k, _) = set_in(&h.frag, t.x + h.x, a + p.head, &Pages { head: 0.0, foot: 0.0, ..*p }, 0, true);
-            heads.push(k);
+            let (k, _) = set_in(&h.frag, t.x + h.x, a + p.head, &bare, 0, true, &"".into());
+            // Over a row that goes on from the page before.
+            if begins { heads.push(k) } else { t.kids.push(k) }
         }
         if let (Some(h), true) = (foot, n < last && !t.kids.iter().enumerate().any(|(i, k)| i + 1 == f.foot && p.number(k.y) == n)) {
             // Right under the last row there.
             let rows = t.kids.iter().enumerate().filter(|(i, k)| i + 1 != f.head && matches!(k.frag.what, What::Box)).flat_map(|(_, k)| &k.kids);
             let end = rows.filter(|r| r.y >= a - TINY && r.y < b - TINY).map(|r| r.y + r.h).fold(a, f32::max).min(b - p.foot - h.frag.h);
-            let (k, _) = set_in(&h.frag, t.x + h.x, end, &Pages { head: 0.0, foot: 0.0, ..*p }, 0, true);
+            let (k, _) = set_in(&h.frag, t.x + h.x, end, &bare, 0, true, &"".into());
             t.kids.push(k);
         }
     }
@@ -403,7 +612,7 @@ fn repeat(t: &mut Placed, p: &Pages) {
 /// all about the same; `margin` is what comes after the flow. Returns their height, the flow, and their number.
 pub fn balance(f: &Rc<Frag>, margin: f32, count: usize, room: Option<f32>, even: bool) -> (f32, Placed, usize) {
     let cut = |h: f32| {
-        let p = Pages { columns: true, ..Pages::new(h, h) };
+        let p = Pages { columns: true, ..Pages::new(h) };
         let (b, _) = set(f, 0.0, 0.0, &p);
         let n = p.number((b.y + b.h - TINY * 2.0).max(0.0)) + 1;
         (b, n)

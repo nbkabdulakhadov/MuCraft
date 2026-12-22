@@ -683,6 +683,8 @@ pub struct PageRule {
     /// Its name, and whether it is for the first, left, right or blank ones.
     pub name: String,
     pub pseudo: String,
+    /// Its layer, as for other rules.
+    pub layer: u32,
     pub decls: Vec<Decl>,
     /// The boxes in the margins, like `top-center`.
     pub boxes: Vec<(String, Vec<Decl>)>,
@@ -693,8 +695,8 @@ pub struct Sheet {
     pub rules: Vec<Rule>,
     pub faces: Vec<Vec<Decl>>,
     pub pages: Vec<PageRule>,
-    /// What the animations end with.
-    pub frames: HashMap<String, Rc<[Decl]>>,
+    /// What the animations start and end with.
+    pub frames: HashMap<String, [Rc<[Decl]>; 2]>,
     pub counters: HashMap<String, Vec<Decl>>,
     layers: Vec<String>,
 }
@@ -811,9 +813,12 @@ impl Sheet {
                     continue;
                 }
                 "page" => {
-                    let (name, pseudo) = rest.split_once(':').unwrap_or((rest, ""));
                     let (decls, boxes) = body(c, p, self, None, media, depth + 1);
-                    self.pages.push(PageRule { name: name.trim().into(), pseudo: pseudo.trim().to_ascii_lowercase(), decls, boxes });
+                    let layer = self.layer(layer);
+                    for one in rest.split(',') {
+                        let (name, pseudo) = one.split_once(':').unwrap_or((one, ""));
+                        self.pages.push(PageRule { name: name.trim().into(), pseudo: pseudo.trim().to_ascii_lowercase(), layer, decls: decls.clone(), boxes: boxes.clone() });
+                    }
                     continue;
                 }
                 "counter-style" => {
@@ -822,17 +827,20 @@ impl Sheet {
                     continue;
                 }
                 "keyframes" => {
-                    let mut last: Option<Rc<[Decl]>> = None;
+                    let mut ends: [Rc<[Decl]>; 2] = [Rc::new([]), Rc::new([])];
                     while let Some((h, true)) = prelude(c, p) {
                         let mut none = Sheet::default();
                         let (d, _) = body(c, p, &mut none, None, media, depth + 1);
-                        if h.split(',').any(|h| matches!(h.trim(), "to" | "100%")) {
-                            last = Some(d.into());
+                        let d: Rc<[Decl]> = d.into();
+                        for h in h.split(',') {
+                            match h.trim() {
+                                "from" | "0%" => ends[0] = d.clone(),
+                                "to" | "100%" => ends[1] = d.clone(),
+                                _ => {}
+                            }
                         }
                     }
-                    if let Some(d) = last {
-                        self.frames.insert(rest.trim_matches(['"', '\'']).into(), d);
-                    }
+                    self.frames.insert(rest.trim_matches(['"', '\'']).into(), ends);
                     continue;
                 }
                 _ => false,
