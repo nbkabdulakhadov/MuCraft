@@ -3,6 +3,7 @@
 
 pub mod equation;
 mod flow;
+mod lwp;
 mod pocketword;
 mod t602;
 pub mod works;
@@ -31,6 +32,9 @@ pub fn read(d: &[u8], ext: &str) -> Option<(&'static str, Result<Package>)> {
     }
     if works::is_works(d) {
         return Some(("WPS", Ok(works::read(d))));
+    }
+    if lwp::is_lwp(d) {
+        return Some(("LWP", Ok(lwp::read(d))));
     }
     if t602::is_t602(d, ext) {
         return Some(("T602", Ok(t602::read(d))));

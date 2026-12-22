@@ -158,7 +158,8 @@ Tayyor: Chart.js, D3 va bitta React SPA namunasi Chromium natijasiga mos chiqadi
 
 ### 7. Formatlar qoldig'i
 
-- ☐ Lotus Word Pro `.lwp` (33 namuna bor, to'xtatib turilgan), ClarisWorks `.cwk` (4 namuna)
+- ☑ Lotus Word Pro `.lwp` (33 namuna: 20 tasi ochiladi, 13 tasi Word Pro fayli emas; tuzilishi faqat namunalardan aniqlangan)
+- ☐ ClarisWorks `.cwk` (4 namuna)
 - ☐ MacWrite `.mw/.mcw`, Pocket Excel `.pxl` — namuna topilmagan
 - ☐ StarOffice `.vor/.sgl/.smf` tekshirilmagan; UOF 2
 - ◐ CorelDRAW: pattern va texture fill, 6–10 versiyalar; Publisher: rasm atrofida matn, WordArt, 97–2000

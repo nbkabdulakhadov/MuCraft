@@ -66,6 +66,7 @@ MuCraft aims to be a permissively licensed alternative to MuPDF, with comparable
 - Microsoft Publisher (`.pub`): text in linked frames, tables, shapes with their gradients, pictures and shadows, text art as plain text, master pages; of versions 97 to 2000 only text, tables and rectangles. Text does not run around pictures.
 - Documents in the Unified Office Format of China (`.uot`, `.uos`, `.uop`), version 1: texts with sections, styles, lists, tables, links, notes and pictures; spreadsheets with their formats; slides with their masters, shapes and text.
 - Quattro Pro notebooks (`.wb1`, `.wb2`, `.wb3`): values, number formats, fonts, fills, borders, widths and names of sheets; only labels of `.qpw`. Works databases (`.wdb`) of version 4.
+- Lotus Word Pro documents (`.lwp`, from Word Pro 96 on): fonts, attributes, colours, styles, indents, spacing, borders and backgrounds of paragraphs, numbered and bulleted lists, tables, columns side by side, footnotes, page sizes, headers and footers, pictures. Not shown: drawings, embedded objects, formulas of cells, and changes between editions.
 - Windows Write (`.wri`) and Word for DOS documents, with their pictures and objects.
 - Text602 documents (`.602`): all switches of the print, the code pages Kamenický, Latin 2 and KOI8-CS (guessed for files that do not say), lines and margins of the page, line spacing, headers, footers and page numbers. Pocket Word documents (`.psw`): fonts, sizes, colours and attributes.
 - OS/2 metafiles (`.met`) and WordPerfect graphics (`.wpg`), versions 1 and 2.
