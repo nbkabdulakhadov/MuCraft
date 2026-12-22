@@ -125,7 +125,7 @@ pub fn runs(fonts: &Fonts, face: &Arc<Face>, family: &str, st: &Arc<CharStyle>, 
                 frags.push(Frag { x: pen, width: 0.0, face: gf, style: st.clone(), size: em, glyphs: Vec::new(), text: String::new() });
             }
             let fr = frags.last_mut().unwrap();
-            fr.glyphs.push((gid, pen - fr.x, shown));
+            fr.glyphs.push((gid, pen - fr.x, 0.0, shown as u32));
             fr.text.push(shown);
             fr.width = pen + w * em - fr.x;
         }

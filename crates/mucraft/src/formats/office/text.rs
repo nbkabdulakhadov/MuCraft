@@ -4,6 +4,7 @@
 use super::bidi;
 use super::draw::Draw;
 use super::fonts::{symbol_char, Face, Fonts};
+use crate::font::shape::{is_complex, is_ignored, is_mark, script_of};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -168,6 +169,10 @@ impl Default for LineStyle {
     }
 }
 
+/// A glyph, how far it is to the right of where its text starts and above
+/// the baseline, and the code that the font has for what it shows.
+pub type Glyph = (u32, f32, f32, u32);
+
 /// Glyphs of one style in a line.
 #[derive(Clone)]
 pub struct Frag {
@@ -177,8 +182,7 @@ pub struct Frag {
     pub face: Arc<Face>,
     pub style: Arc<CharStyle>,
     pub size: f32,
-    /// Glyph and its offset from `x`.
-    pub glyphs: Vec<(u32, f32, char)>,
+    pub glyphs: Vec<Glyph>,
     pub text: String,
 }
 
@@ -243,7 +247,12 @@ pub struct Shaped {
     /// The style of the paragraph's end, which gives an empty line its height.
     end: Arc<CharStyle>,
     bidi: bool,
+    /// The glyphs of letters that depend on those around them.
+    clusters: Vec<Vec<Glyph>>,
 }
+
+/// In the place of a cell's glyph: the rest is the number of a cluster.
+const CLUSTER: u32 = 1 << 31;
 
 fn cjk(c: char) -> bool {
     matches!(c as u32, 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF)
@@ -262,7 +271,7 @@ fn no_end(c: char) -> bool {
 impl Shaped {
     pub fn new(fonts: &Fonts, pieces: &[Piece], end: &Arc<CharStyle>, rtl: bool) -> Shaped {
         let count = pieces.iter().map(|p| if let Piece::Text(_, t) = p { t.len() } else { 1 }).sum();
-        let mut s = Shaped { cells: Vec::with_capacity(count), breaks: Vec::new(), faces: Vec::new(), styles: Vec::new(), objects: Vec::new(), end: end.clone(), bidi: rtl };
+        let mut s = Shaped { cells: Vec::with_capacity(count), breaks: Vec::new(), faces: Vec::new(), styles: Vec::new(), objects: Vec::new(), end: end.clone(), bidi: rtl, clusters: Vec::new() };
         s.bidi |= pieces.iter().any(|p| matches!(p, Piece::Text(_, t) if !t.is_ascii() && bidi::has_rtl(t)));
         for p in pieces {
             match p {
@@ -296,8 +305,102 @@ impl Shaped {
                 }
             }
         }
+        s.join();
         s.find_breaks();
         s
+    }
+
+    /// Finds letters that depend on those around them (of Arabic, of the
+    /// scripts of India and the like), to be shaped together.
+    fn join(&mut self) {
+        // The stroke that makes Arabic words longer joins, too.
+        let joins = |c: char| is_complex(c) || c == '\u{640}';
+        let mut i = 0;
+        while i < self.cells.len() {
+            let a = self.cells[i].clone();
+            i += 1;
+            if a.kind != Kind::Glyph || (a.c as u32) < 0x590 || !joins(a.c) {
+                continue;
+            }
+            let from = i - 1;
+            let mut script = script_of(a.c);
+            while let Some(c) = self.cells.get_mut(i).filter(|c| c.kind == Kind::Glyph && c.style == a.style && c.size == a.size) {
+                if matches!(c.c, '\u{200C}' | '\u{200D}') {
+                    c.level = a.level;
+                } else if c.face != a.face || c.level != a.level || !is_mark(c.c as u32) && !(joins(c.c) && (script.is_none() || c.c == '\u{640}' || script_of(c.c) == script)) {
+                    break;
+                }
+                script = script.or(script_of(c.c));
+                i += 1;
+            }
+            self.shape(from..i);
+        }
+    }
+
+    fn shape(&mut self, r: std::ops::Range<usize>) {
+        let cells = &mut self.cells[r];
+        let (face, st) = (&self.faces[cells[0].face as usize], &self.styles[cells[0].style as usize]);
+        let (size, rtl) = (cells[0].size, cells[0].level & 1 == 1);
+        let text: Vec<char> = cells.iter().map(|c| c.c).collect();
+        let features: &[_] = if st.spacing != 0.0 { &[(*b"liga", 0), (*b"clig", 0)] } else { &[] };
+        let mut g = face.shape(&text, rtl, *b"dflt", features);
+        if rtl {
+            g.sort_by_key(|g| g.cluster);
+        }
+        if g.len() == text.len() && g.iter().zip(cells.iter()).all(|(g, c)| g.gid == c.gid && g.dx == 0.0 && g.dy == 0.0) {
+            // The font does not know how to join them, but may have the
+            // joined forms as characters.
+            let mut forms = text.clone();
+            bidi::shape_arabic(&mut forms);
+            let mut last = false;
+            for (c, f) in cells.iter_mut().zip(forms).filter(|(c, f)| c.c != *f) {
+                if f == '\u{200D}' {
+                    // The alef that is in the lam before it.
+                    if last {
+                        (c.c, c.gid, c.adv) = (f, 0, 0.0);
+                    }
+                    continue;
+                }
+                let found = face.glyph(f);
+                last = found.is_some();
+                if let Some((g, a)) = found {
+                    (c.c, c.gid, c.adv) = (f, g, a * size * st.stretch + st.spacing);
+                }
+            }
+            return;
+        }
+        let wide = size * st.stretch;
+        let (mut i, mut first) = (0, 0);
+        while first < text.len() {
+            // The glyphs of the characters from here to the next with some.
+            let n = g[i..].iter().take_while(|g| g.cluster as usize <= first).count();
+            let next = g.get(i + n).map_or(text.len(), |g| g.cluster as usize).clamp(first + 1, text.len());
+            let source: Vec<char> = text[first..next].iter().filter(|c| !is_ignored(**c as u32)).copied().collect();
+            let mut put = Vec::with_capacity(n);
+            let mut x = 0.0;
+            let mut one = |k: usize| {
+                let q = &g[i + k];
+                // Each glyph stands for a character, the last for all that
+                // are left.
+                let rest = source.get(k..if k + 1 == n { source.len().max(k) } else { k + 1 }).unwrap_or(&[]);
+                if q.gid != u32::MAX && q.gid != 0 {
+                    let code = if rest.is_empty() { 0 } else { face.font.cluster(&rest.iter().collect::<String>()) };
+                    put.push((q.gid, x + q.dx * wide, q.dy * size, code));
+                }
+                x += q.adv * wide;
+            };
+            // Marks come before their letter from right to left.
+            if rtl { (0..n).rev().for_each(&mut one) } else { (0..n).for_each(&mut one) }
+            for c in &mut cells[first..next] {
+                (c.gid, c.adv) = (0, 0.0);
+            }
+            cells[first].adv = if source.is_empty() { x } else { x + st.spacing };
+            if !put.is_empty() {
+                cells[first].gid = CLUSTER | self.clusters.len() as u32;
+                self.clusters.push(put);
+            }
+            (i, first) = (i + n, next);
+        }
     }
 
     fn style_index(&mut self, st: &Arc<CharStyle>) -> u16 {
@@ -327,7 +430,7 @@ impl Shaped {
         let main = self.face_index(&st.face);
         let mut chars: Vec<char>;
         // Plain text goes straight to the font's table.
-        if st.symbol.is_none() && st.caps == Caps::None && !self.bidi {
+        if st.symbol.is_none() && st.caps == Caps::None {
             self.cells.reserve(text.len());
             for c in text.chars() {
                 self.push_char(fonts, st, style, main, c, st.size);
@@ -339,9 +442,6 @@ impl Shaped {
             for c in chars.iter_mut() {
                 *c = symbol_char(f, *c).unwrap_or(*c);
             }
-        }
-        if self.bidi {
-            bidi::shape_arabic(&mut chars);
         }
         for c in chars {
             match st.caps {
@@ -749,8 +849,10 @@ impl Shaped {
                         });
                     }
                     let f = line.frags.last_mut().unwrap();
-                    if c.gid != 0 {
-                        f.glyphs.push((c.gid, pen - f.x + f.face.inset(c.c) * c.size, c.c));
+                    if c.gid & CLUSTER != 0 {
+                        f.glyphs.extend(self.clusters[(c.gid ^ CLUSTER) as usize].iter().map(|g| (g.0, pen - f.x + g.1, g.2, g.3)));
+                    } else if c.gid != 0 {
+                        f.glyphs.push((c.gid, pen - f.x + f.face.inset(c.c) * c.size, 0.0, c.c as u32));
                     }
                     if c.c != '\u{200D}' {
                         f.text.push(c.c);
@@ -789,7 +891,7 @@ impl Shaped {
         // A line broken at a soft hyphen shows it.
         if let Some(c) = cells[..used].last().filter(|c| c.c == '\u{AD}' && !line.hard) {
             if let (Some(f), Some((g, _))) = (line.frags.last_mut(), self.faces[c.face as usize].glyph('-')) {
-                f.glyphs.push((g, f.width, '-'));
+                f.glyphs.push((g, f.width, 0.0, '-' as u32));
                 f.text.push('-');
             }
         }
@@ -807,7 +909,7 @@ impl Shaped {
             // At multiples of their width, so that they line up.
             let mut p = (x / a).ceil() * a;
             while p + a <= x + w {
-                frag.glyphs.push((g, p - x, l));
+                frag.glyphs.push((g, p - x, 0.0, l as u32));
                 p += a;
             }
         }
@@ -827,6 +929,32 @@ mod tests {
 
     fn text(l: &Line) -> String {
         l.frags.iter().map(|f| f.text.as_str()).collect()
+    }
+
+    /// Letters that depend on others: as many glyphs as the font makes of
+    /// them, all of the text still there.
+    #[test]
+    fn joined_letters() {
+        let one = |t: &str, rtl: bool| {
+            let l = lines(t, &LineStyle { rtl, ..LineStyle::default() }, 500.0).remove(0);
+            (l.frags.iter().map(|f| f.glyphs.len()).sum::<usize>(), l.width, text(&l), l.frags.iter().flat_map(|f| f.glyphs.iter().map(|g| g.0)).collect::<Vec<_>>())
+        };
+        // Alone and joined, also over a stroke, letters look different.
+        let (alone, pair, long) = (one("ب", true), one("بب", true), one("بـب", true));
+        if alone.0 == 0 {
+            // No font here has them.
+            return;
+        }
+        assert_eq!((alone.0, pair.0, long.0), (1, 2, 3));
+        assert!(!pair.3.contains(&alone.3[0]) && pair.3.iter().all(|g| long.3.contains(g)), "{alone:?} {pair:?} {long:?}");
+        assert_eq!(one("abc", false).0, 3);
+        // Every line is as wide as its parts, wherever it is cut.
+        for t in ["क्षत्रिय हिन्दी", "ที่นี่ น้ำ", "ក្មែរ", "السلام عليكم", "x\u{301}ـ\u{200D}\u{200C}"] {
+            for w in [5.0, 20.0, 60.0] {
+                let l = lines(t, &LineStyle::default(), w);
+                assert_eq!(l.last().unwrap().end, t.chars().count(), "{t}");
+            }
+        }
     }
 
     #[test]

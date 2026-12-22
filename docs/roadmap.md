@@ -165,8 +165,9 @@ Tayyor: Chart.js, D3 va bitta React SPA namunasi Chromium natijasiga mos chiqadi
 - ☑ UOF 2 (ochiq sxemasi va bitta ochiq namuna bo'yicha; diagramma va formulalar ko'rsatilmaydi)
 - ☑ StarOffice `.vor`, `.sgl` (`.sdw/.sdc/.sda` bilan bir xil o'qiladi)
 - ☑ StarOffice `.smf` (tuzilishi OpenOffice 3.4'ning ochiq kodidan; haqiqiy namuna topilmagan, sinov fayli o'zimizda yasalgan)
-- ◐ CorelDRAW: pattern va texture fill, 6–10 versiyalar; Publisher: rasm atrofida matn, WordArt, 97–2000
-- ◐ iWork: izohlar, jadval kategoriyalari; Office'dagi murakkab yozuvlar uchun shaper
+- ◐ CorelDRAW: pattern va texture fill, 6–10 versiyalar (bunday namuna yo'q); Publisher: rasm atrofida matn, WordArt, 97–2000
+- ☑ Office'dagi murakkab yozuvlar uchun shaper (arab, hind, tay, kxmer va boshqalar)
+- ◐ iWork: izohlar, jadval kategoriyalari — izohli namuna yo'q
 - Qilinmaydi: `.swf` — LibreOffice'ning o'zi ham import qila olmaydi
 
 ### 8. C# va Python kutubxonasi, release

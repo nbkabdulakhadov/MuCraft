@@ -511,9 +511,9 @@ fn draw_text(dev: &mut dyn Device, x: f32, y: f32, f: &Frag, ctm: &Matrix) {
     let mut run = TextRun { font: f.face.font.clone(), glyphs: Vec::with_capacity(f.glyphs.len()), wmode: 0 };
     let base = Matrix::new(sx, 0.0, skew, -f.size, 0.0, 0.0);
     let m = Matrix { e: 0.0, f: 0.0, ..base.concat(ctm) };
-    for &(gid, dx, c) in &f.glyphs {
-        let (e, g) = ctm.transform_xy(x + dx, y);
-        run.glyphs.push(GlyphPos { code: c as u32, gid, len: 1, trm: Matrix { e, f: g, ..m }, adv: 0.0 });
+    for &(gid, dx, dy, code) in &f.glyphs {
+        let (e, g) = ctm.transform_xy(x + dx, y - dy);
+        run.glyphs.push(GlyphPos { code, gid, len: 1, trm: Matrix { e, f: g, ..m }, adv: 0.0 });
     }
     let ps = solid(f.style.color, f.style.alpha);
     if f.face.fake_bold {
