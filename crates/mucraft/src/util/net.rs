@@ -235,7 +235,7 @@ impl Url {
     }
 
     /// The host, and the port when it is not the usual one.
-    fn place(&self) -> String {
+    pub fn place(&self) -> String {
         if self.port == usual_port(self.tls) { self.host.clone() } else { format!("{}:{}", self.host, self.port) }
     }
 

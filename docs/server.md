@@ -47,6 +47,19 @@ Pages load their stylesheets, pictures and fonts over http and https, with `user
 
 An address that is not allowed answers 403.
 
+## Results that go elsewhere
+
+```sh
+curl http://localhost:3000/forms/libreoffice/convert -F files=@report.docx \
+  -H 'Gotenberg-Webhook-Url: https://example.com/upload' \
+  -H 'Gotenberg-Webhook-Events-Url: https://example.com/events'
+curl http://localhost:3000/forms/libreoffice/convert -F files=@report.docx -H 'MuCraft-Bucket-Key: reports/2026.pdf'
+```
+
+A webhook gets the result as a POST, or as `Gotenberg-Webhook-Method` says, with the headers of `Gotenberg-Webhook-Extra-Http-Headers`; the request is answered with 204 at once, or after that with `--webhook-enable-sync-mode`. The events URL is then told `webhook.success`, or `webhook.error` with the status and the message. An upload that finds nobody, or is answered with 429 or 5xx, is tried four more times, after 1, 2, 4 and 8 seconds. `--webhook-allow-list` and its like say where results may go.
+
+The server can have a bucket on S3, or on a server that speaks its language such as MinIO: `--s3-bucket`, `--s3-region`, `--s3-endpoint`, with `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` in the environment. A request with `MuCraft-Bucket-Key` is answered with 204 when the result is there. A key that ends with `/` gets the name of the file; the answer has the whole key.
+
 ## Answers
 
 | Status | |
@@ -57,6 +70,7 @@ An address that is not allowed answers 403.
 | 409 | the page answered with 400 or more (`failOnHttpStatusCodes`), or it or the document lacks something and a `failOn…` field is set |
 | 413 | more than `--api-body-limit` |
 | 429 | the queue is full (`--…-max-queue-size`) |
+| 502 | the bucket did not take the result |
 | 503 | longer than `--api-timeout`, or the server is about to end |
 
 `Gotenberg-Trace` names a request: it is in the answer and in the log. A request without it gets one. The log has a line for each request, as JSON or text; `--log-format gcp` gives fields the names that Google Cloud reads.
@@ -65,7 +79,7 @@ On SIGTERM or SIGINT the server takes no more requests and ends when those that 
 
 ## Not available
 
-- Webhooks and sign-in.
+- Sign-in.
 - Servers that have TLS 1.2 only.
 - JavaScript: `waitForExpression` and `waitForWindowStatus` answer 400.
 - PDF/A, PDF/UA and tags: `nativePdfa` and `nativePdfua` answer 400, `nativeTaggedPdf` has no effect.
