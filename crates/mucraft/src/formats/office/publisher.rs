@@ -810,6 +810,10 @@ fn shapes(r: &mut Reader, stm: &[u8], delay: &[u8], deck: &mut Deck) {
                     if x.hidden() {
                         continue;
                     }
+                    if let Some(letters) = arch(r, &x, at) {
+                        out.push_str(&letters);
+                        continue;
+                    }
                     let r = std::cell::RefCell::new(&mut *r);
                     let mut text = |x: &Shape| body(&mut r.borrow_mut(), x, n + 1);
                     let mut object = |x: &Shape| {
@@ -823,6 +827,67 @@ fn shapes(r: &mut Reader, stm: &[u8], delay: &[u8], deck: &mut Deck) {
         }
         deck.page(&back, &out, Some(size), true);
     }
+}
+
+/// Text art along the upper or lower half of the ellipse in its box: each
+/// letter is a shape of its own, its middle on the curve.
+fn arch(r: &Reader, x: &Shape, at: [f32; 4]) -> Option<String> {
+    let (text, font, size, bold, italic) = escher::art_text(x).filter(|t| !t.0.contains(['\r', '\n']))?;
+    // Where the curve starts, clockwise from the right; it ends as far on
+    // the other side of the top.
+    let start = match (x.kind, x.props.int(0x147)) {
+        (144, a) => a.map_or(180.0, |a| (a as f32 / 65536.0 - 90.0).rem_euclid(360.0) + 90.0),
+        (145, None) => 180.0,
+        _ => return None,
+    };
+    if !(90.0..269.0).contains(&start) {
+        return None;
+    }
+    let [l, t, right, b] = escher::xfrm(&mut String::new(), x, at);
+    let (cx, cy, rx, ry) = ((l + right) / 2.0, (t + b) / 2.0, (right - l) / 2.0, (b - t) / 2.0);
+    let down = if x.kind == 145 { -1.0 } else { 1.0 };
+    let points: Vec<(f32, f32)> = (0..=400).map(|i| (start + (270.0 - start) * i as f32 / 200.0).to_radians()).map(|a| (rx * a.cos(), ry * a.sin() * down)).collect();
+    let long = |p: &[(f32, f32)]| (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1);
+    let length: f32 = points.windows(2).map(long).sum();
+    let face = r.fonts.face(&font, bold, italic);
+    let letters: Vec<(char, f32)> = text.chars().map(|c| (c, r.fonts.glyph(&face, c, true).map_or(0.5, |g| g.2))).collect();
+    let wide: f32 = letters.iter().map(|l| l.1).sum();
+    if !(length > 0.0 && wide > 0.0) {
+        return None;
+    }
+    let size = size.min(length / wide).clamp(1.0, 1000.0);
+    let run = Run { font, size, bold, italic, color: Some(color(x.props.get(0x181).unwrap_or(0), &r.book.scheme)), ..Run::default() };
+    let (sin, cos) = x.turn().to_radians().sin_cos();
+    let mut s = String::new();
+    let (mut step, mut before, mut done) = (0, 0.0, 0.0);
+    for (c, w) in letters {
+        let middle = (done + w / 2.0) / wide * length;
+        done += w;
+        while step + 2 < points.len() && before + long(&points[step..]) < middle {
+            before += long(&points[step..]);
+            step += 1;
+        }
+        if c.is_whitespace() {
+            continue;
+        }
+        let ((ax, ay), (bx, by)) = (points[step], points[step + 1]);
+        let part = ((middle - before) / long(&points[step..]).max(1e-6)).clamp(0.0, 1.0);
+        let (px, py) = (ax + (bx - ax) * part, ay + (by - ay) * part);
+        let turn = x.turn() + (by - ay).atan2(bx - ax).to_degrees();
+        let (px, py) = (cx + px * cos - py * sin, cy + px * sin + py * cos);
+        let _ = write!(
+            s,
+            "<sp><spPr><xfrm rot=\"{}\"><off x=\"{}\" y=\"{}\"/><ext cx=\"{}\" cy=\"{}\"/></xfrm><prstGeom prst=\"rect\"/><noFill/><ln><noFill/></ln></spPr><txBody><bodyPr tIns=\"0\" rIns=\"0\" bIns=\"0\" lIns=\"0\" anchor=\"ctr\" anchorCtr=\"1\" wrap=\"none\"/>",
+            (turn.rem_euclid(360.0) * 60_000.0) as i64,
+            emu(px - w * size / 2.0),
+            emu(py - size / 2.0),
+            emu(w * size),
+            emu(size)
+        );
+        paragraph(&mut s, &Lines { align: "ctr", ..Lines::default() }, &[(run.clone(), c.to_string())], &run);
+        s.push_str("</txBody></sp>");
+    }
+    Some(s)
 }
 
 /// The text in a shape.
@@ -1087,6 +1152,36 @@ mod tests {
         // From the second colour at its start to the first.
         assert_eq!((6..30).step_by(4).map(|p| u32_at(t, p)).collect::<Vec<_>>(), [0x33, 0, 0x22, 0xC000, 0x11, 0x1_0000]);
         assert_eq!((asked, v[1].props.get(0x180), v[1].props.get(0x186)), (vec![(1, [5, 6])], Some(2), Some(9)));
+    }
+
+    #[test]
+    fn art_on_an_arch() {
+        let r = Reader { book: new_book(&contents()).unwrap(), quill: None, fonts: Fonts::new(), frames: HashMap::new(), dealt: HashMap::new() };
+        let word: Vec<u8> = "HI H\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let options = [&num2(&[0x23, 0xF00B])[..], &(12 + word.len() as u32).to_le_bytes(), &0xC0C0u16.to_le_bytes(), &(word.len() as u32).to_le_bytes(), &0xC3u16.to_le_bytes(), &(20u32 << 16).to_le_bytes(), &word].concat();
+        let mut x = escher::shape(&escher::Record { instance: 0, kind: 0xF004, body: &options });
+        // Turn and middle of each letter.
+        let letters = |x: &Shape| -> Option<Vec<[i64; 3]>> {
+            let s = arch(&r, x, [100.0, 100.0, 300.0, 200.0])?;
+            let number = |s: &str, k: &str| s.split_once(k).and_then(|s| s.1.split('"').next()?.parse::<i64>().ok()).unwrap();
+            Some(s.split("<sp>").skip(1).map(|s| [number(s, "rot=\"") / 60_000, (number(s, " x=\"") + number(s, "cx=\"") / 2) / 12_700, (number(s, " y=\"") + number(s, "cy=\"") / 2) / 12_700]).collect())
+        };
+        assert_eq!(letters(&x), None);
+        x.kind = 144;
+        let up = letters(&x).unwrap();
+        // The space takes room only; the first and the last mirror each other.
+        assert_eq!(up.len(), 3);
+        assert!(up[0][0] > 270 && up[2][0] < 90 && (up[0][0] + up[2][0] - 360).abs() <= 1, "{up:?}");
+        assert!((up[0][1] + up[2][1] - 400).abs() <= 1 && up.iter().all(|l| (100..150).contains(&l[2])), "{up:?}");
+        x.kind = 145;
+        let down = letters(&x).unwrap();
+        assert!(down[0][0] < 90 && down[2][0] > 270 && down.iter().all(|l| (150..=200).contains(&l[2])), "{down:?}");
+        // A curve from the lower left; and none at all.
+        x.kind = 144;
+        x.props.set(0x147, 120 << 16);
+        assert!(letters(&x).unwrap()[0][2] > 150);
+        x.props.set(0x147, 270 << 16);
+        assert_eq!(letters(&x), None);
     }
 
     #[test]
