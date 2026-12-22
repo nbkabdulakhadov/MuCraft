@@ -375,7 +375,8 @@ impl Document {
             return true;
         }
         let filters = self.collect_crypt_filters();
-        self.try_password_internal(&d, password.as_bytes(), filters)
+        let old = super::protect::legacy(password);
+        self.try_password_internal(&d, password.as_bytes(), filters.clone()) || old != password.as_bytes() && self.try_password_internal(&d, &old, filters)
     }
 
     fn collect_crypt_filters(&self) -> HashMap<Vec<u8>, CryptMethod> {

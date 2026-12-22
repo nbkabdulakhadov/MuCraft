@@ -418,6 +418,42 @@ fn files(e: &mut Edit, catalog: &mut Dict, g: &mut Guest) {
     super::files::store(e, catalog, all);
 }
 
+/// A new bookmark.
+pub struct Entry {
+    pub title: String,
+    /// The place that it leads to.
+    pub place: Object,
+    pub below: Vec<Entry>,
+}
+
+/// Makes these the bookmarks of the document.
+pub fn set_outline(e: &mut Edit, entries: Vec<Entry>) {
+    fn marks(e: &mut Edit, entries: Vec<Entry>) -> Vec<Mark> {
+        let made = |n: Entry| {
+            let mut dict = Dict::new();
+            dict.set(b"Title", super::acrobat::pdf_text(&n.title));
+            dict.set(b"Dest", n.place);
+            Mark { id: e.alloc(), dict, below: marks(e, n.below) }
+        };
+        entries.into_iter().map(made).collect()
+    }
+    let items = marks(e, entries);
+    let mut catalog = e.catalog();
+    if items.is_empty() {
+        catalog.remove(b"Outlines");
+    } else {
+        let r = e.alloc();
+        let mut o = Dict::new();
+        o.set(b"Type", Object::name(b"Outlines"));
+        o.set(b"Count", Object::Int(link(&items, r, &mut e.changes)));
+        ends(&mut o, &items);
+        e.set(r, Object::from(o));
+        catalog.set(b"Outlines", Object::Ref(r));
+    }
+    let root = e.root();
+    e.set(root, Object::from(catalog));
+}
+
 /// Bookmarks of another document as objects of this one.
 fn moved(e: &mut Edit, g: &mut Guest, marks: &mut [Mark]) {
     for m in marks {

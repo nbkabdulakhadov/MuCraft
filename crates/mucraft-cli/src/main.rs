@@ -28,7 +28,7 @@ fn usage() -> ! {
         "MuCraft {} — fast MIT-licensed PDF/XPS/EPUB/SVG/CBZ toolkit\n\n\
 usage:\n  mucraft info  FILE [-p PASSWORD]\n  mucraft show  [-b|-e] FILE [trailer|xref|pages|outline|grep|NUMBER|PATH]...   (objects; -b: only the data of streams, -e: as it is in the file)\n  mucraft pages FILE                 (boxes and rotation of the pages)\n  mucraft run   SCRIPT.js [ARGS]     (JavaScript that opens, draws, changes and saves documents)\n  mucraft draw  [-r DPI] [-o OUT] [-F FORMAT] [-w WIDTH] [-h HEIGHT] [-R DEGREES] [-c gray|mono] [-I] [-z LEVEL] [-q QUALITY]\n                [--progressive] [--lossless] [-A] [-a] [--[no-]overprint] [-T THREADS] [-p PASSWORD] FILE [PAGES]\n                (FORMAT: png, jpg, webp, ppm, pgm, pbm, pam, cbz; svg, pdf, trace; txt, html, xhtml, stext, stext.json)\n  \
 mucraft convert [-o OUT.pdf] [-T THREADS] [-p PASSWORD] FILE [PAGES]   (a document of any kind as a PDF file)\n  mucraft text  [-p PASSWORD] FILE [PAGES]\n  mucraft extract [-o DIR] FILE [PAGES]   (images and fonts)\n  mucraft overlay -o OUT.pdf [-u] [-z] FILE STAMP.pdf [PAGES]   (STAMP over the pages; -u: under them)\n  mucraft bench [-r DPI] [-n ROUNDS] [-T THREADS] FILE [PAGES]\n  \
-mucraft clean [-s] [-O] [-d] [-z] [-L] [-p PASSWORD] IN OUT [PAGES]   (rewrite: -s the smallest file, -O small and quick, -d decompress, -z compress,\n                -L linearize; drops encryption)\n  \
+mucraft clean [-s] [-O] [-d] [-z] [-L] [-p PASSWORD] [-E PASSWORD] IN OUT [PAGES]   (rewrite: -s the smallest file, -O small and quick, -d decompress, -z compress,\n                -L linearize; drops encryption, -E encrypts with a new password)\n  \
 mucraft merge [-z] [-O] [-L] -o OUT IN1 [PAGES] IN2 [PAGES] ...\n  mucraft poster [-x 2] [-y 2] [-m OVERLAP] IN OUT [PAGES]   (pages cut into pieces)\n  mucraft form  FILE                 (list form fields)\n  \
 mucraft fill  [-g [-z]] [-p PASSWORD] IN OUT NAME=VALUE ...  (incremental update; -g rewrites the file)\n  mucraft verify [-t CA.pem]... [-T] [-o] FILE   (signatures, time stamps, trust, revocation; -T: no system CAs, -o: online revocation)\n  \
 mucraft sign  -c CERT.p12|CERT.pem [-k KEY.pem] [-P PASS] [-f FIELD | -g PAGE:x0,y0,x1,y1]\n                [-r REASON] [-l LOCATION] [-C CONTACT] [-H sha256|sha384|sha512] [--pss]\n                [--tsa URL] [--certify 1|2|3] [--ltv] IN OUT\n  mucraft timestamp --tsa URL [--ltv] IN OUT   (document time stamp)\n  mucraft ltv   IN OUT               (add certificates and OCSP/CRL data for all signatures)\n  mucraft js    [-r [-o OUT [-g]]] FILE (list JavaScript; -r runs document scripts, -o saves their changes)\n  \
@@ -417,6 +417,21 @@ fn write_opts(argv: &[String]) -> mucraft::pdf::writer::WriteOptions {
 }
 
 fn cmd_clean(argv: &[String]) {
+    let mut argv = argv.to_vec();
+    let word = argv.iter().position(|x| x == "-E").map(|i| {
+        argv.remove(i);
+        if i < argv.len() { argv.remove(i) } else { usage() }
+    });
+    let argv = &argv[..];
+    let write = |out: &str, made: mucraft::Result<mucraft::pdf::copy::Output>| {
+        use mucraft::pdf::{copy::Output, protect};
+        let Some(w) = &word else { return write_parts(out, made) };
+        if argv.iter().any(|x| x == "-L") {
+            eprintln!("error: -E and -L do not go together");
+            exit(1)
+        }
+        write_parts(out, made.and_then(|m| protect::Seal::new(w, None, Default::default(), protect::ALL).close(m.into_vec())).map(Output::from_vec))
+    };
     let a = parse_args(&argv.iter().filter(|x| !matches!(x.as_str(), "-d" | "-z" | "-O" | "-L" | "-s")).cloned().collect::<Vec<_>>());
     let Some(out) = a.pages.clone() else { usage() };
     let rest: Vec<&String> = argv.iter().filter(|x| !x.starts_with('-')).collect();
@@ -426,9 +441,9 @@ fn cmd_clean(argv: &[String]) {
     let has = |o: &str| argv.iter().any(|x| x == o);
     if has("-s") || has("-O") && !has("-d") && !has("-L") {
         let effort = if has("-s") { mucraft::pdf::shrink::Effort::Best } else { mucraft::pdf::shrink::Effort::Quick };
-        return write_parts(&out, mucraft::pdf::shrink::pages(&doc, pages.as_deref(), effort));
+        return write(&out, mucraft::pdf::shrink::pages(&doc, pages.as_deref(), effort));
     }
-    write_parts(&out, mucraft::pdf::writer::clean_parts(&doc, pages.as_deref(), write_opts(argv)));
+    write(&out, mucraft::pdf::writer::clean_parts(&doc, pages.as_deref(), write_opts(argv)));
 }
 
 /// Objects, tables and bookmarks of a file as text, and its streams.

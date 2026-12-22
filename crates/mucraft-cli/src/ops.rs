@@ -2,7 +2,7 @@
 //! out.pdf 3,1`, `mucraft pipe -s '[{"op": "merge"}, …]' -o out.pdf a.pdf b.pdf`.
 
 use mucraft::formats::zip::ZipWriter;
-use mucraft::ops::{self, File, Kind, Op, Run, Stage};
+use mucraft::ops::{self, Effect, File, Kind, Op, Run, Stage};
 use mucraft::util::json::Json;
 use std::path::Path;
 use std::process::exit;
@@ -155,16 +155,22 @@ pub fn command(name: &str, argv: &[String]) -> bool {
             }
         }
     }
-    // Encrypted files are opened first.
+    // Files that are written anew are decrypted first; the others stay
+    // encrypted.
     let locked = files.iter().any(|f| f.data.windows(8).any(|w| w == b"/Encrypt"));
-    if (word.is_some() || locked) && !matches!(list[0].op.as_str(), "decrypt") && list.iter().all(|s| !matches!(s.op.as_str(), "sign" | "timestamp")) && ops::find("decrypt").is_some() {
+    let rewrites = list.iter().any(|s| ops::find(&s.op).is_some_and(|o| o.effect == Effect::Rewrites));
+    let word = word.unwrap_or_default();
+    if locked && rewrites && list[0].op != "decrypt" {
         let mut d = Stage::new("decrypt");
-        if let Some(w) = word {
-            d.options.set("password", Json::from(w));
+        d.options.set("password", Json::from(word.as_str()));
+        if let Some(v) = list.iter().find_map(|s| s.options.get("dropSignatures").cloned()) {
+            d.options.set("dropSignatures", v);
         }
         list.insert(0, d);
+    } else if !word.is_empty() && list[0].op == "decrypt" && list[0].options.get("password").is_none() {
+        list[0].options.set("password", Json::from(word.as_str()));
     }
-    match ops::run(&list, &files) {
+    match ops::run_with(&list, &files, &word) {
         Ok(made) => write(&out, &made),
         Err(e) => die(e),
     }

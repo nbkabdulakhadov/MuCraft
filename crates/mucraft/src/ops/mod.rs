@@ -4,6 +4,7 @@
 //! An [`Op`] says which options it takes; a [`Stage`] is one with its
 //! options. [`run`] takes files through a list of stages.
 
+mod about;
 mod pages;
 pub mod select;
 mod stamps;
@@ -103,7 +104,7 @@ const fn need(name: &'static str, kind: Kind, help: &'static str) -> Opt {
 const DROP: Opt = opt("dropSignatures", Kind::Flag, "take the signatures of a signed file away; how they look stays on the page");
 
 /// All operations.
-pub const OPS: &[&[Op]] = &[pages::OPS, stamps::OPS];
+pub const OPS: &[&[Op]] = &[pages::OPS, stamps::OPS, about::OPS];
 
 pub fn find(name: &str) -> Option<&'static Op> {
     OPS.iter().flat_map(|o| o.iter()).find(|o| o.name == name)
@@ -201,6 +202,8 @@ pub struct Task<'a> {
     options: &'a Json,
     /// All files there are.
     files: &'a [File],
+    /// What opens files that are encrypted.
+    word: &'a str,
 }
 
 impl Task<'_> {
@@ -232,7 +235,7 @@ impl Task<'_> {
 
     /// Another PDF file.
     fn other(&self, name: &str) -> Res<Document> {
-        open(self.asset(name)?)
+        open(self.asset(name)?, self.word)
     }
 
     fn same(&self, data: Vec<u8>) -> Vec<File> {
@@ -308,13 +311,15 @@ fn rewrite(e: Edit) -> Res<Vec<u8>> {
     e.rewrite(WriteOptions::default()).map(|o| o.into_vec()).map_err(|e| e.to_string())
 }
 
-fn open(f: &File) -> Res<Document> {
+fn open(f: &File, word: &str) -> Res<Document> {
     let doc = Document::from_shared(f.data.clone()).map_err(|e| format!("{}: {e}", f.name))?;
-    if doc.needs_password() && !doc.authenticate("") {
+    if doc.needs_password() && !doc.authenticate("") && !doc.authenticate(word) {
         return Err(format!("{} is encrypted: a decrypt stage with its password has to come first", f.name));
     }
     Ok(doc)
 }
+
+const SIGNED: &str = "the file is signed, and writing it anew breaks signatures: dropSignatures takes them away";
 
 /// Whether the stages may follow each other like this.
 pub fn check(stages: &[Stage]) -> Res<()> {
@@ -355,7 +360,14 @@ pub fn check(stages: &[Stage]) -> Res<()> {
 /// options are not among those that go through. What comes out is the files,
 /// and what the last stage made of them if it only reads.
 pub fn run(stages: &[Stage], files: &[File]) -> Res<Vec<File>> {
+    run_with(stages, files, "")
+}
+
+/// The same with a password for files that are encrypted: they stay so when
+/// something is added to them.
+pub fn run_with(stages: &[Stage], files: &[File], password: &str) -> Res<Vec<File>> {
     check(stages)?;
+    let mut word = password.to_string();
     let mut used: Vec<&str> = Vec::new();
     for s in stages {
         for o in find(&s.op).map_or(&[][..], |o| o.opts).iter().filter(|o| o.kind == Kind::File) {
@@ -377,7 +389,7 @@ pub fn run(stages: &[Stage], files: &[File]) -> Res<Vec<File>> {
             if op.effect != Effect::Rewrites || s.op == "decrypt" {
                 return Ok(f.clone());
             }
-            let doc = open(f)?;
+            let doc = open(f, &word)?;
             if doc.is_encrypted() && !opened {
                 return Err("the file is encrypted, which writing it anew would end: a decrypt or an encrypt stage is needed".into());
             }
@@ -385,7 +397,7 @@ pub fn run(stages: &[Stage], files: &[File]) -> Res<Vec<File>> {
                 return Ok(f.clone());
             }
             if s.options.get("dropSignatures") != Some(&Json::Bool(true)) {
-                return Err("the file is signed, and writing it anew breaks signatures: dropSignatures takes them away".into());
+                return Err(SIGNED.into());
             }
             let mut e = Edit::new(&doc);
             flatten::unsign(&mut e);
@@ -396,8 +408,8 @@ pub fn run(stages: &[Stage], files: &[File]) -> Res<Vec<File>> {
         let tasks: Vec<Task> = ready
             .iter()
             .map(|f| {
-                let doc = if s.op == "decrypt" { Document::from_shared(f.data.clone()).map_err(|e| e.to_string()) } else { open(f) };
-                Ok(Task { file: f, doc: doc.map_err(|e| failed(f, e))?, options: &s.options, files })
+                let doc = if s.op == "decrypt" { Document::from_shared(f.data.clone()).map_err(|e| e.to_string()) } else { open(f, &word) };
+                Ok(Task { file: f, doc: doc.map_err(|e| failed(f, e))?, options: &s.options, files, word: &word })
             })
             .collect::<Res<_>>()?;
         let mut out = match &op.run {
@@ -410,6 +422,9 @@ pub fn run(stages: &[Stage], files: &[File]) -> Res<Vec<File>> {
                 out
             }
         };
+        if s.op == "encrypt" {
+            word = ["ownerPassword", "userPassword"].iter().find_map(|n| s.options.get(n)?.as_str()).unwrap_or("").to_string();
+        }
         if op.effect == Effect::Reads && i > 0 {
             now.append(&mut out);
         } else {

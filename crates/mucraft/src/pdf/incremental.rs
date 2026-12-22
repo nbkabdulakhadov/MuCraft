@@ -245,7 +245,7 @@ impl<'a> IncrementalWriter<'a> {
     }
 }
 
-fn encrypt(method: CryptMethod, file_key: &[u8], r: ObjRef, data: &[u8]) -> Vec<u8> {
+pub(super) fn encrypt(method: CryptMethod, file_key: &[u8], r: ObjRef, data: &[u8]) -> Vec<u8> {
     if method == CryptMethod::None {
         return data.to_vec();
     }
@@ -254,7 +254,7 @@ fn encrypt(method: CryptMethod, file_key: &[u8], r: ObjRef, data: &[u8]) -> Vec<
     security::encrypt_data(method, &key, iv, data)
 }
 
-fn encrypt_strings(o: &Object, c: &WriteCrypt, r: ObjRef, depth: u32) -> Object {
+pub(super) fn encrypt_strings(o: &Object, c: &WriteCrypt, r: ObjRef, depth: u32) -> Object {
     if c.string_method == CryptMethod::None || depth > 64 {
         return o.clone();
     }

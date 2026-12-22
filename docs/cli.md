@@ -38,7 +38,14 @@ mucraft stamp-text --text DRAFT --font-size 60 --rotation 45 --opacity 0.2 --til
 mucraft stamp-image --image logo.png --width 90 --position top-right --x -20 --y -20 in.pdf out.pdf
 mucraft stamp-pdf --source seal.pdf --scale 0.3 --x 400 --y 60 in.pdf out.pdf last
 mucraft compose --columns 2 --rows 2 --gap 10 -o sheets.pdf in.pdf   # four pages on each sheet; --paper-size A4
+mucraft set-metadata --title "Report" --author "Finance" in.pdf out.pdf      # what is not given stays; clear-metadata takes all away
+mucraft set-bookmarks --bookmarks '[{"title":"One","pageNumber":1,"children":[{"title":"Two","pageNumber":2}]}]' in.pdf out.pdf
+mucraft attach --file data.xml --relationship Data in.pdf out.pdf      # detach --name data.xml takes it out
+mucraft extract-attachments in.pdf files/    # all of them, or --name data.xml
+mucraft encrypt --user-password open --owner-password all --permissions '{"print":false}' in.pdf out.pdf   # AES-256
+mucraft decrypt --password open in.pdf out.pdf
 mucraft pipe -s '[{"op":"merge"},{"op":"select","pages":"1-3"}]' -o out.pdf a.pdf b.pdf   # several operations in turn
+mucraft clean -E secret in.pdf out.pdf         # encrypted with a password (AES-256); also with -s, -O, -z
 mucraft merge -o all.pdf a.pdf b.pdf 2-5 c.pdf N
 mucraft overlay -o out.pdf in.pdf stamp.pdf # a watermark or letterhead over all pages (-u: under them)
 mucraft extract -o dir in.pdf 1-5           # images and fonts, as they are in the file

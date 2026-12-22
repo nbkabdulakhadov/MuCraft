@@ -17,6 +17,7 @@ pub mod overlay;
 pub mod page;
 pub mod pages;
 pub mod parser;
+pub mod protect;
 pub mod redact;
 pub mod show;
 pub mod shrink;
