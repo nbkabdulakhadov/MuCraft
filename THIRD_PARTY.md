@@ -69,6 +69,13 @@ descriptions in [iWorkFileFormat](https://github.com/obriensp/iWorkFileFormat)
 blocks of text in these files are found was learnt from the documentation of
 [Apache POI](https://poi.apache.org/components/hpbf/) (Apache-2.0).
 
+## Pocket Excel
+
+The records of Pocket Excel workbooks
+(`crates/mucraft/src/formats/office/pocketexcel.rs`) follow the xmerge
+converter of [Apache OpenOffice](https://github.com/apache/openoffice/tree/trunk/main/xmerge)
+(Apache-2.0).
+
 ## Office preset shapes, PowerPoint 95
 
 `crates/mucraft/src/formats/office/ppt95.rs` follows the notes on the records

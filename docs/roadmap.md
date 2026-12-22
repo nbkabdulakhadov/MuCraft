@@ -160,7 +160,8 @@ Tayyor: Chart.js, D3 va bitta React SPA namunasi Chromium natijasiga mos chiqadi
 
 - ☑ Lotus Word Pro `.lwp` (33 namuna: 20 tasi ochiladi, 13 tasi Word Pro fayli emas; tuzilishi faqat namunalardan aniqlangan)
 - ☑ ClarisWorks `.cwk` (4 namuna: 2 ta jadval, 2 ta baza, 5- va 6-versiya; matn va chizma hujjatlarining namunasi yo'q, ular aniq xato beradi)
-- ☐ MacWrite `.mw/.mcw`, Pocket Excel `.pxl` — namuna topilmagan
+- ☑ Pocket Excel `.pxl` (namunalar OpenOffice'ning ochiq xmerge konvertori bilan yasalgan)
+- ☐ MacWrite `.mw/.mcw` — namuna topilmagan
 - ☐ StarOffice `.vor/.sgl/.smf` tekshirilmagan; UOF 2
 - ◐ CorelDRAW: pattern va texture fill, 6–10 versiyalar; Publisher: rasm atrofida matn, WordArt, 97–2000
 - ◐ iWork: izohlar, jadval kategoriyalari; Office'dagi murakkab yozuvlar uchun shaper

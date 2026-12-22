@@ -31,6 +31,7 @@ mod metafile;
 mod numfmt;
 pub(crate) mod odf;
 mod package;
+mod pocketexcel;
 pub mod plain;
 mod ppt;
 mod ppt95;
@@ -153,6 +154,9 @@ pub fn open_old(d: &[u8], ext: &str, flow: &Flow) -> Option<Result<Box<dyn Paged
             None => c.stream("MN0").and_then(|s| tabular::read(&s, "")),
         };
         return p.map(|(kind, p)| xlsx::open(p, "xl/workbook.xml", kind, flow));
+    }
+    if pocketexcel::is_pxl(d) {
+        return Some(pocketexcel::read(d).and_then(|p| xlsx::open(p, "xl/workbook.xml", "PXL", flow)));
     }
     if claris::is_claris(d) {
         return Some(claris::read(d).and_then(|p| xlsx::open(p, "xl/workbook.xml", "CWK", flow)));
