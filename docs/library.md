@@ -79,6 +79,10 @@ doc.Save("draft.pdf");
 
 `tools/bindtest.sh` tries all three: each opens, draws, merges, signs and converts documents.
 
+## Releases
+
+`tools/release.sh PLATFORM` makes in `dist/` an archive with the program, the shared library and `mucraft.h`, and the wheel; `tools/release.sh nuget` makes the NuGet package with the libraries of all platforms that are there. The workflow *Release*, which is started by hand, does this for Linux (glibc 2.28 and later, and musl), Windows and macOS, on x64 and arm64, and runs the smoke tests on each. It publishes nothing.
+
 ## Source layout
 
 ```
@@ -105,5 +109,5 @@ crates/mucraft/src/
 crates/mucraft-cli/   the `mucraft` tool
 crates/mucraft-capi/  the library for C: `include/mucraft.h` and its functions
 bindings/ what uses that library: c (a test), python, csharp
-tools/    mkpdf.py (feature test PDFs), corpus.py (gets the test files), pixeldiff.py (pages against MuPDF and PDFium), fuzz.py, bench.py (speed against mutool), bindtest.sh (the bindings)
+tools/    mkpdf.py (feature test PDFs), corpus.py (gets the test files), pixeldiff.py (pages against MuPDF and PDFium), fuzz.py, bench.py (speed against mutool), bindtest.sh (the bindings), release.sh (what is released)
 ```

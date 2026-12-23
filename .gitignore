@@ -4,6 +4,7 @@
 # Local scratch crates, test fixtures and outputs
 /scratch/
 /out/
+/dist/
 /tests/corpus/
 /tests/gen/
 /.vs/

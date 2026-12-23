@@ -38,6 +38,10 @@ foreach (var part in Pdf.Run(new Operation("split") { ["every"] = 1 }, "a.pdf"))
 
 Failures are `MuCraftException` with a kind in `Error`; cancelled work throws `OperationCanceledException`, a page that is not there `ArgumentOutOfRangeException`.
 
+## Fonts
+
+Text of documents that bring no fonts is drawn with those of the system. Small containers have none: install some there, such as `fonts-liberation` (Debian, Ubuntu) or `font-liberation` (Alpine).
+
 ## Building
 
 ```sh

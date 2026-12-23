@@ -23,6 +23,7 @@
     <PackageProjectUrl>https://github.com/nbkabdulakhadov/MuCraft</PackageProjectUrl>
     <RepositoryUrl>https://github.com/nbkabdulakhadov/MuCraft</RepositoryUrl>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <Natives Condition="'$(Natives)' == ''">../runtimes</Natives>
     <PackageTags>pdf;docx;xlsx;pptx;html;convert;render;sign;merge;text</PackageTags>
   </PropertyGroup>
 
@@ -30,7 +31,7 @@
     <None Include="../README.md" Pack="true" PackagePath="/" />
     <None Include="../../../THIRD_PARTY.md" Pack="true" PackagePath="/" />
     <!-- The libraries of all systems, as RID/native/FILE. -->
-    <None Include="../runtimes/**" Pack="true" PackagePath="runtimes" />
+    <None Include="$(Natives)/**" Pack="true" PackagePath="runtimes" />
   </ItemGroup>
 
 </Project>

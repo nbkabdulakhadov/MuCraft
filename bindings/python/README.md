@@ -54,6 +54,10 @@ doc.convert_to_pdf(progress=lambda done, total: print(done, "of", total))
 
 All are `mucraft.Error`: `PasswordError`, `FileDataError` (too damaged), `UnsupportedError`, `PageError` (also an `IndexError`), `ArgumentError` (also a `ValueError`), `Cancelled`.
 
+## Fonts
+
+Text of documents that bring no fonts is drawn with those of the system. Small containers have none: install some there, such as `fonts-liberation` (Debian, Ubuntu) or `font-liberation` (Alpine).
+
 ## Building
 
 ```sh

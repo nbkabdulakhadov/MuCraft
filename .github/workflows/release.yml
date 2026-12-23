@@ -1,0 +1,140 @@
+name: Release
+
+# Makes and tries what a release has: archives, wheels and the NuGet package,
+# as one artifact. Nothing is published. Started by hand only, for minutes are
+# limited, and those on Windows and macOS count several times.
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: One platform only, such as linux-x64 (all when empty)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  RUSTUP: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal && . ~/.cargo/env
+
+jobs:
+  platforms:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - id: pick
+        env:
+          ONLY: ${{ inputs.only }}
+          ALL: |
+            [
+              {"rid": "linux-x64", "os": "ubuntu-24.04", "image": "quay.io/pypa/manylinux_2_28_x86_64"},
+              {"rid": "linux-arm64", "os": "ubuntu-24.04-arm", "image": "quay.io/pypa/manylinux_2_28_aarch64"},
+              {"rid": "linux-musl-x64", "os": "ubuntu-24.04", "image": "rust:1-alpine"},
+              {"rid": "linux-musl-arm64", "os": "ubuntu-24.04-arm", "image": "rust:1-alpine"},
+              {"rid": "win-x64", "os": "windows-2025"},
+              {"rid": "win-arm64", "os": "windows-11-arm"},
+              {"rid": "osx", "os": "macos-15"}
+            ]
+        run: |
+          matrix=$(jq -c --arg only "$ONLY" 'map(select($only == "" or .rid == $only))' <<<"$ALL")
+          [ "$matrix" != "[]" ] || { echo "there is no platform $ONLY"; exit 1; }
+          echo "matrix=$matrix" >>"$GITHUB_OUTPUT"
+
+  build:
+    needs: platforms
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.platforms.outputs.matrix) }}
+    name: ${{ matrix.rid }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # An old glibc, so that the library works with that and all newer ones.
+      - if: startsWith(matrix.rid, 'linux') && !contains(matrix.rid, 'musl')
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src ${{ matrix.image }} sh -ec '
+            ${{ env.RUSTUP }}
+            export PATH=/opt/python/cp312-cp312/bin:$PATH
+            tools/release.sh ${{ matrix.rid }}'
+          sudo apt-get install -y -q fonts-liberation
+          MUCRAFT_LIB=$PWD/dist/runtimes/${{ matrix.rid }}/native/libmucraft.so tools/bindtest.sh c csharp
+          PACKAGES=$PWD/dist tools/bindtest.sh python
+
+      - if: contains(matrix.rid, 'musl')
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src ${{ matrix.image }} sh -ec '
+            apk add -q gcc musl-dev python3
+            tools/release.sh ${{ matrix.rid }}'
+          docker run --rm -v "$PWD:/src" -w /src alpine sh -ec '
+            apk add -q gcc g++ musl-dev python3 openssl dotnet10-sdk font-liberation
+            MUCRAFT_LIB=$PWD/dist/runtimes/${{ matrix.rid }}/native/libmucraft.so tools/bindtest.sh c csharp
+            PACKAGES=$PWD/dist tools/bindtest.sh python'
+
+      - if: matrix.rid == 'osx'
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          tools/release.sh osx
+          MUCRAFT_LIB=$PWD/dist/runtimes/osx/native/libmucraft.dylib tools/bindtest.sh c csharp
+          PACKAGES=$PWD/dist tools/bindtest.sh python
+
+      - if: startsWith(matrix.rid, 'win')
+        env:
+          PYTHON: python
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          tools/release.sh ${{ matrix.rid }}
+          MUCRAFT_LIB=$(cygpath -m "$PWD")/dist/runtimes/${{ matrix.rid }}/native/mucraft.dll tools/bindtest.sh csharp
+          PACKAGES=$(cygpath -m "$PWD")/dist tools/bindtest.sh python
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.rid }}
+          path: dist
+          retention-days: 7
+
+  # The macOS library has code for both kinds of processors; the other one.
+  intel:
+    if: inputs.only == '' || inputs.only == 'osx'
+    needs: build
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: osx
+          path: dist
+      - run: |
+          MUCRAFT_LIB=$PWD/dist/runtimes/osx/native/libmucraft.dylib tools/bindtest.sh c csharp
+          PACKAGES=$PWD/dist tools/bindtest.sh python
+
+  package:
+    if: inputs.only == ''
+    needs: [build, intel]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: |
+          sudo apt-get install -y -q fonts-liberation
+          tools/release.sh nuget
+          PACKAGES=$PWD/dist tools/bindtest.sh csharp
+          rm -r dist/runtimes
+          cd dist && sha256sum * >SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist
