@@ -57,6 +57,11 @@ Nothing has been released yet: all of this will be version 0.1.0. Details of eac
 - A Python package with the names of PyMuPDF, made of that library and `ctypes`.
 - A NuGet package for .NET 8 and later, with spans over the memory of the library.
 
+**Packages**
+
+- `tools/release.sh` and a workflow started by hand make archives, wheels and the NuGet package for Linux (glibc 2.28 and later, and musl), Windows and macOS.
+- A Docker image with the server: one static file, fonts and certificates, `FROM scratch`.
+
 ### Not included
 
 - PDF/A, PDF/UA and tagged output, OCR, PDF to Word, Excel or PowerPoint.

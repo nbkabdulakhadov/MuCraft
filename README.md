@@ -35,7 +35,19 @@ let doc = mucraft::Document::open("file.pdf")?;
 let text = mucraft::text::extract_text(&doc.page(0)?);
 ```
 
-More about the library and the source tree: [docs/library.md](docs/library.md)
+```python
+import mucraft                                  # bindings/python; names as in PyMuPDF
+mucraft.open("letter.docx").save("letter.pdf")
+```
+
+```csharp
+using var doc = MuCraft.Document.Open("letter.docx");   // bindings/csharp, .NET 8 and later
+doc.Save("letter.pdf");
+```
+
+The server as a container: `docker build -t mucraft . && docker run --rm -p 3000:3000 mucraft`
+
+More about the library, also for C, and the source tree: [docs/library.md](docs/library.md)
 
 ## Speed
 

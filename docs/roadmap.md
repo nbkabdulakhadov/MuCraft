@@ -180,8 +180,8 @@ Qaror (2026-12-16): hozircha faqat C# va Python. Tashqi crate ishlatilmaydi — 
 - ☑ C#: `LibraryImport`, NuGet paketi (hali hech qayerga chiqarilmagan)
 - ☑ Python: `ctypes`, PyPI wheel; API PyMuPDF'nikiga yaqin (hali hech qayerga chiqarilmagan)
 - ☑ Umumiy smoke test: ochish, render, merge, sign, convert (`tools/bindtest.sh`: C, Python, C#; paketlar o'rnatilgan holda ham)
-- ☐ Release workflow: Linux (glibc, musl), Windows, macOS
-- ☐ Docker: `FROM scratch`, statik binary, shriftlar (HTTP server uchun)
+- ☑ Release workflow: Linux (glibc, musl), Windows, macOS (`tools/release.sh`, `release.yml`; Linux x64 shu kompyuterda konteynerlarda sinalgan, Windows, macOS va arm64 hali yurgizilmagan — Actions daqiqalari cheklangan)
+- ☑ Docker: `FROM scratch`, statik binary, shriftlar (HTTP server uchun; 52 MB, shu kompyuterda sinalgan)
 - Keyinga qoldirildi: boshqa tillar, WASM, viewer
 
 ### 9. Qabul sinovi
@@ -198,10 +198,10 @@ Ishni to'xtatadigan bosqich qavsda.
 1. ~~Binding dependency'lari~~ — hal qilindi: faqat C# va Python, tashqi crate'siz, viewer yo'q.
 2. ~~OCR modeli~~ — yopildi: OCR rejadan chiqdi.
 3. **Ruxsatli litsenziyadagi kod.** Topshiriq «faqat ochiq spetsifikatsiyalar» deydi. Hozir MIT/BSD/Apache manbalar ham THIRD_PARTY.md'da ko'rsatilib ishlatilgan. Shu tartib qoladimi?
-4. **Shriftlar (8).** Docker'ga qaysi to'plam kirsin: faqat lotin/kirill (Liberation, Carlito, Caladea, DejaVu) yoki CJK ham? CJK image'ni ancha kattalashtiradi.
+4. **Shriftlar (8).** Docker'ga qaysi to'plam kirsin: faqat lotin/kirill (Liberation, Carlito, Caladea, DejaVu) yoki CJK ham? CJK image'ni ancha kattalashtiradi. Hozircha faqat lotin/kirill; qolgani `--build-arg FONTS=…` bilan qo'shiladi.
 5. **Compress mezoni (2, 9).** iLovePDF bilan solishtirish uchun fayllarni ularning saytiga yuklash kerak. Faqat ochiq test fayllar ishlatiladimi va buni kim qiladi?
 6. ~~Servis qatlami~~ — yopildi: Summarizer va Translate rejadan chiqdi.
-7. **Akkauntlar (8).** NuGet va PyPI'da paket nomi va publish huquqi sizda bo'ladi.
+7. **Akkauntlar (8).** NuGet va PyPI'da paket nomi va publish huquqi sizda bo'ladi. Hozircha nomlar `MuCraft` va `mucraft`; hech narsa chiqarilmagan.
 
 ## 5. Xavflar
 
@@ -213,4 +213,4 @@ Ishni to'xtatadigan bosqich qavsda.
 
 ## 6. Keyingi qadam
 
-2026-12-23 holatiga 0–7-bosqichlar tugadi. Navbatda 8-bosqich: C ABI, C# va Python kutubxonasi, release. Undan oldin 4-bo'limdagi 4- va 7-savollarga javob kerak.
+2026-12-23 holatiga 0–8-bosqichlar tugadi. Sizdan kutiladi: *Release* workflow'ini bir marta yurgizish (Windows, macOS va arm64 hali sinalmagan) va paketlarni chiqarish (4-bo'lim, 7-savol). Navbatda 9-bosqich: qabul sinovi.

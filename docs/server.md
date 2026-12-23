@@ -17,6 +17,19 @@ curl http://localhost:3000/forms/pdf/stamp-text -F files=@a.pdf -F text=DRAFT -F
 curl http://localhost:3000/forms/pdf/info -F files=@a.pdf
 ```
 
+## Docker
+
+The image has the program as one static file, fonts and the certificates of public authorities, and nothing else: no shell, no system.
+
+```sh
+docker build -t mucraft .
+docker run --rm -p 3000:3000 mucraft                                          # the server
+docker run --rm -p 3000:3000 -e API_TIMEOUT=2m mucraft                        # with a setting
+docker run --rm -v "$PWD:/work" -u "$(id -u)" mucraft convert -o a.pdf a.docx # any other command
+```
+
+Its fonts are Liberation, Carlito, Caladea and DejaVu, which have the widths of Arial, Times New Roman, Courier New, Calibri and Cambria, for Latin, Greek and Cyrillic. More packages of Debian can be named: `docker build --build-arg FONTS="fonts-noto-cjk fonts-noto-core" -t mucraft .`; or mount a folder with fonts at `/usr/share/fonts/more`.
+
 ## Routes
 
 | Route | Answer |
