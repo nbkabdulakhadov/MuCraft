@@ -1,0 +1,12 @@
+[build-system]
+requires = []
+build-backend = "backend"
+backend-path = ["."]
+
+[project]
+name = "mucraft"
+description = "Reads, draws, converts, changes and signs PDF, Office and many other documents"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+dynamic = ["version"]

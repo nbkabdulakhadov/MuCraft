@@ -118,8 +118,9 @@ MuStatus mucraft_doc_json(const MuDoc *doc, const char *what, MuBuf *json);
 
 /* The text of pages, read on all cores. `pages` is NULL for all, or "1-3,7",
  * "2-", "odd", "last"; `format` is "text" (with a form feed between pages),
- * "markdown", "html", "xhtml", "xml" (every character with its place) or
- * "json" (lines and spans). */
+ * "markdown", "html", "xhtml", "xml" (every character with its place),
+ * "json" (lines and spans) or "words" (JSON, too: each word of a page as
+ * [x0, y0, x1, y1, "word", block, line, word]). */
 MuStatus mucraft_doc_text(const MuDoc *doc, const char *pages, const char *format, MuBuf *text);
 
 /* The document, or some of its pages, as a PDF file. `progress` may be NULL. */
@@ -194,10 +195,16 @@ typedef struct MuFile {
 /* Files that came out. */
 typedef struct MuFiles MuFiles;
 
+/* All operations with their options:
+ *   [{"name", "help", "options": [{"name", "type", "required", "help"}, …]}, …]
+ * where "type" is text, number, integer, length, flag, pages, file, list or
+ * object. */
+MuStatus mucraft_operations(MuBuf *json);
+
 /* Takes files through operations. `stages` is one JSON object or a list:
  *   [{"op": "merge"}, {"op": "stamp-text", "text": "DRAFT"}]
  *   {"op": "sign", "certificate": "me.p12", "certificatePassword": "…"}
- * `mucraft --help` lists the operations, `mucraft OP --help` their options.
+ * mucraft_operations() lists the operations and their options.
  * Files that options name are among `files`; all others go through the
  * operations, those that are not PDF as PDF. `password` is NULL or what opens
  * encrypted files. */

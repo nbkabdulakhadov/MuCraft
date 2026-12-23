@@ -8,7 +8,7 @@ use crate::pdf::{facts, files, forms};
 use crate::font::encodings::decode_pdf_text_string;
 use std::collections::{HashMap, HashSet};
 
-fn object(v: Vec<(&str, Json)>) -> Json {
+pub(super) fn object(v: Vec<(&str, Json)>) -> Json {
     Json::Obj(v.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
 

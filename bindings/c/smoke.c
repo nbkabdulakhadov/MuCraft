@@ -86,6 +86,9 @@ int main(int argc, char **argv) {
     OK(mucraft_page_text(page, "text", &buf));
     CHECK(has(&buf, "Hello from MuCraft."));
     mucraft_buf_free(&buf);
+    OK(mucraft_page_text(page, "words", &buf));
+    CHECK(has(&buf, "\"MuCraft.\","));
+    mucraft_buf_free(&buf);
     OK(mucraft_page_search(page, "hello", 1, &buf));
     CHECK(has(&buf, "[[["));
     mucraft_buf_free(&buf);
@@ -93,6 +96,9 @@ int main(int argc, char **argv) {
     mucraft_page_free(page);
 
     /* Merge. */
+    OK(mucraft_operations(&buf));
+    CHECK(has(&buf, "{\"name\":\"merge\","));
+    mucraft_buf_free(&buf);
     in[0].name = "a.pdf"; in[0].data = pdf.data; in[0].len = pdf.len;
     in[1].name = "b.md"; in[1].data = (const uint8_t *)note; in[1].len = sizeof note - 1;
     OK(mucraft_run("{\"op\": \"merge\"}", in, 2, NULL, NULL, NULL, &made));

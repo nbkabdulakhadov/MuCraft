@@ -60,6 +60,10 @@ impl Span {
     pub fn text(&self) -> String {
         self.letters.iter().map(|l| l.text.as_str()).collect()
     }
+
+    pub fn bbox(&self) -> Rect {
+        Rect::around(self.letters.iter().flat_map(|l| l.quad))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -204,10 +208,10 @@ impl Reader {
             let at = |(x, y): (f32, f32), k: f32| (x + up.0 * k, y + up.1 * k);
             let (a, b) = if space { ((c.x1, c.y1), (c.x1, c.y1)) } else { ((c.x, c.y), (c.x1, c.y1)) };
             let quad = [at(a, 0.8), at(b, 0.8), at(a, -0.2), at(b, -0.2)];
-            quad.iter().for_each(|q| l.bbox.include_point(q.0, q.1));
             let text = if space { " ".to_string() } else { c.text.clone() };
             l.spans.last_mut()?.letters.push(Letter { text, x: a.0, y: a.1, quad });
         }
+        l.bbox = Rect::around(l.spans.iter().flat_map(|s| &s.letters).flat_map(|l| l.quad));
         let (a, b) = (&self.chars[of[0].0], &self.chars[of[end - 1].0]);
         let (dx, dy) = (b.x1 - a.x, b.y1 - a.y);
         let len = dx.hypot(dy);
@@ -404,6 +408,8 @@ pub enum Form {
     Xml,
     /// Lines with their places and fonts.
     Json,
+    /// JSON, too: words with their places.
+    Words,
     /// Pages that look like those of the document.
     Html,
     /// Paragraphs, without their places.
@@ -420,7 +426,7 @@ impl Form {
     pub fn head(self, name: &str) -> String {
         match self {
             Form::Xml => format!("<?xml version=\"1.0\"?>\n<document filename=\"{}\">\n", escaped(name)),
-            Form::Json => format!("{{\"file\":{},\"pages\":[", quoted(name)),
+            Form::Json | Form::Words => format!("{{\"file\":{},\"pages\":[", quoted(name)),
             Form::Html => format!("<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{}</title>\n<style>\nbody{{background:#808890;margin:0}}\ndiv{{position:relative;overflow:hidden;background:white;margin:1em auto;box-shadow:0 1px 6px #0006}}\np{{position:absolute;white-space:pre;margin:0;transform-origin:0 0}}\nimg{{position:absolute;width:1px;height:1px;left:0;top:0;transform-origin:0 0}}\n</style>\n</head>\n<body>\n", escaped(name)),
             Form::Xhtml => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\">\n<head>\n<title>{}</title>\n<style>p{{white-space:pre-wrap}}</style>\n</head>\n<body>\n", escaped(name)),
         }
@@ -429,7 +435,7 @@ impl Form {
     pub fn tail(self) -> &'static str {
         match self {
             Form::Xml => "</document>\n",
-            Form::Json => "]}\n",
+            Form::Json | Form::Words => "]}\n",
             Form::Html | Form::Xhtml => "</body>\n</html>\n",
         }
     }
@@ -440,6 +446,7 @@ impl Form {
         let _ = match self {
             Form::Xml => xml(&mut out, p, n),
             Form::Json => json(&mut out, p, n, first),
+            Form::Words => words(&mut out, p, n, first),
             Form::Html => html(&mut out, p, n),
             Form::Xhtml => xhtml(&mut out, p, n),
         };
@@ -492,7 +499,7 @@ fn json(o: &mut String, p: &TextPage, n: usize, first: bool) -> std::fmt::Result
                 let (k, at) = (&s.look, s.letters.first());
                 write!(
                     o,
-                    "{}{{\"font\":{{\"name\":{},\"family\":\"{}\",\"weight\":\"{}\",\"style\":\"{}\",\"size\":{}}},\"color\":\"{}\",\"x\":{},\"y\":{},\"text\":{}}}",
+                    "{}{{\"font\":{{\"name\":{},\"family\":\"{}\",\"weight\":\"{}\",\"style\":\"{}\",\"size\":{}}},\"color\":\"{}\",\"x\":{},\"y\":{},\"bbox\":{},\"text\":{}}}",
                     if i > 0 { "," } else { "" },
                     quoted(&k.font),
                     k.family(),
@@ -502,12 +509,35 @@ fn json(o: &mut String, p: &TextPage, n: usize, first: bool) -> std::fmt::Result
                     hex(k.color),
                     num(at.map_or(0.0, |a| a.x)),
                     num(at.map_or(0.0, |a| a.y)),
+                    area(&s.bbox()),
                     quoted(&s.text())
                 )?;
             }
             o.push_str("]}");
         }
         o.push_str("]}");
+    }
+    o.write_str("]}")
+}
+
+/// Each word as `[x0, y0, x1, y1, "word", block, line, word]`, the numbers of
+/// the lines being those within the block, and of the words those within the
+/// line, all from 0.
+fn words(o: &mut String, p: &TextPage, n: usize, first: bool) -> std::fmt::Result {
+    write!(o, "{}{{\"page\":{n},\"width\":{},\"height\":{},\"words\":[", if first { "" } else { "," }, num(p.width), num(p.height))?;
+    let blocks = p.blocks.iter().filter_map(|b| if let Block::Text { lines, .. } = b { Some(lines) } else { None });
+    let mut comma = "";
+    for (block, lines) in blocks.enumerate() {
+        for (line, l) in lines.iter().enumerate() {
+            let letters: Vec<&Letter> = l.spans.iter().flat_map(|s| &s.letters).collect();
+            let parts = letters.split(|c| c.text.chars().all(char::is_whitespace)).filter(|w| !w.is_empty());
+            for (word, w) in parts.enumerate() {
+                let r = Rect::around(w.iter().flat_map(|c| c.quad));
+                let text: String = w.iter().map(|c| c.text.as_str()).collect();
+                write!(o, "{comma}[{},{},{},{},{},{block},{line},{word}]", num(r.x0), num(r.y0), num(r.x1), num(r.y1), quoted(&text))?;
+                comma = ",";
+            }
+        }
     }
     o.write_str("]}")
 }
@@ -619,6 +649,11 @@ mod tests {
         let Some(Block::Text { lines, .. }) = p.blocks.last() else { panic!() };
         let looks: Vec<(String, bool, bool, [u8; 3])> = lines.last().unwrap().spans.iter().map(|s| (s.text().trim().to_string(), s.look.bold, s.look.italic, s.look.color)).filter(|s| !s.0.is_empty()).collect();
         assert_eq!(looks, [("plain".to_string(), false, false, [0; 3]), ("bold".to_string(), true, false, [0; 3]), ("red".to_string(), false, true, [255, 0, 0])]);
+        // Where things are, and not from the corner of the page on.
+        let r = lines[0].bbox;
+        assert!(r.x0 == 15.0 && r.y0 > 15.0 && r.x1 < 100.0 && r.y1 < 45.0, "{r:?}");
+        let words = Form::Words.page(&p, 1, true);
+        assert!(words.contains("\"plain\",0,1,0],[") && words.contains("\"red\",0,1,2]]}") && words.contains("\"&\",0,0,1]"), "{words}");
         for f in [Form::Xml, Form::Json, Form::Html, Form::Xhtml] {
             let t = f.head("x") + &f.page(&p, 1, true) + f.tail();
             assert!(t.contains("A &amp; B") || f == Form::Json && t.contains("\"A & B\""), "{f:?}");

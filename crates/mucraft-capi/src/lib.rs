@@ -639,6 +639,13 @@ pub struct MuFile {
 pub struct Files(Vec<(CString, Arc<[u8]>)>);
 
 /// # Safety
+/// `json` is null or a place for a buffer.
+#[no_mangle]
+pub unsafe extern "C" fn mucraft_operations(json: *mut MuBuf) -> i32 {
+    guard(|| put(json, ops::described().to_string().into()))
+}
+
+/// # Safety
 /// `stages` and `password` are null or strings, `files` points to `count`
 /// files, `out` is null or a place for files; `progress` takes `user_data`.
 #[no_mangle]

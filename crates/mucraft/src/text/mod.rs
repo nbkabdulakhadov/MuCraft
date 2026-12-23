@@ -294,7 +294,8 @@ pub fn find(chars: &[TextChar], needle: &str, ignore_case: bool) -> Vec<Vec<[f32
 }
 
 /// Pages (from 0) of a document as `text`, `markdown`, `html`, `xhtml`,
-/// `xml` (every character with its place) or `json` (lines and spans).
+/// `xml` (every character with its place), `json` (lines and spans) or
+/// `words` (JSON, too: see [`page::Form::Words`]).
 /// Pages of plain text have a form feed between them. `name` is what the
 /// document is called in it.
 pub fn export(doc: &AnyDocument, name: &str, pages: &[usize], format: &str) -> Result<String> {
@@ -309,7 +310,8 @@ pub fn export(doc: &AnyDocument, name: &str, pages: &[usize], format: &str) -> R
         "xhtml" => Form::Xhtml,
         "xml" | "stext" => Form::Xml,
         "json" => Form::Json,
-        _ => return Err(Error::Other(format!("there is no form of text \"{format}\": text, markdown, html, xhtml, xml and json are known"))),
+        "words" => Form::Words,
+        _ => return Err(Error::Other(format!("there is no form of text \"{format}\": text, markdown, html, xhtml, xml, json and words are known"))),
     };
     let parts = par_map(pages, |&p| page::read(doc, p, form.images()).map(|t| form.page(&t, p + 1, Some(&p) == pages.first())));
     let mut out = form.head(name);

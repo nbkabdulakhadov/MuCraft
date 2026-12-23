@@ -47,6 +47,20 @@ mucraft_doc_free(doc);
 
 `mucraft_run` takes files through the operations of the command line, by the same names and options: `{"op": "merge"}`, or a list of several. [`bindings/c/smoke.c`](../bindings/c/smoke.c) uses most of the functions; `tools/bindtest.sh c` builds and runs it.
 
+## From Python
+
+The package `mucraft` is made of that library and `ctypes`; its names are those of PyMuPDF where there is the same. [Its own page](../bindings/python/README.md) says more.
+
+```python
+import mucraft
+
+with mucraft.open("letter.docx") as doc:
+    print(doc[0].get_text())
+    doc[0].get_pixmap(dpi=150).save("page.png")
+    doc.apply("stamp-text", text="DRAFT", position="center")
+    doc.save("draft.pdf")
+```
+
 ## Source layout
 
 ```
@@ -72,6 +86,6 @@ crates/mucraft/src/
   util/     code pages, JSON, files, the HTTP client
 crates/mucraft-cli/   the `mucraft` tool
 crates/mucraft-capi/  the library for C: `include/mucraft.h` and its functions
-bindings/ what uses that library: c (a test)
+bindings/ what uses that library: c (a test), python
 tools/    mkpdf.py (feature test PDFs), corpus.py (gets the test files), pixeldiff.py (pages against MuPDF and PDFium), fuzz.py, bench.py (speed against mutool), bindtest.sh (the bindings)
 ```

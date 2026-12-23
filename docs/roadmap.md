@@ -178,7 +178,7 @@ Qaror (2026-12-16): hozircha faqat C# va Python. Tashqi crate ishlatilmaydi — 
 
 - ☑ C ABI va `mucraft.h` (topshiriqdagi 7 ta qoida bilan)
 - ☐ C#: `LibraryImport`, NuGet paketi
-- ☐ Python: `ctypes`, PyPI wheel; API PyMuPDF'nikiga yaqin
+- ☑ Python: `ctypes`, PyPI wheel; API PyMuPDF'nikiga yaqin (hali hech qayerga chiqarilmagan)
 - ☐ Umumiy smoke test: ochish, render, merge, sign, convert
 - ☐ Release workflow: Linux (glibc, musl), Windows, macOS
 - ☐ Docker: `FROM scratch`, statik binary, shriftlar (HTTP server uchun)

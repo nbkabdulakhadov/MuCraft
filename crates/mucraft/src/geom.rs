@@ -228,6 +228,16 @@ impl Rect {
         Rect { x0: self.x0.min(o.x0), y0: self.y0.min(o.y0), x1: self.x1.max(o.x1), y1: self.y1.max(o.y1) }
     }
 
+    /// The smallest rectangle with all of these points.
+    pub fn around(points: impl IntoIterator<Item = (f32, f32)>) -> Rect {
+        let mut points = points.into_iter();
+        let Some((x, y)) = points.next() else { return Rect::EMPTY };
+        points.fold(Rect { x0: x, y0: y, x1: x, y1: y }, |mut r, (x, y)| {
+            r.include_point(x, y);
+            r
+        })
+    }
+
     pub fn include_point(&mut self, x: f32, y: f32) {
         self.x0 = self.x0.min(x);
         self.y0 = self.y0.min(y);

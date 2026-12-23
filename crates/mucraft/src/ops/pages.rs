@@ -258,6 +258,11 @@ mod tests {
         assert_eq!(names(&d), ["field0", "field1", "field0+1", "field2"]);
         assert_eq!(marks(&d).len(), 4);
         assert!(run(&[Stage::new("insert").with("source", "c.pdf")], &files).unwrap_err().contains("a.pdf, b.pdf"));
+        // Into a file without pages.
+        let none = File::new("a.pdf", b"%PDF-1.7\n1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n2 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj\ntrailer\n<</Size 3/Root 1 0 R>>\n".to_vec());
+        let files = [none, files[1].clone()];
+        assert_eq!(shape(&run(&[Stage::new("insert").with("source", "b.pdf")], &files).unwrap()[0]).len(), shape(&files[1]).len());
+        assert!(run(&[Stage::new("rotate").with("angle", 90)], &files).unwrap_err().contains("has no pages"));
     }
 
     #[test]

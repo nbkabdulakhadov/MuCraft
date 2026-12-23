@@ -116,6 +116,24 @@ pub fn find(name: &str) -> Option<&'static Op> {
     OPS.iter().flat_map(|o| o.iter()).find(|o| o.name == name)
 }
 
+/// All operations with their options as JSON.
+pub fn described() -> Json {
+    let kind = |k: Kind| match k {
+        Kind::Text => "text",
+        Kind::Number => "number",
+        Kind::Integer => "integer",
+        Kind::Length => "length",
+        Kind::Flag => "flag",
+        Kind::Pages => "pages",
+        Kind::File => "file",
+        Kind::List => "list",
+        Kind::Object => "object",
+    };
+    use read::object;
+    let option = |o: &Opt| object(vec![("name", o.name.into()), ("type", kind(o.kind).into()), ("required", o.required.into()), ("help", o.help.into())]);
+    Json::Arr(OPS.iter().copied().flatten().map(|op| object(vec![("name", op.name.into()), ("help", op.help.into()), ("options", Json::Arr(op.opts.iter().map(option).collect()))])).collect())
+}
+
 impl Op {
     pub fn option(&self, name: &str) -> Option<&'static Opt> {
         self.opts.iter().find(|o| o.name == name)
@@ -435,7 +453,8 @@ pub fn run_watched(stages: &[Stage], files: &[File], password: &str, watch: Watc
     if stages[0].op != "decrypt" {
         for f in now.iter_mut() {
             let doc = open(f, &word)?;
-            if doc.page_count() == 0 {
+            // An empty file can only get pages.
+            if doc.page_count() == 0 && !matches!(stages[0].op.as_str(), "insert" | "merge") {
                 return Err(format!("{} has no pages", f.name));
             }
             if doc.was_repaired() && !doc.is_encrypted() && !flatten::is_signed(&doc) {
