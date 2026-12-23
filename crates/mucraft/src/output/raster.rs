@@ -140,6 +140,15 @@ fn dots(gray: &[u8], w: usize) -> Vec<u8> {
     out
 }
 
+/// A page as a file in two parts: a head, and the pixels where the format
+/// has them as they are in memory. Large pages are not copied then.
+pub fn parts(p: &Pixmap, format: Format, colors: Colors, level: u8) -> Result<(Vec<u8>, &[u8])> {
+    Ok(match format {
+        Format::Ppm if colors == Colors::Rgb && p.n == 3 => (format!("P6\n{} {}\n255\n", p.w, p.h).into_bytes(), &p.data),
+        _ => (encode(p, format, colors, level)?, &[]),
+    })
+}
+
 /// A page as a file; `level` (0 to 9) is how hard PNG is compressed.
 pub fn encode(p: &Pixmap, format: Format, colors: Colors, level: u8) -> Result<Vec<u8>> {
     let (w, h) = (p.w as u32, p.h as u32);

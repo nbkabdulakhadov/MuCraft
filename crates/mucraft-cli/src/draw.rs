@@ -4,7 +4,7 @@ use crate::{cmd_convert, open_other, open_pages, parse_pages, tell, Args};
 use mucraft::codec::jpeg::encode::EncodeOptions;
 use mucraft::codec::webp;
 use mucraft::formats::zip::ZipWriter;
-use mucraft::output::raster::{encode, Format};
+use mucraft::output::raster::{parts, Format};
 use mucraft::text::page::{read, Form};
 use mucraft::{AnyDocument, Pixmap, RenderOptions};
 use std::io::Write;
@@ -71,8 +71,8 @@ pub fn cmd_draw(a: &Args) {
     let pattern = a.out.clone().unwrap_or_else(|| format!("out%d.{fmt}"));
     let name = |p: usize| out_name(&pattern, p + 1, pages.len() > 1);
     let failed = Mutex::new(false);
-    let save = |name: &str, data: &[u8]| {
-        if let Err(e) = std::fs::write(name, data) {
+    let save = |name: &str, head: &[u8], rest: &[u8]| {
+        if let Err(e) = std::fs::File::create(name).and_then(|mut f| f.write_all(head).and_then(|_| f.write_all(rest))) {
             eprintln!("error: writing {name}: {e}");
             *failed.lock().unwrap() = true;
         }
@@ -87,7 +87,7 @@ pub fn cmd_draw(a: &Args) {
         let book: Mutex<Vec<(usize, Vec<u8>)>> = Mutex::new(Vec::new());
         render_pages(&pages, a.threads, &|p, buf| doc.render_in(p, &RenderOptions { zoom: opts.zoom * fit(a, doc.page_size(p), opts.zoom), ..opts.clone() }, buf), &|p, pix| {
             let inverted = a.invert.then(|| invert(pix));
-            let data = match encode(inverted.as_ref().unwrap_or(pix), f, a.colors, a.level) {
+            let (head, rest) = match parts(inverted.as_ref().unwrap_or(pix), f, a.colors, a.level) {
                 Ok(d) => d,
                 Err(e) => {
                     eprintln!("error: page {}: {e}", p + 1);
@@ -96,9 +96,9 @@ pub fn cmd_draw(a: &Args) {
                 }
             };
             if fmt == "cbz" {
-                book.lock().unwrap().push((p, data));
+                book.lock().unwrap().push((p, head));
             } else {
-                save(&name(p), &data);
+                save(&name(p), &head, rest);
             }
         });
         if fmt == "cbz" {
@@ -109,12 +109,12 @@ pub fn cmd_draw(a: &Args) {
             for (i, (_, d)) in book.iter().enumerate() {
                 zip.add(&format!("{:0digits$}.png", i + 1), d, false);
             }
-            save(a.out.as_deref().unwrap_or("out.cbz"), &zip.finish());
+            save(a.out.as_deref().unwrap_or("out.cbz"), &zip.finish(), &[]);
         }
     } else {
         for &p in &pages {
             match mucraft::output::svg::page(&doc, p) {
-                Ok(s) => save(&name(p), s.as_bytes()),
+                Ok(s) => save(&name(p), s.as_bytes(), &[]),
                 Err(e) => eprintln!("warning: page {}: {e}", p + 1),
             }
         }
