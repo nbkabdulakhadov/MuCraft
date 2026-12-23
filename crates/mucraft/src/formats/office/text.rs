@@ -3,6 +3,7 @@
 
 use super::bidi;
 use super::draw::Draw;
+use super::extras::{CROSSED, EMPTY};
 use super::fonts::{symbol_char, Face, Fonts};
 use crate::font::shape::{is_complex, is_ignored, is_mark, script_of};
 use std::sync::Arc;
@@ -635,7 +636,7 @@ impl Shaped {
                 }
                 Kind::Space => x += c.adv,
                 _ => {
-                    if x + c.adv > avail + 0.01 && k > i && !ls.nowrap {
+                    if x + c.adv > avail + 0.01 && x > 0.0 && !ls.nowrap {
                         if let Some((e, t)) = last {
                             tabs.truncate(t);
                             return (e, tabs);
@@ -733,10 +734,17 @@ impl Shaped {
                     let key = (c.face, c.style, c.size);
                     if seen != Some(key) {
                         seen = Some(key);
-                        take(&self.faces[c.face as usize], &self.styles[c.style as usize], c.size);
+                        // Boxes to tick and symbols are as high as the font
+                        // asked for, whatever font they come from.
+                        let st = &self.styles[c.style as usize];
+                        take(if matches!(c.c, EMPTY | CROSSED) || st.symbol.is_some() { &st.face } else { &self.faces[c.face as usize] }, st, c.size);
                     }
                 }
             }
+        }
+        // The mark at the end of a paragraph counts, too.
+        if any && to == self.cells.len() {
+            take(&self.end.face, &self.end, self.end.size);
         }
         if !any && (obj_up == 0.0 || from == to) {
             take(&self.end.face, &self.end, self.end.size);

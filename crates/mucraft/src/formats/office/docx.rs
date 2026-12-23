@@ -58,6 +58,13 @@ pub(super) struct Part<'a> {
     note: Option<&'a str>,
 }
 
+impl Part<'_> {
+    /// How text goes around an object: in headers and footers, over it.
+    fn wrap(&self, asked: Wrap) -> Wrap {
+        if self.page.is_some() { Wrap::None } else { asked }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PageNumbers<'a> {
     page: &'a str,
@@ -169,9 +176,11 @@ fn lay_out(package: &Package, main: &str, asked: &Asked, refs: &HashMap<String, 
     // Headers and footers first: high ones push the text away.
     let parts = HeaderParts::load(&doc, &rels, &props);
     for (i, s) in sections.iter_mut().enumerate() {
-        let (top, bottom) = parts.heights(&doc, i, s);
-        s.margin[0] = s.margin[0].max(top);
-        s.margin[2] = s.margin[2].max(bottom);
+        s.title = parts.title[i];
+        s.room = parts.heights(&doc, i, s).map(|(top, bottom)| (s.margin[0].max(top), s.margin[2].max(bottom)));
+        if !even_odd {
+            s.room[1] = s.room[2];
+        }
     }
 
     let width_of = |s: &Section| s.cols[0].1;
@@ -227,8 +236,9 @@ fn lay_out(package: &Package, main: &str, asked: &Asked, refs: &HashMap<String, 
         let text = number(p.number, formats[p.section]);
         let n = PageNumbers { page: &text, pages: total, section_pages: per_section[p.section] };
         let s = &sections[p.section];
-        let mut d = page_borders(props[p.section], s);
-        d.extend(parts.draw(&doc, p.section, s, p.first, even_odd && p.number % 2 == 0, n));
+        let kind = s.kind(p.first, even_odd && p.number % 2 == 0);
+        let mut d = page_borders(props[p.section], s, s.room[kind]);
+        d.extend(parts.draw(&doc, p.section, s, kind, n));
         d
     });
     let labels = raw.iter().map(|p| number(p.number, formats[p.section])).collect();
@@ -376,6 +386,8 @@ fn section(e: Option<El>, asked: &Asked) -> Section {
             _ => SectionStart::Page,
         },
         first_number: e.and_then(|e| e.child("pgNumType")).and_then(|p| p.num("start")),
+        room: [(margin[0], margin[2]); 3],
+        title: false,
         valign: match e.and_then(|e| e.val("vAlign")) {
             Some("center") => 0.5,
             Some("bottom") => 1.0,
@@ -384,13 +396,13 @@ fn section(e: Option<El>, asked: &Asked) -> Section {
     }
 }
 
-fn page_borders(e: Option<El>, s: &Section) -> Vec<Draw> {
+fn page_borders(e: Option<El>, s: &Section, (mt, mb): (f32, f32)) -> Vec<Draw> {
     let mut out = Vec::new();
     let Some(b) = e.and_then(|e| e.child("pgBorders")) else { return out };
     let from_page = b.attr("offsetFrom") == Some("page");
     let get = |n: &str| b.child(n).and_then(border);
     let (w, h) = s.size;
-    let [mt, mr, mb, ml] = s.margin;
+    let [_, mr, _, ml] = s.margin;
     let at = |b: Option<Border>, m: f32| {
         let sp = b.map_or(0.0, |b| b.space);
         if from_page { sp } else { m - sp }
@@ -481,38 +493,26 @@ impl HeaderParts {
         h
     }
 
-    fn pick(&self, set: &[Option<usize>; 3], s: usize, first: bool, even: bool) -> Option<&Story> {
-        let i = if first && self.title[s] {
-            set[0]
-        } else if even {
-            set[1]
-        } else {
-            set[2]
-        };
-        i.map(|i| &self.stories[i])
-    }
-
-    /// How far down headers and how far up footers reach.
-    fn heights(&self, doc: &Doc, i: usize, s: &Section) -> (f32, f32) {
+    /// How far down headers and how far up footers reach, on each kind of page.
+    fn heights(&self, doc: &Doc, i: usize, s: &Section) -> [(f32, f32); 3] {
         let n = PageNumbers { page: "1", pages: 1, section_pages: 1 };
-        let tallest = |set: &[Option<usize>; 3]| {
-            set.iter().enumerate().filter(|(k, _)| *k != 0 || self.title[i]).filter_map(|(_, s)| *s).map(|k| self.stories[k].lay(doc, s, n).h).fold(0f32, f32::max)
-        };
-        let (h, f) = (tallest(&self.headers[i]), tallest(&self.footers[i]));
-        let (dh, df) = self.dist[i];
-        let (fh, ff) = self.fixed[i];
-        (if h > 0.0 && !fh { dh + h } else { 0.0 }, if f > 0.0 && !ff { df + f } else { 0.0 })
+        let height = |story: Option<usize>| story.map_or(0.0, |k| self.stories[k].lay(doc, s, n).h);
+        let ((dh, df), (fh, ff)) = (self.dist[i], self.fixed[i]);
+        std::array::from_fn(|k| {
+            let (h, f) = (height(self.headers[i][k]), height(self.footers[i][k]));
+            (if h > 0.0 && !fh { dh + h } else { 0.0 }, if f > 0.0 && !ff { df + f } else { 0.0 })
+        })
     }
 
-    fn draw(&self, doc: &Doc, i: usize, s: &Section, first: bool, even: bool, n: PageNumbers) -> Vec<Draw> {
+    fn draw(&self, doc: &Doc, i: usize, s: &Section, kind: usize, n: PageNumbers) -> Vec<Draw> {
         let mut out = Vec::new();
         let x = s.margin[3];
-        if let Some(h) = self.pick(&self.headers[i], i, first, even) {
+        if let Some(h) = self.headers[i][kind].map(|h| &self.stories[h]) {
             let f = h.lay(doc, s, n);
             out.extend(f.on_page.iter().cloned());
             out.push(Draw::group(Matrix::translate(x, self.dist[i].0), f.draws.clone()));
         }
-        if let Some(h) = self.pick(&self.footers[i], i, first, even) {
+        if let Some(h) = self.footers[i][kind].map(|h| &self.stories[h]) {
             let f = h.lay(doc, s, n);
             out.extend(f.on_page.iter().cloned());
             out.push(Draw::group(Matrix::translate(x, s.size.1 - self.dist[i].1 - f.h), f.draws.clone()));
@@ -1394,7 +1394,7 @@ impl<'a> Doc<'a> {
             draws: Arc::new(draws),
             across,
             down,
-            wrap: wrap.unwrap_or(Wrap::None),
+            wrap: part.wrap(wrap.unwrap_or(Wrap::None)),
             dist: ["distT", "distR", "distB", "distL"].map(|n| emu(o, n)),
             behind: o.flag("behindDoc") == Some(true),
             z: o.num("relativeHeight").unwrap_or(0),
@@ -1584,11 +1584,11 @@ impl<'a> Doc<'a> {
                 draws: Arc::new(draws),
                 across: (rel("mso-position-horizontal-relative", Rel::Column), align("mso-position-horizontal", x)),
                 down: (rel("mso-position-vertical-relative", Rel::Paragraph), align("mso-position-vertical", y)),
-                wrap: match wrap {
+                wrap: part.wrap(match wrap {
                     Some("square" | "tight" | "through") => Wrap::Square,
                     Some("topAndBottom") => Wrap::TopBottom,
                     _ => Wrap::None,
-                },
+                }),
                 dist: [0.0, 9.0, 0.0, 9.0],
                 behind: z < 0,
                 z,

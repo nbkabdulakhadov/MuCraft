@@ -9,6 +9,7 @@ use super::props::number;
 use super::word::{Cell, Chars, EdgeRow, Float, Frame, Line, LineHeight, Para, Section, Spot, TabStop, Table, Tables, Word};
 use crate::error::{Error, Result};
 use std::collections::HashMap;
+use std::fmt::Write;
 
 const TW: f32 = 0.05;
 
@@ -96,6 +97,7 @@ pub struct Parts {
     /// Code page of 8-bit text (0: by its font).
     pub page: u16,
     pub facing: bool,
+    pub add_spaces: bool,
     /// Sections: where each ends, and its formatting.
     pub sections: Vec<(u32, Vec<u8>)>,
     pub old: bool,
@@ -285,6 +287,8 @@ struct Field {
     link: bool,
     /// Its result has been written already.
     replaced: bool,
+    /// It is a field of a form.
+    form: bool,
 }
 
 pub struct Doc {
@@ -382,6 +386,8 @@ fn parts97(mut main: Vec<u8>, cfb: &Cfb, key: &str) -> Result<Parts> {
     let places: Vec<(usize, usize)> = (0..pairs).map(|i| (u32_at(&main, at + 2 + 8 * i) as usize, u32_at(&main, at + 6 + 8 * i) as usize)).collect();
     let mut p = Parts { table, data, places, counts, ..Parts::default() };
     p.facing = p.place(31).first().is_some_and(|b| b & 1 != 0);
+    // Word 2000 and later may count only the larger of two spaces.
+    p.add_spaces = p.place(31).get(512).is_none_or(|b| b & 4 != 0);
     p.pieces = pieces(p.place(33));
     if p.pieces.is_empty() {
         // One piece from where the text starts.
@@ -1252,6 +1258,7 @@ impl Doc {
     fn run(&mut self, w: &mut Word, shapes: &[Shape]) -> Result<Section> {
         let end = self.d.counts[0];
         w.even_odd = self.d.facing;
+        w.add_spaces = self.d.add_spaces;
         let sections = std::mem::take(&mut self.d.sections);
         // Headers: six for separators, then six for each section.
         let heads = self.d.plc(11, 0).0;
@@ -1278,7 +1285,11 @@ impl Doc {
                 }
             }
             (s.headers, s.footers) = set;
-            self.story(w, from, to, shapes, 0);
+            // A mark ends a section: after the last paragraph's text, or
+            // alone, where it takes no line.
+            let ends = self.text(to.saturating_sub(2).max(from), to);
+            let alone = matches!(ends[..], [(12, ..)] | [(13 | 7, ..), (12, ..)]);
+            self.story(w, from, if alone { to - 1 } else { to }, shapes, 0);
             if i + 1 < n {
                 w.section(&s);
             } else {
@@ -1302,7 +1313,8 @@ impl Doc {
         let mut i = 0;
         while i < text.len() {
             let e = text[i..].iter().position(|c| matches!(c.0, 13 | 7)).map_or(text.len(), |n| i + n);
-            // A section may end without a paragraph mark.
+            // The mark of a section ends its last paragraph.
+            let e = if e == text.len() && kind == 0 && text[e - 1].0 == 12 { e - 1 } else { e };
             let (mark, at, piece) = text[e.min(text.len() - 1)];
             let (mut p, g) = self.para_at(at, piece);
             if mark == 7 {
@@ -1381,12 +1393,15 @@ impl Doc {
                 // What is not plain text; that before it goes first.
                 self.put(w, &c, &std::mem::take(&mut chars), wide, fields);
                 match u {
-                    0x13 => fields.push(Field { code: String::new(), in_code: true, link: false, replaced: false }),
+                    0x13 => fields.push(Field { code: String::new(), in_code: true, link: false, replaced: false, form: false }),
                     0x14 => self.field_result(w, &c, fields),
                     0x15 => {
                         if let Some(f) = fields.pop() {
                             if f.link {
                                 w.end_link();
+                            }
+                            if f.form {
+                                w.field_mark(&c.c, "end", "");
                             }
                             // Fields without a result.
                             if f.in_code && !hidden(fields) {
@@ -1395,6 +1410,12 @@ impl Doc {
                                     w.field(&c.c, &f.code, "");
                                 }
                             }
+                        }
+                    }
+                    1 if c.data && !c.deleted && fields.split_last().is_some_and(|(f, outer)| f.in_code && !hidden(outer)) => {
+                        if let Some(x) = c.picture.and_then(|at| self.form_data(at as usize)) {
+                            w.field_mark(&c.c, "begin", &x);
+                            fields.last_mut().unwrap().form = true;
                         }
                     }
                     _ if hidden(fields) || c.deleted => {}
@@ -1471,6 +1492,9 @@ impl Doc {
         if outer {
             return;
         }
+        if f.form {
+            return w.field_mark(&c.c, "separate", "");
+        }
         let name = f.code.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
         if matches!(name.as_str(), "PAGE" | "NUMPAGES" | "SECTIONPAGES") {
             w.field(&c.c, &f.code, "");
@@ -1479,6 +1503,12 @@ impl Doc {
             w.link(&to);
             f.link = true;
         }
+    }
+
+    /// What a form's field is: a text, a box to tick or a list.
+    fn form_data(&self, at: usize) -> Option<String> {
+        let h = self.d.data.get(at..)?;
+        form_field(h.get(u16_at(h, 4) as usize..)?)
     }
 
     fn note(&mut self, w: &mut Word, c: &CharInfo, cp: u32, shapes: &[Shape], kind: u8) {
@@ -1610,6 +1640,48 @@ fn find_shape<'a, 'b>(shapes: &'a [Shape<'b>], id: u32) -> Option<&'a Shape<'b>>
 }
 
 /// Whether text is part of a field's code, or of a result shown otherwise.
+/// The data of a form's field as the newer format has it.
+fn form_field(d: &[u8]) -> Option<String> {
+    if d.len() < 12 || u32_at(d, 0) != u32::MAX {
+        return None;
+    }
+    let bits = u16_at(d, 4);
+    let mut p = 10;
+    // Texts have a zero at their end, those of lists have none.
+    let mut text = |p: &mut usize, end: usize| {
+        let n = u16_at(d, *p) as usize;
+        let t: Vec<u16> = d.get(*p + 2..).unwrap_or(&[]).chunks_exact(2).take(n).map(|b| u16_at(b, 0)).collect();
+        *p += 2 + 2 * n + end;
+        let mut out = String::new();
+        super::word::escape(&mut out, &String::from_utf16_lossy(&t));
+        out
+    };
+    let mut x = format!("<ffData><name val=\"{}\"/>", text(&mut p, 2));
+    if bits & 3 == 0 {
+        let _ = write!(x, "<textInput><maxLength val=\"{}\"/></textInput></ffData>", u16_at(d, 6));
+        return Some(x);
+    }
+    let usual = u16_at(d, p);
+    p += 2;
+    // 25 is for none chosen yet.
+    let value = Some(bits >> 2 & 31).filter(|v| *v != 25).unwrap_or(usual);
+    if bits & 3 == 1 {
+        let _ = write!(x, "<checkBox><checked val=\"{}\"/></checkBox></ffData>", (value != 0) as u8);
+        return Some(x);
+    }
+    // Format, help, status and two macros.
+    for _ in 0..5 {
+        text(&mut p, 2);
+    }
+    let _ = write!(x, "<ddList><result val=\"{value}\"/>");
+    let count = u16_at(d, p + 2).min(64);
+    p += 6;
+    for _ in 0..count {
+        let _ = write!(x, "<listEntry val=\"{}\"/>", text(&mut p, 0));
+    }
+    Some(x + "</ddList></ffData>")
+}
+
 fn hidden(fields: &[Field]) -> bool {
     fields.iter().any(|f| f.in_code || f.replaced)
 }
@@ -1687,4 +1759,24 @@ fn section(g: &[u8]) -> Section {
         };
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fields_of_forms() {
+        let t = |s: &str, end: &str| -> Vec<u8> {
+            (s.encode_utf16().count() as u16).to_le_bytes().into_iter().chain((s.to_string() + end).encode_utf16().flat_map(u16::to_le_bytes)).collect()
+        };
+        let field = |bits: u16, usual: &[u8], rest: &[u8]| [&[255; 4][..], &bits.to_le_bytes(), &[12, 0, 20, 0], &t("A<", "\0"), usual, rest].concat();
+        assert_eq!(form_field(&field(1 | 1 << 2, &[0, 0], &[])).unwrap(), "<ffData><name val=\"A&lt;\"/><checkBox><checked val=\"1\"/></checkBox></ffData>");
+        assert!(form_field(&field(1 | 25 << 2, &[0, 0], &[])).unwrap().contains("val=\"0\""));
+        assert!(form_field(&field(0, &t("x", "\0"), &[])).unwrap().contains("<maxLength val=\"12\"/>"));
+        let list = [t("", "\0").repeat(5), vec![255, 255, 2, 0, 0, 0], t("Red", ""), t("Blue", "")].concat();
+        assert!(form_field(&field(2 | 25 << 2, &[1, 0], &list)).unwrap().ends_with("<ddList><result val=\"1\"/><listEntry val=\"Red\"/><listEntry val=\"Blue\"/></ddList></ffData>"));
+        // Whatever the bytes are, it ends.
+        assert!(form_field(&[255; 40]).is_some());
+    }
 }

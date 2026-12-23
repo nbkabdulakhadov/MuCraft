@@ -339,6 +339,9 @@ pub struct Word {
     /// The formatting of the run before, with its XML.
     format: Option<(Chars, String)>,
     pub even_odd: bool,
+    /// The spaces after a paragraph and before the next count both, not only
+    /// the larger.
+    pub add_spaces: bool,
     /// The colour of the pages.
     pub back: Option<[u8; 3]>,
     /// Distance of the usual tab stops, when not half an inch.
@@ -364,6 +367,7 @@ impl Word {
             notes: Default::default(),
             format: None,
             even_odd: false,
+            add_spaces: true,
             back: None,
             tab: 36.0,
             fonts: Vec::new(),
@@ -436,6 +440,11 @@ impl Word {
         if let Some((gone, _)) = &c.change {
             self.story.runs.push_str(if *gone { "</del>" } else { "</ins>" });
         }
+    }
+
+    /// "begin", "separate" or "end" of a form's field, with its data.
+    pub fn field_mark(&mut self, c: &Chars, kind: &str, data: &str) {
+        self.run(c, &format!("<fldChar fldCharType=\"{kind}\">{data}</fldChar>"));
     }
 
     /// Adds what is already markup of runs.
@@ -777,8 +786,9 @@ impl Word {
         p.put("word/fontTable.xml", kinds.into_bytes());
         let _ = write!(self.rels, "<Relationship Id=\"fonts\" Type=\"/fontTable\" Target=\"/word/fontTable.xml\"/>");
         let even = if self.even_odd { "<evenAndOddHeaders/>" } else { "" };
+        let add = if self.add_spaces { "<doNotUseHTMLParagraphAutoSpacing/>" } else { "" };
         let shown = if self.back.is_some() { "<displayBackgroundShape/>" } else { "" };
-        p.put("word/settings.xml", format!("<settings>{shown}{even}<defaultTabStop val=\"{}\"/><compat><doNotUseHTMLParagraphAutoSpacing/><compatSetting name=\"compatibilityMode\" val=\"15\"/></compat></settings>", tw(self.tab)).into_bytes());
+        p.put("word/settings.xml", format!("<settings>{shown}{even}<defaultTabStop val=\"{}\"/><compat>{add}<compatSetting name=\"compatibilityMode\" val=\"15\"/></compat></settings>", tw(self.tab)).into_bytes());
         let rels = format!("<Relationships>{}</Relationships>", self.rels).into_bytes();
         for part in self.shared {
             p.put(&format!("word/_rels/{}.rels", part.trim_start_matches("word/")), rels.clone());

@@ -22,8 +22,9 @@ pub struct Control {
     pub most: Option<u32>,
 }
 
-const EMPTY: char = '\u{2610}';
-const CROSSED: char = '\u{2612}';
+/// Boxes to tick.
+pub const EMPTY: char = '\u{2610}';
+pub const CROSSED: char = '\u{2612}';
 
 impl Control {
     /// The character that shows a box to tick.

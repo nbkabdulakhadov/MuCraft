@@ -269,6 +269,17 @@ fn known_metrics(family: &str) -> Option<((f32, f32, f32), f32)> {
     })
 }
 
+/// Line metrics of the fonts of symbols, whose characters come from others.
+fn symbol_metrics(family: &str) -> Option<(f32, f32, f32)> {
+    Some(match family {
+        "wingdings" | "wingdings3" => (0.899, 0.211, 0.0),
+        "wingdings2" => (0.843, 0.211, 0.0),
+        "webdings" => (0.8, 0.2, 0.0),
+        "symbol" => (1.005, 0.22, 0.0),
+        _ => return None,
+    })
+}
+
 /// The widths of characters in fonts that documents use most, so that lines
 /// and pages end where they should when another font takes their place.
 #[derive(Clone, Copy)]
@@ -585,7 +596,10 @@ impl Fonts {
             }
             Some(f)
         });
-        let loaded = found.and_then(|f| Some((program(&f.path, f.index)?, f)));
+        let loaded = found.and_then(|mut f| {
+            f.metrics = symbol_metrics(&name).or(f.metrics);
+            Some((program(&f.path, f.index)?, f))
+        });
         match loaded {
             Some((p, f)) => {
                 let mut face = Face::new(p, &f, style.0, style.1);

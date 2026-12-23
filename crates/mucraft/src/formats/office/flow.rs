@@ -198,9 +198,13 @@ impl Area {
 /// Page layout of a section.
 pub struct Section {
     pub size: (f32, f32),
-    /// Top, right, bottom, left; those of the text, header and footer
-    /// allowed for.
+    /// Top, right, bottom, left.
     pub margin: [f32; 4],
+    /// The top and the bottom margin with headers and footers allowed for: of
+    /// a first page of its own, of even pages and of others.
+    pub room: [(f32, f32); 3],
+    /// The first page is of its own kind.
+    pub title: bool,
     /// Left edges from the left margin, and widths.
     pub cols: Vec<(f32, f32)>,
     pub col_line: bool,
@@ -263,6 +267,22 @@ struct Pager<'a> {
     reach: f32,
     /// Parts of the section's columns on this page.
     cols: Vec<Vec<Part>>,
+}
+
+impl Pager<'_> {
+    /// The top and the bottom margin of the page being filled.
+    fn room(&self) -> (f32, f32) {
+        let s = &self.sections[self.section];
+        self.pages.last().map_or(s.room[2], |p| s.room[s.kind(p.first, p.number % 2 == 0)])
+    }
+}
+
+impl Section {
+    /// Which of its headers and footers a page has: 0 for a first page of its
+    /// own, 1 for even pages, 2 for others.
+    pub fn kind(&self, first: bool, even: bool) -> usize {
+        if first && self.title { 0 } else if even { 1 } else { 2 }
+    }
 }
 
 pub struct Filler<'a> {
@@ -361,7 +381,7 @@ impl<'a> Filler<'a> {
         };
         p.pages.push(RawPage { section: p.section, first, number, blank: false, parts: Vec::new(), behind: Vec::new(), front: Vec::new() });
         p.col = 0;
-        p.col_top = s.margin[0];
+        p.col_top = p.room().0;
         p.reach = p.col_top;
         self.holes.clear();
         self.start_column();
@@ -375,8 +395,9 @@ impl<'a> Filler<'a> {
         self.x1 = self.x0 + w;
         self.y = p.col_top;
         // Headers as high as the page leave some room all the same.
-        self.bottom = (s.size.1 - s.margin[2]).max(s.margin[0] + 36.0);
-        self.area = Area { page: s.size, margin: s.margin, column: (self.x0, self.x1) };
+        let (top, bottom) = p.room();
+        self.bottom = (s.size.1 - bottom).max(top + 36.0);
+        self.area = Area { page: s.size, margin: [top, s.margin[1], bottom, s.margin[3]], column: (self.x0, self.x1) };
         self.empty = true;
         self.prev = None;
     }
@@ -412,8 +433,9 @@ impl<'a> Filler<'a> {
         let notes = std::mem::take(&mut self.page_notes);
         let p = self.pager.as_mut().unwrap();
         let s = &p.sections[p.section];
+        let bottom = s.size.1 - p.room().1;
         let page = p.pages.last_mut().unwrap();
-        let room = s.size.1 - s.margin[2] - p.reach - self.notes_h;
+        let room = bottom - p.reach - self.notes_h;
         if s.valign > 0.0 && room > 0.0 {
             let parts = std::mem::take(&mut page.parts);
             page.parts.push(Draw::group(Matrix::translate(0.0, room * s.valign), parts));
@@ -424,7 +446,7 @@ impl<'a> Filler<'a> {
         }
         if !notes.is_empty() {
             let x = s.margin[3];
-            let mut y = s.size.1 - s.margin[2] - self.notes_h + NOTE_GAP;
+            let mut y = bottom - self.notes_h + NOTE_GAP;
             page.parts.push(Draw::Rect { r: Rect::new(x, y - 4.0, x + 144.0, y - 3.5), color: [0; 3], alpha: 1.0 });
             for n in notes {
                 let f = &self.notes[n];
@@ -519,7 +541,10 @@ impl<'a> Filler<'a> {
         }
     }
 
-    fn edges(&self, y: f32, h: f32) -> (f32, f32, f32) {
+    /// The left and right edges of a line `h` high at `y`, and how far down it
+    /// has to go. `own` is what the paragraph takes of the column: an object
+    /// with nothing beside it that is all in its indent is not in the way.
+    fn edges(&self, y: f32, h: f32, own: (f32, f32)) -> (f32, f32, f32) {
         let (mut x0, mut x1) = (self.x0, self.x1);
         let mut down = 0.0;
         for _ in 0..self.holes.len() * 2 {
@@ -528,7 +553,8 @@ impl<'a> Filler<'a> {
             let mut blocked: Option<f32> = None;
             for o in &self.holes {
                 let r = &o.r;
-                if r.y1 <= top + 0.01 || r.y0 >= top + h - 0.01 || r.x1 <= x0 || r.x0 >= x1 {
+                let (from, to) = if o.full { own } else { (x0, x1) };
+                if r.y1 <= top + 0.01 || r.y0 >= top + h - 0.01 || r.x1 <= from || r.x0 >= to {
                     continue;
                 }
                 // The wider side of it.
@@ -635,7 +661,8 @@ impl<'a> Filler<'a> {
                 &p.lines[made.unwrap_or(0).min(p.lines.len())..]
             } else {
                 let top = self.y;
-                own = p.shaped.lines_from(&p.ls, from, &mut |y, h| self.edges(top + y, h));
+                let span = (self.x0 + sides.0, self.x1 - sides.1);
+                own = p.shaped.lines_from(&p.ls, from, &mut |y, h| self.edges(top + y, h, span));
                 &own
             };
             let dx = if ready { self.x0 } else { 0.0 };

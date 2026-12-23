@@ -405,6 +405,11 @@ mod tests {
         // The note stands at the bottom, its number is that of the reference.
         let (_, y) = find(&d, 0, "1the note");
         assert!(y > 155.0 && y < 170.0, "{y}");
+        // A high header moves the text down only on its own pages.
+        let high = format!("<w:hdr>{}</w:hdr>", p("high").repeat(6));
+        let sect = PAGE.replacen("<w:sectPr>", "<w:sectPr><w:headerReference w:type='first' r:id='r0'/><w:titlePg/>", 1);
+        let d = docx(&format!("{}<w:p><w:r><w:br w:type='page'/><w:t>two</w:t></w:r></w:p>{sect}", p("one")), &[("header1.xml", &high)]);
+        assert!(find(&d, 0, "one").1 > 80.0 && find(&d, 1, "two").1 < 45.0);
     }
 
     #[test]
@@ -449,6 +454,11 @@ mod tests {
         let square = shape.replace("wrapNone", "wrapSquare").replace("relativeFrom='page'><wp:posOffset>127000", "relativeFrom='column'><wp:posOffset>0").replace("relativeFrom='page'><wp:align>bottom</wp:align>", "relativeFrom='paragraph'><wp:posOffset>0</wp:posOffset>");
         let d = docx(&format!("<w:p>{square}<w:r><w:t>text</w:t></w:r></w:p>{}{}{PAGE}", p("more"), p("under")), &[]);
         assert_eq!((find(&d, 0, "text").0, find(&d, 0, "under").0), (150.0, 50.0));
+        // Nothing stands beside this one, but it is not in the way of text
+        // indented by its width.
+        let alone = square.replace("wrapSquare", "wrapTopAndBottom");
+        let d = docx(&format!("<w:p><w:pPr><w:ind w:left='2000'/></w:pPr>{alone}<w:r><w:t>text</w:t></w:r></w:p>{}{PAGE}", p("more")), &[]);
+        assert!(find(&d, 0, "text").1 < 45.0 && find(&d, 0, "more").1 > 55.0);
     }
 
     /// Opens a presentation with one slide, its layout and its master.
