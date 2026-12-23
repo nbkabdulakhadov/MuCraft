@@ -5,6 +5,7 @@ use super::super::dom::{Dom, El};
 use super::super::word::{Chars, LineHeight, Para, Section, TabStop};
 use super::model::*;
 use super::Files;
+use crate::formats::Comment;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -16,6 +17,8 @@ pub struct Doc<'a> {
     /// The style sheet of each style.
     home: HashMap<u32, usize>,
     made: RefCell<HashMap<(u32, u32), (Para, Chars)>>,
+    /// Comments of Pages, by the names of the places in the text.
+    comments: HashMap<&'a str, Arc<Comment>>,
 }
 
 #[derive(Default)]
@@ -57,8 +60,14 @@ pub fn color(e: El) -> Option<Ink> {
 
 impl<'a> Doc<'a> {
     pub fn new(dom: &'a Dom, files: &'a Files) -> Doc<'a> {
-        let mut d = Doc { files, ids: HashMap::new(), sheets: Vec::new(), home: HashMap::new(), made: RefCell::default() };
+        let mut d = Doc { files, ids: HashMap::new(), sheets: Vec::new(), home: HashMap::new(), made: RefCell::default(), comments: HashMap::new() };
         d.index(dom.root(), None, 0);
+        for a in dom.root().child("annotations").into_iter().filter(|_| files.comments).flat_map(|a| a.elements()) {
+            if let (Some(at), Some(t)) = (a.attr("target"), a.find("text-body")) {
+                let text = super::super::extras::words(t);
+                d.comments.insert(at, Arc::new(Comment { text: text.trim_end().into(), ..Comment::default() }));
+            }
+        }
         d
     }
 
@@ -1072,6 +1081,11 @@ impl<'a> Texts<'_, 'a> {
                         Some(t) => text(p, &t),
                         None => self.inline(k, chars, p, depth + 1),
                     }
+                }
+                "annotation-field" => {
+                    let c = k.attr("ID").and_then(|id| self.doc.comments.get(id));
+                    p.bits.extend(c.map(|c| Bit::Comment(c.clone())));
+                    self.inline(k, chars, p, depth + 1);
                 }
                 "footnote-mark" => p.bits.push(Bit::NoteMark(chars.clone(), false)),
                 "footnote" => {

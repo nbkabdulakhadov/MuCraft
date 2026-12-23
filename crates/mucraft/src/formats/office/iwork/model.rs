@@ -1,9 +1,11 @@
 //! What documents of Pages, Numbers and Keynote are made of, whatever
 //! version wrote them, and how it becomes a document or slides.
 
+use super::super::extras::note;
 use super::super::deck::{paragraph, Bullet, Deck, Lines, Run};
 use super::super::numfmt;
 use super::super::word::{self, emu, escape, hex, Chars, Float, Frame, Line, LineHeight, Para, Spot, Word};
+use crate::formats::Comment;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -49,6 +51,7 @@ pub enum Bit {
     Item(Box<Item>),
     /// "page" or "column".
     Break(&'static str),
+    Comment(Arc<Comment>),
 }
 
 /// Where something floats, and what the text does.
@@ -138,11 +141,12 @@ pub struct Item {
     pub shadow: Option<Shadow>,
     pub alpha: f32,
     pub link: Option<String>,
+    pub comments: Vec<Comment>,
 }
 
 impl Item {
     pub fn new(at: [f32; 4], kind: Kind) -> Item {
-        Item { at, turn: 0.0, flip: (false, false), kind, fill: None, pen: None, shadow: None, alpha: 1.0, link: None }
+        Item { at, turn: 0.0, flip: (false, false), kind, fill: None, pen: None, shadow: None, alpha: 1.0, link: None, comments: Vec::new() }
     }
 }
 
@@ -169,6 +173,7 @@ pub struct Cell {
     pub valign: &'static str,
     /// Rows and columns it covers; (0, 0) when another covers it.
     pub span: Option<(u32, u32)>,
+    pub comments: Vec<Comment>,
 }
 
 /// What may be shown in a cell.
@@ -304,7 +309,11 @@ pub fn date_text(pattern: &str, v: f64, low: bool) -> String {
             'F' => num((d as i64 - 1) / 7 + 1, k),
             'w' => num(weeks(of_year), k),
             'W' => num(weeks(d as i64), k),
-            'Q' | 'q' => num((m as i64 - 1) / 3 + 1, k),
+            'Q' | 'q' => match ((m as usize - 1) / 3 % 4, k) {
+                (q, 1 | 2) => num(q as i64 + 1, k),
+                (q, 3) => out.push_str(["Q1", "Q2", "Q3", "Q4"][q]),
+                (q, _) => out.push_str(["1st quarter", "2nd quarter", "3rd quarter", "4th quarter"][q]),
+            },
             'a' => out.push_str(match (h < 12, low) { (true, false) => "AM", (false, false) => "PM", (true, true) => "am", (false, true) => "pm" }),
             'H' => num(h as i64, k),
             'k' => num(if h == 0 { 24 } else { h as i64 }, k),
@@ -729,6 +738,12 @@ impl Media for Slides {
             out.push_str("</tr>");
         }
         out.push_str("</tbl></graphicData></graphic></graphicFrame>");
+        // Comments are at the upper right corners of their cells.
+        for ((r, c), cell) in g.cells.iter().filter(|c| !c.1.comments.is_empty()) {
+            let sum = |v: &[f32], n: usize| v[..n.min(v.len())].iter().sum::<f32>();
+            let at = (x + sum(&g.cols, *c as usize + cell.span.map_or(1, |s| s.1.max(1)) as usize), y + sum(&g.rows, *r as usize));
+            cell.comments.iter().for_each(|n| out.push_str(&note(n, at)));
+        }
     }
 }
 
@@ -903,6 +918,12 @@ fn write_item(i: &Item, m: &mut dyn Media, out: &mut String) {
                 m.words(t, &body, out);
             }
             let _ = write!(out, "</{shape}>");
+            // Slides have the comments beside what they are on.
+            for b in text.iter().filter(|_| shape == "sp").flat_map(|t| &t.story.paras).flat_map(|p| &p.bits) {
+                if let Bit::Comment(c) = b {
+                    out.push_str(&note(c, (x + w, y)));
+                }
+            }
         }
         Kind::Picture(data, crop) => {
             let id = m.picture(data);
@@ -933,6 +954,9 @@ fn write_item(i: &Item, m: &mut dyn Media, out: &mut String) {
             }
             let _ = write!(out, "</{group}>");
         }
+    }
+    if shape == "sp" {
+        i.comments.iter().for_each(|c| out.push_str(&note(c, (x + w, y))));
     }
 }
 
@@ -1000,7 +1024,16 @@ impl Pages {
             }
             Bit::NoteMark(c, end) => self.word.note_mark(c, *end),
             Bit::Break(kind) => self.word.break_to(kind),
-            Bit::Item(i) => match &i.kind {
+            Bit::Comment(c) => self.word.comment(c),
+            Bit::Item(i) => {
+                i.comments.iter().for_each(|c| self.word.comment(c));
+                self.inline(i);
+            }
+        }
+    }
+
+    fn inline(&mut self, i: &Item) {
+            match &i.kind {
                 Kind::Table(g) => {
                     let open = self.word.in_para();
                     if open {
@@ -1010,13 +1043,12 @@ impl Pages {
                 }
                 _ => {
                     let mut s = String::new();
-                    let mut own = (**i).clone();
+                    let mut own = i.clone();
                     (own.at[0], own.at[1]) = (0.0, 0.0);
                     write_item(&own, self, &mut s);
                     self.word.inline(i.at[2], i.at[3], &s);
                 }
-            },
-        }
+            }
     }
 
     pub fn float(&mut self, i: &Item, w: &Where) {
@@ -1026,6 +1058,7 @@ impl Pages {
             self.grid(g, Some(Frame { x, y, across, down, dist: (w.margin, w.margin), ..Frame::default() }));
             return;
         }
+        i.comments.iter().for_each(|c| self.word.comment(c));
         let mut s = String::new();
         let mut own = i.clone();
         (own.at[0], own.at[1]) = (0.0, 0.0);
@@ -1064,7 +1097,18 @@ impl Pages {
                 if let Some(f @ (Fill::Gradient(..) | Fill::Image(..))) = &cell.fill {
                     write_fill(f, 1.0, (g.cols[c..c + cs].iter().sum(), *h), self, &mut fill);
                 }
-                let content = if rs == 0 { self.apart(&Story::default()) } else { self.apart(&cell.story) };
+                let content = if rs == 0 {
+                    self.apart(&Story::default())
+                } else if cell.comments.is_empty() {
+                    self.apart(&cell.story)
+                } else {
+                    let mut story = cell.story.clone();
+                    if story.paras.is_empty() {
+                        story.paras.push(Par::default());
+                    }
+                    story.paras[0].bits.splice(0..0, cell.comments.iter().map(|c| Bit::Comment(Arc::new(c.clone()))));
+                    self.apart(&story)
+                };
                 cells.push(word::Cell {
                     width: g.cols[c..c + cs].iter().sum(),
                     span: cs,

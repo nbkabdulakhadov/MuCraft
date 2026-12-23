@@ -4,6 +4,7 @@ use super::super::word::{self, Chars, LineHeight, Para, Section, TabStop};
 use super::iwa::{Field, Msg, Objects};
 use super::model::*;
 use super::Files;
+use crate::formats::Comment;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -18,6 +19,13 @@ pub struct Doc<'a> {
     low: bool,
     /// The formats that the document names itself, by their identifiers.
     formats: HashMap<(u64, u64), Msg<'a>>,
+}
+
+/// A row of a table with categories.
+enum Line {
+    Row(usize),
+    /// How deep it is, and its name.
+    Category(usize, String),
 }
 
 fn color(m: Msg) -> Option<Ink> {
@@ -112,6 +120,23 @@ impl<'a> Doc<'a> {
             at = m.at(base)?.id(3);
         }
         None
+    }
+
+    /// What someone wrote about a thing, and the answers to it.
+    fn comments(&self, id: Option<u64>) -> Vec<Comment> {
+        let mut out = Vec::new();
+        if self.files.comments {
+            self.comment(id, 0, &mut out);
+        }
+        out
+    }
+
+    fn comment(&self, id: Option<u64>, depth: u32, out: &mut Vec<Comment>) {
+        let Some(m) = self.o.msg(id).filter(|_| depth < 20 && out.len() < 1000) else { return };
+        let author = self.o.msg(m.id(3)).and_then(|a| a.text(1)).unwrap_or_default();
+        let date = m.msg(2).and_then(|d| d.double(1)).map_or(String::new(), |v| date_text("yyyy-MM-dd'T'HH:mm:ss'Z'", v, false));
+        out.push(Comment { author, date, text: m.text(1).unwrap_or_default().trim_end().into() });
+        m.ids(4).into_iter().for_each(|r| self.comment(Some(r), depth + 1, out));
     }
 
     // --- texts -----------------------------------------------------------
@@ -256,6 +281,15 @@ impl<'a> Doc<'a> {
             t
         };
         let (paras, lists, runs, things, fields, notes, secs) = (carried(5), carried(7), table(8), table(9), table(11), table(16), table(17));
+        // Comments are on what is highlighted, in newer versions also where
+        // that overlaps.
+        let mut marks: Vec<(usize, u64)> = Vec::new();
+        if self.files.comments {
+            marks = table(23).into_iter().filter_map(|m| Some((m.0, m.1?))).collect();
+            marks.extend(m.msg(25).into_iter().flat_map(|t| t.list(1)).filter_map(|e| Some((e.msg(1)?.num(1).unwrap_or(0) as usize, e.id(2)?))));
+            marks.sort_unstable();
+            marks.dedup();
+        }
         let numbers = |f: u32| -> Vec<(usize, u32, u32)> { m.msg(f).into_iter().flat_map(|t| t.list(1)).map(|e| (e.num(1).unwrap_or(0) as usize, e.num(2).unwrap_or(0) as u32, e.num(3).unwrap_or(0) as u32)).collect() };
         let (levels, starts) = (numbers(6), numbers(14));
         let mut counts: Vec<u32> = Vec::new();
@@ -282,7 +316,11 @@ impl<'a> Doc<'a> {
             let mut link = false;
             while k < end {
                 // As far as nothing changes.
-                let next = [&runs, &fields].iter().filter_map(|t| t.get(t.partition_point(|e| e.0 <= k))).map(|e| e.0).min().unwrap_or(end).min(end);
+                let next = [&runs, &fields].iter().filter_map(|t| t.get(t.partition_point(|e| e.0 <= k))).map(|e| e.0).chain(marks.iter().map(|m| m.0).find(|m| *m > k)).min().unwrap_or(end).min(end);
+                for m in marks.iter().filter(|m| m.0 == k) {
+                    let id = self.o.msg(Some(m.1)).and_then(|h| h.id(1));
+                    p.bits.extend(self.comments(id).into_iter().map(|c| Bit::Comment(Arc::new(c))));
+                }
                 if k == i || fields.binary_search_by_key(&k, |e| e.0).is_ok() {
                     if link {
                         p.bits.push(Bit::EndLink);
@@ -470,6 +508,7 @@ impl<'a> Doc<'a> {
         i.flip = (flags & 4 != 0, flags & 8 != 0);
         i.turn = -g.float(4).unwrap_or(0.0);
         i.link = m.text(4).filter(|t| !t.is_empty());
+        i.comments = self.comments(m.id(6));
     }
 
     /// A line or a fill of a `TSWP.ShapeStyleArchive` (or of its base).
@@ -605,7 +644,7 @@ impl<'a> Doc<'a> {
                 let t = if kind == 6007 { m.msg(1)? } else { m };
                 self.place(t.msg(1)?, &mut i);
                 let m = self.o.msg(t.id(2))?;
-                let g = self.table(m)?;
+                let g = self.table(m, t.id(5))?;
                 if g.name.is_some() {
                     // The title is within the place of the table.
                     let h = m.double(33).filter(|h| *h > 0.0).map_or(super::table_size(&g).0, |h| h as f32);
@@ -616,6 +655,14 @@ impl<'a> Doc<'a> {
             5021 | 5000 => {
                 self.place(m.msg(1)?, &mut i);
                 i.kind = Kind::Chart(self.chart(m.msg(10000)?, &mut i.at)?.xml());
+            }
+            2014 => {
+                self.place(m.at(&[1, 1, 1])?, &mut i);
+                i.comments = self.comments(m.id(2));
+                if i.comments.is_empty() {
+                    return None;
+                }
+                (i.at[2], i.at[3]) = (1.0, 1.0);
             }
             _ => return self.shape(kind, m, i, depth),
         }
@@ -683,7 +730,42 @@ impl<'a> Doc<'a> {
         own.filter_map(|e| Some((e.num(1)? as u32, e))).collect()
     }
 
-    fn table(&self, m: Msg<'a>) -> Option<Grid> {
+    /// The rows of a table in the order that its categories give them, with a
+    /// row before each category: rows by their numbers, or what a category
+    /// is called and how deep it is. `order` is a `TST.CategoryOrderArchive`.
+    fn categories(&self, m: Msg<'a>, order: Option<u64>) -> Option<Vec<Line>> {
+        let by = self.o.msg(self.o.msg(m.id(86))?.id(1)).filter(|b| b.flag(6))?;
+        let uid = |m: Msg| (m.num(1).unwrap_or(0), m.num(2).unwrap_or(0));
+        let mut names: HashMap<(u64, u64), (usize, String)> = HashMap::new();
+        let mut open: Vec<(Msg<'a>, usize)> = by.msg(3).or_else(|| self.o.msg(by.id(18))).into_iter().map(|r| (r, 0)).collect();
+        while let Some((node, level)) = open.pop() {
+            for k in node.list(3).chain(node.ids(10).into_iter().filter_map(|k| self.o.msg(Some(k)))) {
+                let v = k.msg(7);
+                let part = |f: u32| v.and_then(|v| v.msg(f));
+                let (value, format) = match v.and_then(|v| v.num(1)) {
+                    Some(2) => (Value::Bool(part(2)?.flag(1)), part(2)?.msg(2)),
+                    Some(3) => (Value::Date(part(3)?.double(1)?), part(3)?.msg(2)),
+                    Some(4) => (Value::Number(part(4)?.double(1).unwrap_or(0.0)), part(4)?.msg(3)),
+                    Some(5) => (Value::Text(part(5)?.text(1)?), None),
+                    _ => (Value::Text(String::new()), None),
+                };
+                names.insert(uid(k.msg(1)?), (level, format.and_then(|f| self.shown(&value, f)).unwrap_or_else(|| value.show(""))));
+                if level < 20 && names.len() < 200_000 {
+                    open.push((k, level + 1));
+                }
+            }
+        }
+        let rows: HashMap<(u64, u64), usize> = by.msg(15)?.list(1).enumerate().map(|(i, u)| (uid(u), i)).collect();
+        let map = self.o.msg(self.o.msg(order)?.id(2))?;
+        let all: Vec<(u64, u64)> = map.list(4).map(uid).collect();
+        map.nums(6).into_iter().map(|i| all.get(i as usize)).map(|u| match (names.get(u?), rows.get(u?)) {
+            (Some((level, name)), _) => Some(Line::Category(*level, name.clone())),
+            (_, Some(r)) => Some(Line::Row(*r)),
+            _ => None,
+        }).collect()
+    }
+
+    fn table(&self, m: Msg<'a>, order: Option<u64>) -> Option<Grid> {
         let (nr, nc) = (m.num(6)? as usize, m.num(7)? as usize);
         if nr == 0 || nc == 0 || nr > 200_000 || nc > 2000 {
             return None;
@@ -736,6 +818,7 @@ impl<'a> Doc<'a> {
         let rich = self.entries(store.id(17));
         let formats = self.entries(store.id(22).or_else(|| store.id(11)));
         let choices = self.entries(store.id(16));
+        let notes = if self.files.comments { self.entries(store.id(19)) } else { HashMap::new() };
         let mut cells: HashMap<(usize, usize), Packed> = HashMap::new();
         if let Some(t) = store.msg(3) {
             let size = t.num(2).filter(|s| *s > 0).unwrap_or(256) as usize;
@@ -780,6 +863,20 @@ impl<'a> Doc<'a> {
         let (cx, rx) = (place(&cols), place(&rows));
         g.cols = cols.iter().filter(|c| c.1).map(|c| c.0.max(1.0)).collect();
         g.rows = rows.iter().filter(|c| c.1).map(|c| c.0).collect();
+        // Stripes count from the start of a category.
+        let lines = self.categories(m, order);
+        let mut nth: Vec<usize> = (0..nr).map(|r| r.saturating_sub(hr)).collect();
+        let mut n = 0;
+        for l in lines.iter().flatten() {
+            match l {
+                Line::Category(..) => n = 0,
+                Line::Row(r) if *r >= hr && *r < nr => {
+                    nth[*r] = n;
+                    n += 1;
+                }
+                _ => {}
+            }
+        }
         let mut made: HashMap<(Option<u64>, Option<u64>), Cell> = HashMap::new();
         for r in 0..nr {
             let Some(y) = rx[r] else { continue };
@@ -792,7 +889,7 @@ impl<'a> Doc<'a> {
                 let mut cell = made.entry((look, text)).or_insert_with(|| self.cell_look(look, text)).clone();
                 // Stripes go over the fill of all, not over a cell's own.
                 let own = || p.and_then(|p| by(p.cell_style)).and_then(|s| self.prop_at(Some(s), &[1], &[11], 1, 0)).is_some_and(|f| f.1 == 0);
-                if band.is_some() && k == 0 && (r - hr) % 2 == 1 && !own() {
+                if band.is_some() && k == 0 && nth[r] % 2 == 1 && !own() {
                     cell.fill = band.clone();
                 }
                 cell.span = covered.get(&(r, c)).copied();
@@ -802,6 +899,7 @@ impl<'a> Doc<'a> {
                 }
                 if let Some(p) = p {
                     self.cell_text(p, &strings, &rich, &formats, &choices, &mut cell);
+                    cell.comments = p.comment.and_then(|k| notes.get(&k)).map_or(Vec::new(), |e| self.comments(e.id(10)));
                 }
                 if cell.story.paras.first().is_some_and(|p| p.look.align == "auto") {
                     cell.story.paras.iter_mut().for_each(|p| p.look.align = "left");
@@ -821,7 +919,51 @@ impl<'a> Doc<'a> {
                 g.cells.insert((y, x), cell);
             }
         }
+        if let Some(lines) = lines {
+            self.sort(&mut g, m, &lines, &rx);
+        }
         Some(g)
+    }
+
+    /// Puts the rows in the order of the categories (`at` tells where they
+    /// are so far), which get rows of their own.
+    fn sort(&self, g: &mut Grid, m: Msg<'a>, lines: &[Line], at: &[Option<u32>]) {
+        let old = std::mem::take(&mut g.cells);
+        let heights = std::mem::take(&mut g.rows);
+        let mut rows: Vec<Vec<Cell>> = Vec::new();
+        for ((r, c), cell) in old {
+            rows.resize_with(rows.len().max(r as usize + 1), Vec::new);
+            let row = &mut rows[r as usize];
+            row.resize_with(row.len().max(c as usize), Cell::default);
+            row.push(cell);
+        }
+        for l in lines {
+            let y = g.rows.len() as u32;
+            match l {
+                Line::Row(r) => {
+                    let Some(o) = at.get(*r).copied().flatten() else { continue };
+                    let Some(h) = heights.get(o as usize) else { continue };
+                    g.rows.push(*h);
+                    let cells = rows.get_mut(o as usize).map(std::mem::take).unwrap_or_default();
+                    g.cells.extend(cells.into_iter().enumerate().map(|(x, c)| ((y, x as u32), c)));
+                }
+                Line::Category(level, name) => {
+                    let k = (*level as u32).min(4);
+                    let mut cell = self.cell_look(m.id(60 + k), m.id(65 + k));
+                    let first = cell.story.paras.first().cloned().unwrap_or_default();
+                    let mut look = first.look;
+                    (look.align, look.left) = ("left", 9.0 * *level as f32);
+                    cell.story.paras = vec![Par { look, label: None, bits: vec![Bit::Text(first.end.clone(), format!("▼ {name}"))], end: first.end }];
+                    let n = g.cols.len() as u32;
+                    for x in 1..n {
+                        g.cells.insert((y, x), Cell { span: Some((0, 0)), ..Cell::default() });
+                    }
+                    cell.span = (n > 1).then_some((1, n));
+                    g.cells.insert((y, 0), cell);
+                    g.rows.push(m.float(16).unwrap_or(20.0).clamp(1.0, 1000.0));
+                }
+            }
+        }
     }
 
     /// Lines that were set apart from the style: upright ones by column and
@@ -1163,6 +1305,7 @@ struct Packed {
     rich: Option<u32>,
     cell_style: Option<u32>,
     text_style: Option<u32>,
+    comment: Option<u32>,
     /// For numbers, currency, dates, durations, text and checkboxes.
     formats: [Option<u32>; 6],
 }
@@ -1202,6 +1345,7 @@ impl Packed {
                 5 => c.cell_style = v,
                 6 => c.text_style = v,
                 13..=18 => c.formats[bit - 13] = v,
+                19 => c.comment = v,
                 _ => {}
             }
         }
@@ -1237,7 +1381,10 @@ impl Packed {
             p += 4;
         }
         for bit in if version > 1 { &[0x1000u32, 0x2000][..] } else { &[0x1000][..] } {
-            p += if flags & bit != 0 { 4 } else { 0 };
+            if flags & bit != 0 {
+                c.comment = if *bit == 0x1000 { u32_at(p) } else { c.comment };
+                p += 4;
+            }
         }
         if flags & 0x10 != 0 {
             c.string = u32_at(p);

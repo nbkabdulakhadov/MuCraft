@@ -23,6 +23,8 @@ pub struct Files {
     zip: Zip,
     folder: String,
     known: RefCell<HashMap<String, Option<Arc<Vec<u8>>>>>,
+    /// Whether comments were asked for.
+    comments: bool,
 }
 
 impl Files {
@@ -57,7 +59,7 @@ pub fn is_iwork(z: &Zip) -> bool {
 
 pub fn open(z: Zip, flow: &Flow) -> Result<Box<dyn PagedDocument>> {
     let folder = folder(&z).unwrap_or_default();
-    let files = Files { zip: z, folder, known: RefCell::default() };
+    let files = Files { zip: z, folder, known: RefCell::default(), comments: flow.comments || flow.margin_comments };
     let bad = |what: &str| Error::Unsupported(format!("this document of Apple iWork: {what}"));
     if let Some(d) = MAIN.iter().find_map(|m| files.get(m)) {
         let data = abw::gunzip(&d).unwrap_or_else(|| d.to_vec());
@@ -281,7 +283,7 @@ fn table_size(g: &Grid) -> (f32, (f32, f32)) {
 
 /// Where a length is cut so that each piece has room. Each span tells where
 /// something starts and ends, where it may be cut, and what it repeats.
-fn cuts(total: f32, room: f32, spans: &[(f32, f32, Vec<f32>, f32)]) -> Vec<f32> {
+fn cuts(total: f32, room: f32, spans: &[(f32, f32, Vec<f32>, f32)], rows: bool) -> Vec<f32> {
     let mut v = vec![0.0];
     let mut at = 0.0;
     while v.len() < 4000 {
@@ -291,6 +293,7 @@ fn cuts(total: f32, room: f32, spans: &[(f32, f32, Vec<f32>, f32)]) -> Vec<f32> 
             break;
         }
         let mut cut = full;
+        let mut first = None;
         loop {
             let mut next = cut;
             for (a, b, breaks, _) in spans.iter().filter(|s| s.0 < cut - 0.01 && s.1 > cut + 0.5) {
@@ -305,6 +308,13 @@ fn cuts(total: f32, room: f32, spans: &[(f32, f32, Vec<f32>, f32)]) -> Vec<f32> 
                 break;
             }
             cut = next;
+            // Rows of tables side by side may never end together: then a
+            // few of them reach into the margin.
+            let near = *first.get_or_insert(next);
+            if rows && cut < full - room * 0.15 && near >= full - room * 0.15 {
+                cut = near;
+                break;
+            }
         }
         at = if cut > at + 1.0 { cut } else { full };
         v.push(at);
@@ -338,7 +348,7 @@ fn canvas(c: &Canvas, out: &mut Slides) {
             end = (end.0.max(x + w), end.1.max(y + h));
         }
     }
-    let (xs, ys) = (cuts(end.0, room.0, &spans.0), cuts(end.1, room.1, &spans.1));
+    let (xs, ys) = (cuts(end.0, room.0, &spans.0, false), cuts(end.1, room.1, &spans.1, true));
     for (yi, &y0) in ys.iter().enumerate() {
         let y1 = ys.get(yi + 1).copied().unwrap_or(f32::MAX);
         for (xi, &x0) in xs.iter().enumerate() {
@@ -414,6 +424,14 @@ fn part(g: &Grid, (x0, x1): (f32, f32), (y0, y1): (f32, f32)) -> Option<(Grid, f
         for (x, c) in cols.iter().enumerate() {
             if let Some(cell) = g.cells.get(&(*r as u32, *c as u32)) {
                 let mut cell = cell.clone();
+                if x == 0 && cell.span == Some((0, 0)) {
+                    // A cell over several columns that began on another page
+                    // goes on without its text.
+                    let left = (0..*c).rev().find_map(|k| g.cells.get(&(*r as u32, k as u32)).filter(|o| o.span.is_some_and(|s| s.0 == 1 && k + s.1 as usize > *c)).map(|o| (k, o)));
+                    if let Some((k, o)) = left {
+                        cell = Cell { story: Story::default(), comments: Vec::new(), span: Some((1, (k as u32 + o.span.unwrap().1) - *c as u32)), ..o.clone() };
+                    }
+                }
                 if let Some(s) = &mut cell.span {
                     *s = (s.0.min((rows.len() - y) as u32), s.1.min((cols.len() - x) as u32));
                 }
@@ -530,6 +548,104 @@ mod tests {
         out
     }
 
+    /// A file of objects: their numbers, kinds and messages.
+    fn file(objects: Vec<(u64, u32, Vec<u8>)>) -> Vec<u8> {
+        let mut d = Vec::new();
+        for (id, kind, m) in objects {
+            let head = [n(1, id), f(2, &[n(1, kind as u64), n(3, m.len() as u64)].concat())].concat();
+            d.extend([varint(head.len() as u64), head, m].concat());
+        }
+        // One literal of Snappy.
+        let block = [varint(d.len() as u64), vec![61 << 2], ((d.len() - 1) as u16).to_le_bytes().to_vec(), d].concat();
+        let iwa = [&[0u8][..], &(block.len() as u32).to_le_bytes()[..3], &block].concat();
+        super::super::tests::zip_of(&[("Index/Document.iwa", &iwa)])
+    }
+
+    /// Comments by their place, author and text.
+    fn noted(d: &dyn PagedDocument, page: usize) -> Vec<(i32, i32, String)> {
+        d.comments(page).iter().map(|((x, y), c)| (x.round() as i32, y.round() as i32, format!("{}{}: {}", c.author, c.date, c.text))).collect()
+    }
+
+    fn asked() -> Flow {
+        Flow { comments: true, ..Default::default() }
+    }
+
+    #[test]
+    fn comments_since_2013() {
+        let to = |id: u64| n(1, id);
+        let place = |x: f32| f(1, &f(1, &[f(1, &pair(x, 40.0)), f(2, &pair(100.0, 80.0))].concat()));
+        let day = [&[0x09][..], &86400f64.to_le_bytes()].concat();
+        let objects = vec![
+            (1, 1, f(2, &to(2))),
+            (2, 2, [f(3, &f(2, &to(3))), f(4, &pair(400.0, 300.0))].concat()),
+            (3, 4, f(2, &to(4))),
+            (4, 5, [f(7, &to(5)), f(7, &to(6)), f(1, &to(99))].concat()),
+            // A text with a comment on some of it, and one of its own.
+            (5, 2011, [f(1, &place(50.0)), f(4, &to(7))].concat()),
+            (6, 2014, [f(1, &f(1, &place(200.0))), f(2, &to(9))].concat()),
+            (7, 2001, [f(3, b"Hello there"), f(23, &f(1, &[n(1, 6), f(2, &to(8))].concat()))].concat()),
+            (8, 2013, f(1, &to(10))),
+            (9, 3056, [f(1, b"Look"), f(3, &to(11)), f(4, &to(10))].concat()),
+            (10, 3056, [f(1, "At\nthis\n".as_bytes()), f(2, &day)].concat()),
+            (11, 212, f(1, b"Eve")),
+        ];
+        let z = file(objects);
+        let show = |flow: &Flow| open(Zip::open(z.clone().into()).unwrap(), flow).unwrap();
+        assert!(show(&Flow::default()).comments(0).is_empty());
+        let dated = "2001-01-02T00:00:00Z: At\nthis";
+        assert_eq!(noted(&*show(&asked()), 0), [(150, 40, dated.into()), (201, 40, "Eve: Look".into()), (201, 40, dated.into())]);
+    }
+
+    #[test]
+    fn comments_of_pages_09() {
+        let note = |id: &str, t: &str| format!("<sf:annotation sf:target='{id}'><sf:text><sf:text-storage><sf:text-body><sf:p>{t}</sf:p><sf:p>more</sf:p></sf:text-body></sf:text-storage></sf:text></sf:annotation>");
+        let body = format!("<sl:document {NS}><sl:slprint-info sf:page-width='420' sf:page-height='595'/><sf:annotations>{}{}</sf:annotations><sf:text-storage sf:kind='body'><sf:text-body><sf:section><sf:layout><sf:p>on <sf:annotation-field sfa:ID='a1'>this</sf:annotation-field></sf:p></sf:layout></sf:section></sf:text-body></sf:text-storage></sl:document>", note("a0", "none"), note("a1", "yes"));
+        let d = open(zip(&[("index.xml", &body)]), &asked()).unwrap();
+        assert_eq!(d.comments(0).iter().map(|c| c.1.text.clone()).collect::<Vec<_>>(), ["yes\nmore"]);
+        assert!(d.page_text(0).contains("on this"));
+    }
+
+    #[test]
+    fn categories_of_tables() {
+        let to = |id: u64| n(1, id);
+        let uid = |a: u64| [n(1, a), n(2, 7)].concat();
+        let text = |key: u64, t: &str| f(3, &[n(1, key), f(3, t.as_bytes())].concat());
+        // A cell with the number of its text, and of its comment.
+        let cell = |k: u8, note: u32| [&[5, 3, 0, 0, 0, 0, 0, 0][..], &(8u32 | (note > 0) as u32 * 0x8_0000).to_le_bytes(), &(k as u32).to_le_bytes(), &note.to_le_bytes()].concat();
+        let row = |r: u64, v: &[u8], note: u32| {
+            let cells: Vec<Vec<u8>> = v.iter().map(|k| cell(*k, note)).collect();
+            let places: Vec<u8> = (0..v.len() as u16).flat_map(|i| (i * 20).to_le_bytes()).collect();
+            f(5, &[n(1, r), f(6, &cells.concat()), f(7, &places)].concat())
+        };
+        let string = |t: &str| [n(1, 5), f(5, &f(1, t.as_bytes()))].concat();
+        // Quarters of a year, by a date in the second.
+        let date = [n(1, 3), f(3, &[&[0x09][..], &(100.0 * 86400f64).to_le_bytes(), &f(2, &[n(1, 261), f(14, b"QQQ yyyy")].concat())].concat())].concat();
+        let node = |id: u64, value: &[u8], inner: &[u8]| f(3, &[f(1, &uid(id)), inner.to_vec(), f(7, value)].concat());
+        let store = [f(3, &[f(1, &[n(1, 0), f(2, &to(5))].concat()), n(2, 256)].concat()), f(4, &to(6)), f(19, &to(7))].concat();
+        let order = [4u64, 5, 0, 6, 2, 1, 3];
+        let objects = vec![
+            (1, 1, f(1, &to(2))),
+            (2, 2, f(2, &to(3))),
+            (3, 6000, [f(1, &f(1, &[f(1, &pair(0.0, 0.0)), f(2, &pair(200.0, 100.0))].concat())), f(2, &to(4)), f(5, &to(10))].concat()),
+            (4, 6001, [n(6, 4), n(7, 2), n(9, 1), f(4, &store), f(86, &to(8))].concat()),
+            (5, 6002, [row(0, &[1, 2], 0), row(1, &[3, 4], 0), row(2, &[5, 6], 9), row(3, &[7, 8], 0)].concat()),
+            (6, 6005, (1..=8).flat_map(|k| text(k, ["head", "er", "one", "1", "two", "2", "three", "3"][k as usize - 1])).collect()),
+            (7, 6005, f(3, &[n(1, 9), f(10, &to(12))].concat())),
+            (8, 6372, f(1, &to(9))),
+            (9, 6373, [f(3, &[node(104, &string("Even"), &node(106, &date, &[])), node(105, &string("Odd"), &[])].concat()), n(6, 1), f(15, &(0..4).flat_map(|r| f(1, &uid(100 + r))).collect::<Vec<_>>())].concat()),
+            (10, 6318, [f(1, &to(3)), f(2, &to(11))].concat()),
+            (11, 6267, [(100..107).flat_map(|r| f(4, &uid(r))).collect::<Vec<_>>(), f(6, &[order[2], order[0], order[3], order[4], order[1], order[5], order[6]].iter().flat_map(|v| varint(*v)).collect::<Vec<_>>())].concat()),
+            (12, 3056, f(1, b"even")),
+        ];
+        let d = open(Zip::open(file(objects).into()).unwrap(), &asked()).unwrap();
+        let t: Vec<String> = d.page_text(0).lines().map(|l| l.replace('\t', " ")).filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(t, ["head er", "▼ Even", "▼ Q2 2001", "two 2", "▼ Odd", "one 1", "three 3"]);
+        let c = noted(&*d, 0);
+        assert_eq!((c.len(), c[0].2.as_str()), (2, ": even"));
+        // Its row is the fourth now.
+        assert!((c[0].1 - (54 + 3 * 20)).abs() <= 1, "{c:?}");
+    }
+
     #[test]
     fn slides_since_2013() {
         let to = |id: u64| n(1, id);
@@ -544,17 +660,9 @@ mod tests {
             (6, 2001, [f(3, "Hello\nthere".as_bytes()), f(5, &f(1, &[n(1, 0), f(2, &to(7))].concat()))].concat()),
             (7, 2022, f(11, &[vec![0x1D], 30f32.to_le_bytes().to_vec(), f(5, b"Courier-Bold")].concat())),
         ];
-        let mut d = Vec::new();
-        for (id, kind, m) in objects {
-            let head = [n(1, id), f(2, &[n(1, kind as u64), n(3, m.len() as u64)].concat())].concat();
-            d.extend([varint(head.len() as u64), head, m].concat());
-        }
-        // One literal of Snappy.
-        let block = [varint(d.len() as u64), vec![61 << 2], ((d.len() - 1) as u16).to_le_bytes().to_vec(), d].concat();
-        let iwa = [&[0u8][..], &(block.len() as u32).to_le_bytes()[..3], &block].concat();
         let o = iwa::Objects::default();
         assert!(new::kind(&o).is_none());
-        let z = super::super::tests::zip_of(&[("Index/Document.iwa", &iwa)]);
+        let z = file(objects);
         let d = AnyDocument::from_bytes(z.clone(), "").unwrap();
         assert_eq!((d.page_count(), d.page_size(0)), (1, (400.0, 300.0)));
         assert_eq!(d.text(0).trim(), "Hello\nthere");
@@ -590,5 +698,11 @@ mod tests {
         assert_eq!((paper("iso-a5"), paper("na-legal"), paper("")), ((420.0, 595.0), (612.0, 1008.0), (595.0, 842.0)));
         assert_eq!((label("upper-roman", "(%L)", &[4]), label("decimal", "%P%L.", &[2, 3])), ("(IV)".into(), "2.3.".into()));
         assert_eq!((letters(28, false), roman(1994, false)), ("ab".into(), "mcmxciv".into()));
+        // Two tables whose rows never end together: some may reach into the
+        // margin, columns not.
+        let rows = |h: f32| (0.0, h * 100.0, (0..=100).map(|k| k as f32 * h).collect::<Vec<_>>(), 0.0);
+        let spans = [rows(10.0), rows(10.3)];
+        assert!((cuts(1030.0, 500.0, &spans, true)[1] - 494.4).abs() < 0.1);
+        assert!(cuts(1030.0, 500.0, &spans, false)[1] < 420.0);
     }
 }
