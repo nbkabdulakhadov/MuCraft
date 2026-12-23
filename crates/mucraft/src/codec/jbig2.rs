@@ -150,12 +150,17 @@ impl Bitmap {
         }
     }
 
-    fn grow_height(&mut self, h: u32, default: u32) {
+    fn grow_height(&mut self, h: u32, default: u32) -> R<()> {
         if h <= self.h {
-            return;
+            return Ok(());
         }
+        if self.stride as u64 * 8 * h as u64 > MAX_PIXELS {
+            return err("page too large");
+        }
+        spend(self.stride as u64 * 4 * (h - self.h) as u64)?;
         self.data.resize(self.stride * h as usize, if default != 0 { 0xFF } else { 0 });
         self.h = h;
+        Ok(())
     }
 }
 
@@ -1036,8 +1041,10 @@ fn table_for(sel: u32, std: &[u8], custom: &mut std::slice::Iter<'_, HuffTable>)
 }
 
 impl State {
-    fn input_symbols(&self, seg: &Segment<'_>) -> Vec<Arc<Vec<Bitmap>>> {
-        seg.referred.iter().filter_map(|r| self.symbols.get(r).cloned()).collect()
+    fn input_symbols(&self, seg: &Segment<'_>) -> R<Vec<Arc<Vec<Bitmap>>>> {
+        let all: Vec<_> = seg.referred.iter().filter_map(|r| self.symbols.get(r).cloned()).collect();
+        spend(all.iter().map(|s| s.len() as u64 * 8).sum())?;
+        Ok(all)
     }
 
     fn custom_tables(&self, seg: &Segment<'_>) -> Vec<HuffTable> {
@@ -1076,7 +1083,7 @@ impl State {
         if num_new > 1 << 20 || num_ex > 1 << 21 {
             return err("too many symbols");
         }
-        let inputs = self.input_symbols(seg);
+        let inputs = self.input_symbols(seg)?;
         let mut in_syms: Vec<&Bitmap> = Vec::new();
         for s in &inputs {
             in_syms.extend(s.iter());
@@ -1192,7 +1199,7 @@ impl State {
             // Export flags.
             let exported = export_flags(total, &mut |_| iaex.decode(&mut mq));
             std::mem::swap(&mut tctx.gr, &mut gr);
-            self.finish_dict(seg.number, &in_syms, new_syms, exported, num_ex);
+            self.finish_dict(seg.number, &in_syms, new_syms, exported, num_ex)?;
         } else {
             let custom = self.custom_tables(seg);
             let mut cit = custom.iter();
@@ -1323,7 +1330,7 @@ impl State {
             }
             let t1 = std_table(1);
             let exported = export_flags(total, &mut |_| t1.decode(&mut br).flatten());
-            self.finish_dict(seg.number, &in_syms, new_syms, exported, num_ex);
+            self.finish_dict(seg.number, &in_syms, new_syms, exported, num_ex)?;
         }
         if flags & 0x200 != 0 {
             self.learnt.insert(seg.number, (gb, gr));
@@ -1331,20 +1338,20 @@ impl State {
         Ok(())
     }
 
-    fn finish_dict(&mut self, number: u32, in_syms: &[&Bitmap], new_syms: Vec<Bitmap>, exported: Vec<bool>, num_ex: u32) {
+    fn finish_dict(&mut self, number: u32, in_syms: &[&Bitmap], new_syms: Vec<Bitmap>, exported: Vec<bool>, num_ex: u32) -> R<()> {
         let mut out = Vec::with_capacity(num_ex as usize);
         let nin = in_syms.len();
         for (i, &e) in exported.iter().enumerate() {
             if !e {
                 continue;
             }
-            if i < nin {
-                out.push(in_syms[i].clone());
-            } else if let Some(s) = new_syms.get(i - nin) {
+            if let Some(s) = if i < nin { Some(in_syms[i]) } else { new_syms.get(i - nin) } {
+                spend(40 + s.data.len() as u64 * 4)?;
                 out.push(s.clone());
             }
         }
         self.symbols.insert(number, Arc::new(out));
+        Ok(())
     }
 
     fn text_region(&mut self, seg: &Segment<'_>) -> R<(RegionInfo, Bitmap)> {
@@ -1379,7 +1386,7 @@ impl State {
         };
         let instances = read_u32(d, p).ok_or_else(|| Jbig2Error("text region".into()))?;
         p += 4;
-        let inputs = self.input_symbols(seg);
+        let inputs = self.input_symbols(seg)?;
         let mut syms: Vec<&Bitmap> = Vec::new();
         for s in &inputs {
             syms.extend(s.iter());
@@ -1667,18 +1674,19 @@ impl State {
         Ok((ri, bm))
     }
 
-    fn place_region(&mut self, seg: &Segment<'_>, ri: RegionInfo, bm: Bitmap) {
+    fn place_region(&mut self, seg: &Segment<'_>, ri: RegionInfo, bm: Bitmap) -> R<()> {
         let immediate = matches!(seg.kind, 6 | 7 | 22 | 23 | 38 | 39 | 42 | 43);
         if !immediate {
             self.regions.insert(seg.number, (bm, ri.x, ri.y));
-            return;
+            return Ok(());
         }
         let default = self.page_default;
-        let Some(page) = self.page.as_mut() else { return };
-        if self.striped_unknown && ri.y + ri.h > page.h {
-            page.grow_height(ri.y + ri.h, default);
+        let Some(page) = self.page.as_mut() else { return Ok(()) };
+        if self.striped_unknown {
+            page.grow_height(ri.y.saturating_add(ri.h), default)?;
         }
         page.compose(&bm, ri.x as i32, ri.y as i32, ri.op);
+        Ok(())
     }
 
     fn run(&mut self, segs: &[Segment<'_>]) -> R<()> {
@@ -1691,11 +1699,11 @@ impl State {
             }
             let res = match seg.kind {
                 0 => self.symbol_dictionary(seg),
-                4 | 6 | 7 => self.text_region(seg).map(|(ri, bm)| self.place_region(seg, ri, bm)),
+                4 | 6 | 7 => self.text_region(seg).and_then(|(ri, bm)| self.place_region(seg, ri, bm)),
                 16 => self.pattern_dictionary(seg),
-                20 | 22 | 23 => self.halftone_region(seg).map(|(ri, bm)| self.place_region(seg, ri, bm)),
-                36 | 38 | 39 => self.generic_region(seg).map(|(ri, bm)| self.place_region(seg, ri, bm)),
-                40 | 42 | 43 => self.refinement_region(seg).map(|(ri, bm)| self.place_region(seg, ri, bm)),
+                20 | 22 | 23 => self.halftone_region(seg).and_then(|(ri, bm)| self.place_region(seg, ri, bm)),
+                36 | 38 | 39 => self.generic_region(seg).and_then(|(ri, bm)| self.place_region(seg, ri, bm)),
+                40 | 42 | 43 => self.refinement_region(seg).and_then(|(ri, bm)| self.place_region(seg, ri, bm)),
                 48 => {
                     let d = seg.data;
                     if self.page.is_some() {
@@ -1727,7 +1735,7 @@ impl State {
                     let default = self.page_default;
                     if let Some(page) = self.page.as_mut() {
                         if self.striped_unknown {
-                            page.grow_height(y + 1, default);
+                            page.grow_height(y.saturating_add(1), default)?;
                         }
                     }
                     Ok(())
