@@ -257,7 +257,7 @@ pub struct Interp<'a> {
 const MAX_DEPTH: u32 = 32;
 /// Forms that each draw the next many times come to more than anyone waits
 /// for; pages of real files stay far below.
-const MOST_STEPS: u32 = 50_000_000;
+const MOST_STEPS: u32 = 20_000_000;
 
 #[inline]
 fn num(ops: &[Object], i: usize) -> f32 {

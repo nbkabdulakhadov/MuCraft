@@ -5,7 +5,7 @@ use mucraft::codec::{bmp, ccitt, gif, jbig2, jpeg, jpx, jxr, png, raster, tiff, 
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let Some((what, data)) = common::split(data) else { return };
-    mucraft::codec::set_threads(1);
+    common::setup();
     match what % 12 {
         0 => {
             let _ = jpeg::read_info(data);

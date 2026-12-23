@@ -2,7 +2,7 @@
 mod common;
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
-    mucraft::codec::set_threads(1);
+    common::setup();
     // Endless programs are ended after seconds; here, sooner.
     mucraft::formats::ps::MOST_STEPS.store(3_000_000, std::sync::atomic::Ordering::Relaxed);
     let mut d = b"%!PS\n".to_vec();

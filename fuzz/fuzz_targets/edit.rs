@@ -7,7 +7,7 @@ use mucraft::Document;
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let Some((what, data)) = common::split(data) else { return };
-    mucraft::codec::set_threads(1);
+    common::setup();
     let Ok(doc) = Document::from_bytes(data.to_vec()) else { return };
     let o = WriteOptions::default();
     let written = match what % 11 {

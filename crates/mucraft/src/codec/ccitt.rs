@@ -611,7 +611,8 @@ struct Decoder<'a> {
 impl<'a> Decoder<'a> {
     fn new(data: &'a [u8], p: &CcittParams) -> Self {
         let cols = p.columns as i32;
-        let size = p.columns as usize + 8;
+        // Wider ones are refused right after.
+        let size = p.columns.min(MAX_COLUMNS) as usize + 8;
         let mut d = Decoder {
             br: BitReader::new(data),
             cols,

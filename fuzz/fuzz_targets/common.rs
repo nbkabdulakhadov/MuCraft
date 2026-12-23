@@ -13,9 +13,15 @@ pub fn look(doc: &AnyDocument) {
     }
 }
 
-/// On one thread: libFuzzer follows no others.
-pub fn open(data: &[u8], ext: &str) {
+/// On one thread: libFuzzer follows no others. Limits of time are those of
+/// a program that is not watched, which is some 20 times as fast.
+pub fn setup() {
     mucraft::codec::set_threads(1);
+    mucraft::codec::jbig2::LEAST_TIME.store(30_000_000, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn open(data: &[u8], ext: &str) {
+    setup();
     if let Ok(doc) = AnyDocument::from_bytes(data.to_vec(), ext) {
         look(&doc);
     }

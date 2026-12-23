@@ -8,6 +8,7 @@ use super::jpx::mq::{Cx, Mq};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -54,8 +55,12 @@ thread_local! {
     static LEFT: Cell<u64> = const { Cell::new(u64::MAX) };
 }
 
+/// How long an image without data may take. Fuzzers, that run slower, take less.
+pub static LEAST_TIME: AtomicU64 = AtomicU64::new(700_000_000);
+
 fn allow(data: usize) {
-    LEFT.set(700_000_000 + (data as u64).min(20_000) * 500_000);
+    let least = LEAST_TIME.load(Relaxed);
+    LEFT.set(least + (data as u64).min(20_000) * (least / 1400));
 }
 
 fn spend(time: u64) -> R<()> {
@@ -350,8 +355,9 @@ fn decode_mmr(data: &[u8], w: u32, h: u32) -> R<(Bitmap, usize)> {
         black_is_1: true,
         damaged_rows_before_error: 0,
     };
-    let (rows, used) = super::ccitt::decode_used(data, &p);
     let mut bm = Bitmap::new(w, h)?;
+    spend(w as u64)?;
+    let (rows, used) = super::ccitt::decode_used(data, &p);
     let n = bm.data.len().min(rows.len());
     bm.data[..n].copy_from_slice(&rows[..n]);
     Ok((bm, used))
