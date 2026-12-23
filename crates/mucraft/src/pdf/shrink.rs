@@ -49,7 +49,7 @@ impl Effort {
     }
 
     fn zlib(self, d: &[u8]) -> Vec<u8> {
-        if self == Effort::Best { zlib_smallest(d) } else { filter::flate_encode(d, 9) }
+        if self == Effort::Best { zlib_smallest(d) } else { filter::flate_encode(d, 6) }
     }
 }
 
@@ -162,7 +162,19 @@ fn tight(doc: &Document, s: &Stream, p: &Passes) -> (Dict, Bytes) {
     };
     let is_image = doc.dict_get(&dict, b"Subtype").is_name(b"Image");
     let stays = if is_image { !p.images } else { !p.streams };
-    if stays || effort == Effort::Quick && matches!(names.last().map(|n| &n[..]), Some(b"FlateDecode" | b"DCTDecode" | b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode")) && names.len() == 1 {
+    let packed = matches!(names.last().map(|n| &n[..]), Some(b"FlateDecode" | b"DCTDecode" | b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode"));
+    let outer = &names[..names.len().saturating_sub(1)];
+    if stays || effort == Effort::Quick && packed && outer.iter().all(|n| matches!(&n[..], b"ASCII85Decode" | b"ASCIIHexDecode")) {
+        if !stays && !outer.is_empty() {
+            // What was compressed before it became text is kept.
+            for n in outer {
+                raw = Bytes::from_vec(if n == b"ASCII85Decode" { filter::ascii85_decode(&raw).0 } else { filter::ascii_hex_decode(&raw).0 });
+            }
+            dict.set(b"Filter", Object::name(names.last().unwrap()));
+            if let Object::Array(a) = doc.dict_get(&dict, b"DecodeParms") {
+                dict.set(b"DecodeParms", a.get(names.len() - 1).cloned().unwrap_or(Object::Null));
+            }
+        }
         dict.set(b"Length", Object::Int(raw.len() as i64));
         return (dict, raw);
     }
@@ -516,10 +528,10 @@ mod tests {
         for i in 0..2 {
             objs.push(format!("<< /Type /Page /Parent 2 0 R /Contents {} 0 R /Resources << /Font << /F1 {} 0 R >> /XObject << /I 11 0 R >> >> >>", 5 + i, 7 + i));
         }
-        for _ in 0..2 {
-            let t = text(1);
-            objs.push(format!("<< /Length {} >>\nstream\n{t}\nendstream", t.len()));
-        }
+        let t = text(1);
+        objs.push(format!("<< /Length {} >>\nstream\n{t}\nendstream", t.len()));
+        let hex: String = filter::flate_encode(t.as_bytes(), 1).iter().map(|b| format!("{b:02X}")).collect();
+        objs.push(format!("<< /Filter [/ASCIIHexDecode /FlateDecode] /DecodeParms [null << /Predictor 1 >>] /Length {} >>\nstream\n{hex}\nendstream", hex.len()));
         for i in 0..2 {
             objs.push(format!("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FontDescriptor {} 0 R >>", 9 + i));
         }
