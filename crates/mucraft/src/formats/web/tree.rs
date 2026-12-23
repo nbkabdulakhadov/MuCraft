@@ -360,6 +360,7 @@ pub struct Maker<'a> {
     /// The text of the sheets, for drawings in the page.
     css: String,
     depth: u32,
+    styles: Styles,
     /// Laid out as old browsers did.
     old: bool,
     /// Without the styles of elements.
@@ -394,7 +395,7 @@ impl<'a> Maker<'a> {
             let x = Index::new(&s);
             (s, x)
         });
-        Maker { dom, sheets, fonts, load, path: path.into(), media, rem: 16.0, counters: Vec::new(), level: 0, quotes: 0, pics: RefCell::default(), css, depth: 0, old: quirks > 1, plain: false, pick: None, marks: None, drawings: None }
+        Maker { dom, sheets, fonts, load, path: path.into(), media, rem: 16.0, counters: Vec::new(), level: 0, quotes: 0, pics: RefCell::default(), css, depth: 0, styles: Styles::default(), old: quirks > 1, plain: false, pick: None, marks: None, drawings: None }
     }
 
     /// The declarations for an element (or for a part that rules add to
@@ -623,7 +624,9 @@ impl<'a> Maker<'a> {
             }
         }
         self.count(&s, from);
-        let s = Rc::new(s);
+        // The background of the page and its body is drawn elsewhere, so no
+        // other box may pass for them.
+        let s = if self.depth < 2 { Rc::new(s) } else { self.styles.one(s) };
         let mut n = Node::new(s.clone(), Kind::Box);
         let id = it.id.or_else(|| el.attr("name").filter(|_| it.tag == "a"));
         if let Some(id) = id.filter(|i| !i.is_empty()) {
@@ -902,7 +905,7 @@ impl<'a> Maker<'a> {
         let dom = self.dom;
         let it = &dom.items[e];
         let mut next = it.child;
-        let text = Rc::new(s.child());
+        let text = self.styles.child(s);
         for c in &it.el.children {
             match c {
                 xml::Node::Text(t) if !t.is_empty() => n.kids.push(Node::new(text.clone(), Kind::Text(t.clone()))),

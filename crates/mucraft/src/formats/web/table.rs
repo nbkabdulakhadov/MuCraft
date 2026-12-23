@@ -526,28 +526,33 @@ impl<'n> Engine<'n> {
                     }
                 }
             }
-            // With each group its own, for they may go to other pages.
-            let mut r = 0;
-            let mut out = Vec::new();
-            for (_, rows) in g.groups.iter().filter(|g| !g.1.is_empty()) {
-                let range = r..r + rows.len();
-                let mut list: Vec<Vec<Stroke>> = vec![Vec::new(); rows.len()];
-                for (_, s) in v.iter().filter(|s| range.contains(&s.0)) {
-                    let row = (0..rows.len()).rev().find(|&i| s.from.1.min(s.to.1) >= ys[r + i] - 0.01).unwrap_or(0);
-                    let y = ys[r + row];
-                    list[row].push(Stroke { from: (s.from.0 - left, s.from.1 - y), to: (s.to.0 - left, s.to.1 - y), ..*s });
-                }
-                out.push(list);
-                r += rows.len();
+            // With each group its own, for they may go to other pages. Which
+            // rows the group of each row has:
+            let mut of: Vec<std::ops::Range<usize>> = Vec::with_capacity(g.rows);
+            for (_, rows) in &g.groups {
+                let r = of.len();
+                of.extend(rows.iter().map(|_| r..r + rows.len()));
             }
+            let mut lines: Vec<Vec<Stroke>> = vec![Vec::new(); g.rows];
+            for (r, s) in v {
+                let Some(group) = of.get(r) else { continue };
+                // The last one that starts at the line or over it.
+                let top = s.from.1.min(s.to.1);
+                let row = group.start + ys[group.clone()].partition_point(|y| top >= y - 0.01).saturating_sub(1);
+                let y = ys[row];
+                lines[row].push(Stroke { from: (s.from.0 - left, s.from.1 - y), to: (s.to.0 - left, s.to.1 - y), ..s });
+            }
+            let mut lines = lines.into_iter();
+            let mut styles = Styles::default();
             // Into the boxes of the rows.
             let mut groups = f.kids.iter_mut().filter(|k| matches!(k.frag.style.own.display, Display::RowGroup | Display::HeadGroup | Display::FootGroup));
-            for list in out {
+            for (_, rows) in g.groups.iter().filter(|g| !g.1.is_empty()) {
+                let list: Vec<Vec<Stroke>> = lines.by_ref().take(rows.len()).collect();
                 let Some(gk) = groups.next() else { break };
                 let Some(gf) = Rc::get_mut(&mut gk.frag) else { continue };
                 for (row, strokes) in gf.kids.iter_mut().zip(list) {
                     let Some(rf) = Rc::get_mut(&mut row.frag) else { continue };
-                    let (w, h, st) = (rf.w, rf.h, Rc::new(rf.style.child()));
+                    let (w, h, st) = (rf.w, rf.h, styles.child(&rf.style));
                     rf.kids.push(Kid { x: 0.0, y: 0.0, frag: Rc::new(Frag::new(w, h, st, What::Rules(strokes))) });
                 }
             }

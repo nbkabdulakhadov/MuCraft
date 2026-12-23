@@ -3,7 +3,7 @@
 use super::color::{Color, BLACK, CLEAR};
 use super::css::{split, Decl, Tok, Unit};
 use super::value::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -112,7 +112,7 @@ pub struct Text {
     /// No ligatures and kerning where letters are set apart.
     pub small_caps: bool,
     pub lang: Rc<str>,
-    pub vars: Rc<HashMap<Rc<str>, Rc<[Tok]>>>,
+    pub vars: Vars,
     pub vertical: bool,
     pub stroke: Option<(f32, Color)>,
     pub fill: Option<Color>,
@@ -388,6 +388,63 @@ pub struct Style {
     pub own: Own,
 }
 
+/// The variables of an element: mostly those of the one around it.
+#[derive(Clone, Debug, Default)]
+pub struct Vars(Rc<HashMap<Rc<str>, Rc<[Tok]>>>);
+
+impl PartialEq for Vars {
+    fn eq(&self, o: &Vars) -> bool {
+        Rc::ptr_eq(&self.0, &o.0) || self.0 == o.0
+    }
+}
+
+impl std::ops::Deref for Vars {
+    type Target = HashMap<Rc<str>, Rc<[Tok]>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// The styles that were made last. Boxes that look the same have one
+/// together: a style is larger than most of what is in a box.
+#[derive(Default)]
+pub struct Styles {
+    last: VecDeque<Rc<Style>>,
+    made: VecDeque<(Rc<Style>, [f32; 4], Rc<Style>)>,
+}
+
+impl Styles {
+    const KEPT: usize = 16;
+
+    /// This style, or an equal one that is there already.
+    pub fn one(&mut self, s: Style) -> Rc<Style> {
+        // What is an element's own differs sooner than its text.
+        if let Some(l) = self.last.iter().find(|l| l.own == s.own && l.text == s.text) {
+            return l.clone();
+        }
+        let s = Rc::new(s);
+        self.last.push_front(s.clone());
+        self.last.truncate(Self::KEPT);
+        s
+    }
+
+    /// What `make` makes of a style and some numbers.
+    pub fn from(&mut self, s: &Rc<Style>, n: [f32; 4], make: impl FnOnce(&Style) -> Style) -> Rc<Style> {
+        if let Some(m) = self.made.iter().find(|m| Rc::ptr_eq(&m.0, s) && m.1 == n) {
+            return m.2.clone();
+        }
+        let r = Rc::new(make(s));
+        self.made.push_front((s.clone(), n, r.clone()));
+        self.made.truncate(Self::KEPT);
+        r
+    }
+
+    /// The style of text in a box.
+    pub fn child(&mut self, s: &Rc<Style>) -> Rc<Style> {
+        self.from(s, [0.0; 4], Style::child)
+    }
+}
+
 impl Default for Text {
     fn default() -> Text {
         Text {
@@ -424,7 +481,7 @@ impl Default for Text {
             features: Rc::new([]),
             small_caps: false,
             lang: "".into(),
-            vars: Rc::default(),
+            vars: Vars::default(),
             vertical: false,
             stroke: None,
             fill: None,
@@ -438,6 +495,14 @@ impl Default for Text {
 
 impl Default for Own {
     fn default() -> Own {
+        // Its lists are in memory of their own: all have the same ones.
+        thread_local!(static USUAL: Own = Own::usual());
+        USUAL.with(|o| o.clone())
+    }
+}
+
+impl Own {
+    fn usual() -> Own {
         let zero = || (Len::Px(0.0), Len::Px(0.0));
         Own {
             display: Display::Inline,
@@ -684,7 +749,7 @@ impl Style {
                     };
                 }
             }
-            self.text.vars = Rc::new(vars);
+            self.text.vars = Vars(Rc::new(vars));
         }
         let vars = self.text.vars.clone();
         let run = |s: &mut Style, d: &Decl| {

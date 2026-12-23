@@ -65,10 +65,11 @@ pub struct Fonts<'a> {
     base: String,
     read: Read<'a>,
     own: Vec<Own>,
-    /// By their styles, which are shared; and by what they say.
-    sets: RefCell<HashMap<*const Font, (Rc<Font>, Rc<Set>)>>,
-    by_font: RefCell<HashMap<String, Rc<Set>>>,
+    /// By size, weight, slant and stretch, and then by families.
+    sets: RefCell<HashMap<(u32, u16, bool, u32), Vec<(Families, Rc<Set>)>>>,
 }
+
+type Families = Rc<[Rc<str>]>;
 
 /// What `unicode-range` says.
 fn ranges(text: &str) -> Vec<(u32, u32)> {
@@ -88,7 +89,7 @@ fn ranges(text: &str) -> Vec<(u32, u32)> {
 impl<'a> Fonts<'a> {
     /// `read` reads a file, whose name is seen from `base`.
     pub fn new(shared: Arc<Shared>, base: &str, read: impl Fn(&str) -> Option<Vec<u8>> + 'a) -> Fonts<'a> {
-        Fonts { serif: false, shared, base: base.into(), read: Box::new(read), own: Vec::new(), sets: RefCell::default(), by_font: RefCell::default() }
+        Fonts { serif: false, shared, base: base.into(), read: Box::new(read), own: Vec::new(), sets: RefCell::default() }
     }
 
     /// Adds what an `@font-face` rule describes.
@@ -114,7 +115,6 @@ impl<'a> Fonts<'a> {
         };
         self.own.push(Own { family, weight, italic, ranges, src });
         self.sets.borrow_mut().clear();
-        self.by_font.borrow_mut().clear();
         Some(())
     }
 
@@ -153,18 +153,14 @@ impl<'a> Fonts<'a> {
     }
 
     /// The faces of a font.
-    pub fn set(&self, f: &Rc<Font>) -> Rc<Set> {
-        if let Some(s) = self.sets.borrow().get(&Rc::as_ptr(f)) {
+    pub fn set(&self, f: &Font) -> Rc<Set> {
+        let key = (f.size.to_bits(), f.weight, f.italic, f.stretch.to_bits());
+        let is = |n: &Families| Rc::ptr_eq(n, &f.families) || *n == f.families;
+        if let Some(s) = self.sets.borrow().get(&key).and_then(|l| l.iter().find(|s| is(&s.0))) {
             return s.1.clone();
         }
-        let key = format!("{:?}", f);
-        let known = self.by_font.borrow().get(&key).cloned();
-        let s = known.unwrap_or_else(|| {
-            let s = Rc::new(self.make(f));
-            self.by_font.borrow_mut().insert(key, s.clone());
-            s
-        });
-        self.sets.borrow_mut().insert(Rc::as_ptr(f), (f.clone(), s.clone()));
+        let s = Rc::new(self.make(f));
+        self.sets.borrow_mut().entry(key).or_default().push((f.families.clone(), s.clone()));
         s
     }
 
@@ -286,7 +282,7 @@ impl<'a> Fonts<'a> {
 
     /// Widths of an x and a zero, as parts of the size.
     pub fn units(&self, f: &Font) -> (f32, f32) {
-        let s = self.set(&Rc::new(f.clone()));
+        let s = self.set(f);
         let zero = s.first.glyph('0').map_or(0.5, |g| g.1);
         (if f.size > 0.0 { s.x_height / f.size } else { 0.5 }, zero)
     }

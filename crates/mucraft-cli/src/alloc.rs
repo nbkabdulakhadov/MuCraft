@@ -4,14 +4,15 @@
 //! once; taken from the kernel 4 KB at a time, the page faults cost more
 //! than the drawing.
 //!
-//! That of musl is slow and has one lock for all threads, so there [`pool`]
-//! stands before it.
+//! On Linux [`pool`] stands before it: that of musl is slow and has one lock
+//! for all threads, that of glibc keeps a heap for each thread, and those of
+//! a server under load grow to gigabytes.
 
 use std::alloc::{GlobalAlloc, Layout};
 
-#[cfg(target_env = "musl")]
+#[cfg(target_os = "linux")]
 use pool::Pool as Base;
-#[cfg(not(target_env = "musl"))]
+#[cfg(not(target_os = "linux"))]
 use std::alloc::System as Base;
 
 pub struct Alloc;
@@ -70,7 +71,7 @@ unsafe impl GlobalAlloc for Alloc {
 /// lists in shards that threads share as little as possible, large ones a list
 /// for all. The size of a block says where it comes from, so nothing is
 /// written beside it.
-#[cfg(any(target_env = "musl", test))]
+#[cfg(any(target_os = "linux", test))]
 mod pool {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::{Cell, UnsafeCell};

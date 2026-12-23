@@ -307,10 +307,16 @@ fn share(t: &mut Node) {
     // Each cell has half of the lines around it.
     let most = |v: &mut dyn Iterator<Item = &Edge>| v.map(|e| if matches!(e.1, Pen::Hidden | Pen::None) { 0.0 } else { e.0 }).fold(0.0, f32::max);
     let mut it = cells.iter();
+    let mut styles = Styles::default();
+    let bare = |n: &mut Node| {
+        if n.style.own.border != [0.0; 4] {
+            restyle(n, |s| s.own.border = [0.0; 4]);
+        }
+    };
     for g in t.kids.iter_mut().filter(|k| is_group(k.style.own.display)) {
-        restyle(g, |s| s.own.border = [0.0; 4]);
+        bare(g);
         for r in g.kids.iter_mut().filter(|r| !r.is_placed()) {
-            restyle(r, |s| s.own.border = [0.0; 4]);
+            bare(r);
             for k in r.kids.iter_mut().filter(|k| !k.is_placed()) {
                 let &(y, x, rs, cs) = it.next().unwrap();
                 let (x1, y1) = ((x + cs).min(cols), (y + rs).min(rows));
@@ -320,7 +326,11 @@ fn share(t: &mut Node) {
                     most(&mut over[y1][x..x1].iter()) / 2.0,
                     most(&mut before[x][y..y1].iter()) / 2.0,
                 ];
-                restyle(k, |s| (s.own.border, s.own.pens) = (b, [Pen::Hidden; 4]));
+                k.style = styles.from(&k.style, b, |s| {
+                    let mut s = s.clone();
+                    (s.own.border, s.own.pens) = (b, [Pen::Hidden; 4]);
+                    s
+                });
             }
         }
     }
