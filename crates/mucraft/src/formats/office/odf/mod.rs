@@ -62,8 +62,12 @@ pub fn open(z: Zip, flow: &Flow) -> Result<Box<dyn PagedDocument>> {
     let kind = String::from_utf8_lossy(&z.read_name("mimetype").unwrap_or_default()).into_owned();
     let locks = z.read_name("META-INF/manifest.xml").and_then(|m| Locks::new(m, &flow.password));
     // Those of today are packages within a protected package.
-    if z.read_name("encrypted-package").is_some() {
-        return Err(Error::Unsupported("the document is protected in a way that is not known here".into()));
+    if let (Some(l), Some(d)) = (&locks, z.read_name("encrypted-package")) {
+        let inner = Zip::open(l.open("encrypted-package", d)?.into()).ok_or_else(|| Error::Syntax("the protected package is no package".into()))?;
+        if inner.find("encrypted-package").is_some() {
+            return Err(Error::Syntax("a protected package within another".into()));
+        }
+        return open(inner, flow);
     }
     let part = |n: &str| {
         let d = z.read_name(n).unwrap_or_default();

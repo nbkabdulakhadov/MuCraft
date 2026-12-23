@@ -189,7 +189,9 @@ Qaror (2026-12-16): hozircha faqat C# va Python. Tashqi crate ishlatilmaydi — 
 - ☐ 10 000+ faylda pixel-diff, har parser uchun 10 mln fuzz iteratsiyasi, OSS-Fuzz arizasi
 - ☐ Tezlik jadvali MuPDF'ning oxirgi versiyasi bilan: render, matn, merge, optimize
 - ☐ Office sahifa soni MS Office reference'lari bilan (Word uchun 2 ta fayl tekshirilgan)
-- ☐ Gotenberg SDK test to'plamlari to'liq
+- ☑ Gotenberg SDK test to'plamlari to'liq (`tools/sdktest.py`)
+
+SDK testlari: gotenberg-client (Python) 1867 testdan 1853 tasi, GotenbergSharpApiClient (C#) 1098 tadan 1093 tasi o'zgarishsiz o'tadi. Qolgan 19 tasidan 17 tasi rejadan chiqarilgan PDF/A va PDF/UA'ni so'raydi, 2 tasi fayldagi rasmning muallifini hujjatniki deb kutadi. chromiumly va gotenberg-php testlari serverga murojaat qilmaydi; gotenberg-go-client Gotenberg 8 uchun, shuning uchun hisobga kirmaydi.
 
 ## 4. Siz hal qiladigan savollar
 

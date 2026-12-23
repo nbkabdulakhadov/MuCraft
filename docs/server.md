@@ -5,7 +5,7 @@ mucraft serve                       # on port 3000
 mucraft serve --api-port 8080 --api-timeout 2m --log-format text
 ```
 
-Routes, fields and answers are those of [Gotenberg](https://gotenberg.dev) 9, so its clients work with it. `mucraft serve --help` lists the settings; each one can be given in the environment too (`API_PORT` for `--api-port`).
+Routes, fields and answers are those of [Gotenberg](https://gotenberg.dev) 9, so its clients work with it; `/version` therefore answers `9.14.0`, while `/` and `/debug` tell the version of MuCraft. `tools/sdktest.py` runs the tests of clients against it. `mucraft serve --help` lists the settings; each one can be given in the environment too (`API_PORT` for `--api-port`).
 
 ```sh
 curl http://localhost:3000/forms/chromium/convert/html -F files=@index.html -F files=@style.css -o page.pdf
@@ -109,5 +109,5 @@ On SIGTERM or SIGINT the server takes no more requests and ends when those that 
 - Servers that have TLS 1.2 only.
 - WebGL, WebSockets and workers in web pages.
 - PDF/A, PDF/UA and tags: `nativePdfa` and `nativePdfua` answer 400, `nativeTaggedPdf` has no effect.
-- Of office documents: comments of `.doc`, `.rtf`, `.xls` and `.ppt` files; protected OpenDocument files that need Argon2 or Blowfish, workbooks of Excel 95, and the pictures of protected `.ppt` files.
+- Of office documents: comments of `.doc`, `.rtf`, `.xls` and `.ppt` files; protected OpenDocument files that need Blowfish, workbooks of Excel 95, and the pictures of protected `.ppt` files.
 - `exportPlaceholders`, `exportLinksRelativeFsys`, `downscaleImagesTo` and `pagesPerExport` are taken and change nothing: links stay as they are in the document, and there is no office program whose memory has to be spared.

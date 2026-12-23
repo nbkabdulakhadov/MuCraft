@@ -35,14 +35,19 @@ impl Leaf {
     }
 }
 
+/// A side of a sheet of Chromium, which has whole 300ths of an inch, from one of whole points.
+pub fn sheet(points: f32) -> f32 {
+    (points / 0.24 - 0.01).round() * 0.24
+}
+
 /// Makes the sheets of a document.
 pub struct Leaves<'a> {
     pub rules: &'a [PageRule],
     pub usual: Paper,
-    /// The size is that of the reader, not that of the rules; which may
-    /// still turn it.
+    /// The size is that of the reader, not that of the rules.
     pub given: bool,
-    pub turn: bool,
+    /// See [`crate::formats::Flow::chromium`].
+    pub chromium: bool,
     /// The style of the root of the document.
     pub root: Rc<Style>,
     pub metrics: &'a dyn Fn(&Font) -> (f32, f32),
@@ -50,8 +55,8 @@ pub struct Leaves<'a> {
 }
 
 impl<'a> Leaves<'a> {
-    pub fn new(rules: &'a [PageRule], usual: Paper, given: bool, turn: bool, root: Rc<Style>, metrics: &'a dyn Fn(&Font) -> (f32, f32)) -> Leaves<'a> {
-        Leaves { rules, usual, given, turn, root, metrics, made: RefCell::default() }
+    pub fn new(rules: &'a [PageRule], usual: Paper, given: bool, chromium: bool, root: Rc<Style>, metrics: &'a dyn Fn(&Font) -> (f32, f32)) -> Leaves<'a> {
+        Leaves { rules, usual, given, chromium, root, metrics, made: RefCell::default() }
     }
 
     /// Whether sheet `n`, from zero, is a left one.
@@ -109,9 +114,12 @@ impl<'a> Leaves<'a> {
         let asked = decls.iter().rev().filter(|d| &*d.name == "size" && !d.vars).find_map(|d| paper_size(&d.value, usual, &u));
         let (mut w, mut h) = usual;
         if let Some(s) = asked {
-            if !self.given {
+            if !self.given && self.chromium {
+                let round = |v: f32| sheet((v * PT).round()) / PT;
+                (w, h) = (round(s.0), round(s.1));
+            } else if !self.given {
                 (w, h) = s;
-            } else if self.turn && s.0 != s.1 && w != h && (s.0 > s.1) != (w > h) {
+            } else if self.chromium && s.0 != s.1 && w != h && (s.0 > s.1) != (w > h) {
                 // Only which way the paper lies.
                 (w, h) = (h, w);
             }

@@ -49,8 +49,9 @@ pub struct Flow {
     pub css: String,
     /// The document's own style rules are left out.
     pub plain: bool,
-    /// The paper lies the way that the rules say, also when its size is given.
-    pub css_turns: bool,
+    /// Sheets as Chromium makes them: they lie the way that the rules say,
+    /// also when their size is given, and are 300ths of an inch large.
+    pub chromium: bool,
     /// How large everything is drawn, 1 being as usual (web pages only, as
     /// all that follows).
     pub scale: Option<f32>,

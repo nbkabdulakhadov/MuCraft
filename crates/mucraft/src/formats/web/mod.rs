@@ -29,6 +29,7 @@ use crate::util::net::Url;
 use css::{Media, Sheet};
 use fonts::Fonts;
 use layout::Engine;
+pub use leaf::sheet;
 use leaf::{Leaf, Leaves};
 use paint::Item;
 use std::collections::HashMap;
@@ -477,7 +478,7 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
     let metrics = |f: &Font| fonts.units(f);
     let known = start.is_some() || rules.is_empty();
     let (style, name) = start.unwrap_or_else(|| (Rc::new(Style::root()), "".into()));
-    let leaves = Leaves::new(&rules, usual, o.flow.size.is_some() && !o.flow.prefer_css, o.flow.css_turns, style.clone(), &metrics);
+    let leaves = Leaves::new(&rules, usual, o.flow.size.is_some() && !o.flow.prefer_css, o.flow.chromium, style.clone(), &metrics);
     let first = leaves.leaf(0, &name, false);
     let room = |l: &Leaf| (l.room().0 / zoom, l.room().1 / zoom);
     // The first page can be of another size than most.
@@ -1141,7 +1142,7 @@ mod tests {
         assert!(!fills(&plain, 0, LIME).is_empty() && fills(&with(Flow { no_canvas: true, ..base.clone() }), 0, LIME).is_empty());
         // The paper lies as the rule says.
         assert_eq!(with(Flow { size: Some((225.0, 300.0)), ..base.clone() }).page_size(0), (225.0, 300.0));
-        assert_eq!(with(Flow { size: Some((225.0, 300.0)), css_turns: true, ..base.clone() }).page_size(0), (300.0, 225.0));
+        assert_eq!(with(Flow { size: Some((225.0, 300.0)), chromium: true, ..base.clone() }).page_size(0), (300.0, 225.0));
         let long = format!("{html}<div style='height: 2000px'></div>");
         let one = open_live(long.as_bytes(), "", &|_| None, &|_| None, &Flow { one_page: Some(0.0), ..base.clone() }, &script::Rules::default(), &|_| {}).0;
         assert!(one.page_count() == 1 && one.page_size(0).1 > 1500.0);

@@ -6,6 +6,7 @@
 
 pub mod aead;
 pub mod aes;
+pub mod argon2;
 pub mod asn1;
 pub mod bigint;
 pub mod cms;

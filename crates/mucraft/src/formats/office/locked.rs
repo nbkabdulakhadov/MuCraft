@@ -3,7 +3,9 @@
 
 use super::cfb::Cfb;
 use super::dom::{Dom, El};
+use crate::crypt::aead::Aead;
 use crate::crypt::aes::{aes_cbc_decrypt, Aes};
+use crate::crypt::argon2::{argon2id, Cost};
 use crate::crypt::hash::{pbkdf2, HashAlg};
 use crate::crypt::md5::md5;
 use crate::crypt::rc4::Rc4;
@@ -252,6 +254,8 @@ struct Lock {
     salt: Vec<u8>,
     rounds: u32,
     size: usize,
+    /// Of Argon2id, when that makes the key and not PBKDF2.
+    cost: Option<Cost>,
     /// The hash of the key that others are made of.
     start: HashAlg,
     sum: Option<(HashAlg, Vec<u8>)>,
@@ -277,8 +281,11 @@ impl Locks {
             let sum = Some(get(Some(e), "checksum-type")).filter(|t| t.contains("1k")).map(|t| (by(&t), bytes(Some(e), "checksum")));
             let start = s.map(|_| by(&get(s, "start-key-generation-name"))).unwrap_or(HashAlg::Sha1);
             let kind = get(k, "key-derivation-name");
-            let algorithm = if kind.contains("argon2") { String::new() } else { get(a, "algorithm-name") };
-            files.insert(name.into_owned(), Lock { algorithm, iv: bytes(a, "initialisation-vector"), salt: bytes(k, "salt"), rounds: k.and_then(|k| k.num("iteration-count")).unwrap_or(1024), size: k.and_then(|k| k.num("key-size")).unwrap_or(16), start, sum });
+            let cost = kind.contains("argon2id").then(|| {
+                let n = |n: &str| k.and_then(|k| k.num(n)).unwrap_or(0);
+                Cost { passes: n("argon2-iterations"), memory: n("argon2-memory"), lanes: n("argon2-lanes") }
+            });
+            files.insert(name.into_owned(), Lock { algorithm: get(a, "algorithm-name"), cost, iv: bytes(a, "initialisation-vector"), salt: bytes(k, "salt"), rounds: k.and_then(|k| k.num("iteration-count")).unwrap_or(1024), size: k.and_then(|k| k.num("key-size")).unwrap_or(16), start, sum });
         }
         (!files.is_empty()).then(|| Locks { files, key: key.into() })
     }
@@ -286,11 +293,24 @@ impl Locks {
     /// Opens a file that is as it was in the package.
     pub fn open(&self, name: &str, d: Vec<u8>) -> Result<Vec<u8>> {
         let Some(l) = self.files.get(name) else { return Ok(d) };
-        if !(l.algorithm.contains("aes") && l.algorithm.contains("cbc")) || !matches!(l.size, 16 | 24 | 32) || l.rounds > MOST {
+        if !l.algorithm.contains("aes") || !matches!(l.size, 16 | 24 | 32) || l.rounds > MOST {
             return Err(unknown());
         }
         let start = l.start.digest(&[self.key.as_bytes()]);
-        let own = pbkdf2(HashAlg::Sha1, &start, &l.salt, l.rounds, l.size);
+        let own = match l.cost {
+            Some(c) => argon2id(&start, &l.salt, &[], &[], c, l.size).ok_or_else(unknown)?,
+            None => pbkdf2(HashAlg::Sha1, &start, &l.salt, l.rounds, l.size),
+        };
+        if l.algorithm.contains("gcm") {
+            // The vector is in front of the data, too.
+            let (Some((iv, data)), Some(gcm)) = (d.split_first_chunk::<12>(), Aead::aes_gcm(&own)) else { return Err(unknown()) };
+            let mut data = data.to_vec();
+            let n = gcm.open(iv, &[], &mut data).ok_or_else(|| wrong(&self.key))?;
+            return Ok(crate::filter::inflate::inflate_raw(&data[..n], n * 4).0);
+        }
+        if !l.algorithm.contains("cbc") {
+            return Err(unknown());
+        }
         let open = aes_cbc_decrypt(&own, &block(&l.iv), &d, false);
         if l.sum.as_ref().is_some_and(|(alg, sum)| alg.digest(&[&open[..open.len().min(1024)]]) != *sum) {
             return Err(wrong(&self.key));
@@ -326,6 +346,24 @@ mod tests {
         for n in 0..info.len() {
             let _ = standard(&info[..n], &data[..n.min(data.len())], KEY);
         }
+    }
+
+    /// As LibreOffice protects packages since version 24.8, with less memory.
+    #[test]
+    fn packages_with_argon2() {
+        let cost = Cost { passes: 2, memory: 64, lanes: 2 };
+        let key = argon2id(&HashAlg::Sha256.digest(&[KEY.as_bytes()]), b"saltsaltsaltsalt", &[], &[], cost, 32).unwrap();
+        let mut d = b"twelve bytes".to_vec();
+        // One stored block of Deflate.
+        d.extend_from_slice(b"\x01\x05\x00\xfa\xffhello");
+        Aead::aes_gcm(&key).unwrap().seal(b"twelve bytes", &[], &mut d, 12);
+        let list = r#"<m><file-entry full-path="encrypted-package"><encryption-data><algorithm algorithm-name="http://www.w3.org/2009/xmlenc11#aes256-gcm" initialisation-vector="dHdlbHZlIGJ5dGVz"/><start-key-generation start-key-generation-name="http://www.w3.org/2001/04/xmlenc#sha256" key-size="32"/><key-derivation key-derivation-name="urn:org:documentfoundation:names:experimental:office:manifest:argon2id" argon2-iterations="2" argon2-memory="64" argon2-lanes="2" salt="c2FsdHNhbHRzYWx0c2FsdA==" key-size="32"/></encryption-data></file-entry></m>"#;
+        let open = |list: &str, key: &str, d: &[u8]| Locks::new(list.into(), key).unwrap().open("encrypted-package", d.to_vec());
+        assert_eq!(open(list, KEY, &d).unwrap(), b"hello");
+        assert!(open(list, "zebra7", &d).unwrap_err().to_string().contains("wrong"));
+        assert!(open(list, "", &d).unwrap_err().to_string().contains("needs its"));
+        assert!(open(list, KEY, &d[..20]).is_err() && open(list, KEY, b"").is_err());
+        assert!(open(&list.replace("argon2-memory=\"64\"", "argon2-memory=\"4000000000\""), KEY, &d).unwrap_err().to_string().contains("not known"));
     }
 
     #[test]

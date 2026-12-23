@@ -48,6 +48,15 @@ impl File {
     }
 }
 
+/// Yes or no as Go reads them, and so the clients of Gotenberg write them.
+pub fn truth(v: &str) -> Option<bool> {
+    match v {
+        "1" | "t" | "T" | "true" | "True" | "TRUE" => Some(true),
+        "0" | "f" | "F" | "false" | "False" | "FALSE" => Some(false),
+        _ => None,
+    }
+}
+
 /// What an option takes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -147,11 +156,7 @@ impl Op {
         Ok(match o.kind {
             Kind::Text | Kind::Pages | Kind::File | Kind::Length => Json::from(value),
             Kind::Number | Kind::Integer => Json::Num(value.trim().parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| bad("a number"))?),
-            Kind::Flag => Json::Bool(match value {
-                "true" | "1" | "" => true,
-                "false" | "0" => false,
-                _ => return Err(bad("true or false")),
-            }),
+            Kind::Flag => Json::Bool(value.is_empty() || truth(value).ok_or_else(|| bad("true or false"))?),
             Kind::List | Kind::Object => Json::parse(value).map_err(|e| format!("{}: \"{name}\": {e}", self.name))?,
         })
     }
