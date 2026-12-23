@@ -300,9 +300,12 @@ pub struct Filler<'a> {
     empty: bool,
     hard: bool,
     notes: &'a [Flow],
-    /// Notes on this page, and the room they take.
-    page_notes: Vec<usize>,
+    /// Notes on this page, from which of their lines to which, and the room
+    /// they take.
+    page_notes: Vec<(usize, usize, usize)>,
     notes_h: f32,
+    /// Notes that go on on the next page, with their first lines there.
+    late_notes: Vec<(usize, usize)>,
     pager: Option<Pager<'a>>,
     add_spaces: bool,
     over: bool,
@@ -336,6 +339,9 @@ pub fn paginate(blocks: &[Block], sections: &[Section], rules: Rules) -> Vec<Raw
     f.pager = Some(Pager { sections, section: 0, col: 0, pages: Vec::new(), col_top: 0.0, reach: 0.0, cols: Vec::new() });
     f.start_page(true);
     f.blocks(blocks);
+    while !f.late_notes.is_empty() {
+        f.next_page(false);
+    }
     f.end_page();
     f.pager.unwrap().pages
 }
@@ -357,6 +363,7 @@ impl<'a> Filler<'a> {
             notes: rules.notes,
             page_notes: Vec::new(),
             notes_h: 0.0,
+            late_notes: Vec::new(),
             pager: None,
             add_spaces: rules.add_spaces,
             over: rules.over,
@@ -389,6 +396,33 @@ impl<'a> Filler<'a> {
         p.reach = p.col_top;
         self.holes.clear();
         self.start_column();
+        for (n, from) in std::mem::take(&mut self.late_notes) {
+            self.note(n, from, self.y + 36.0);
+        }
+    }
+
+    /// Puts a note on this page, or as many of its lines as there is room for
+    /// below `y`; the rest goes to the next.
+    fn note(&mut self, n: usize, from: usize, y: f32) {
+        let Some(f) = self.notes.get(n) else { return };
+        if !self.late_notes.is_empty() {
+            return self.late_notes.push((n, from));
+        }
+        let gap = if self.page_notes.is_empty() { NOTE_GAP } else { 0.0 };
+        let top = f.parts.get(from).map_or(0.0, |p| p.top);
+        let room = self.bottom - self.notes_h - gap - y + 0.05;
+        if f.h - top <= room || self.pager.is_none() {
+            self.page_notes.push((n, from, f.parts.len()));
+            self.notes_h += gap + f.h - top;
+            return;
+        }
+        let fit = f.parts[from..].iter().take_while(|p| p.bottom - top <= room).count().max(1);
+        let to = (from + fit).min(f.parts.len());
+        self.page_notes.push((n, from, to));
+        self.notes_h += gap + f.parts[..to].last().map_or(0.0, |p| p.bottom) - top;
+        if to < f.parts.len() {
+            self.late_notes.push((n, to));
+        }
     }
 
     fn start_column(&mut self) {
@@ -451,11 +485,14 @@ impl<'a> Filler<'a> {
         if !notes.is_empty() {
             let x = s.margin[3];
             let mut y = bottom - self.notes_h + NOTE_GAP;
-            page.parts.push(Draw::Rect { r: Rect::new(x, y - 4.0, x + 144.0, y - 3.5), color: [0; 3], alpha: 1.0 });
-            for n in notes {
+            // A longer line above what goes on from the page before.
+            let w = if notes[0].1 > 0 { s.size.0 - x - s.margin[1] } else { 144.0 };
+            page.parts.push(Draw::Rect { r: Rect::new(x, y - 4.0, x + w, y - 3.5), color: [0; 3], alpha: 1.0 });
+            for (n, from, to) in notes {
                 let f = &self.notes[n];
-                page.parts.push(Draw::group(Matrix::translate(x, y), f.parts.iter().flat_map(|q| q.draws.iter().cloned()).collect()));
-                y += f.h;
+                let top = if from > 0 { f.parts[from].top } else { 0.0 };
+                page.parts.push(Draw::group(Matrix::translate(x, y - top), f.parts[from..to].iter().flat_map(|q| q.draws.iter().cloned()).collect()));
+                y += if to == f.parts.len() { f.h } else { f.parts[to - 1].bottom } - top;
             }
         }
         self.notes_h = 0.0;
@@ -579,14 +616,18 @@ impl<'a> Filler<'a> {
         (x0, x1, down)
     }
 
-    fn note_height(&self, p: &Para, l: &Line) -> f32 {
-        let mut h = 0.0;
+    /// The height of the notes of a line, and the least of it that has to be
+    /// on the page of the line: all but the last note, and the start of that.
+    fn note_height(&self, p: &Para, l: &Line) -> (f32, f32) {
+        let (mut h, mut least) = (0.0, 0.0);
         for (_, n) in p.notes.iter().filter(|(m, _)| l.marks.contains(m)) {
             if let Some(f) = self.notes.get(*n) {
-                h += f.h + if self.page_notes.is_empty() && h == 0.0 { NOTE_GAP } else { 0.0 };
+                let gap = if self.page_notes.is_empty() && h == 0.0 { NOTE_GAP } else { 0.0 };
+                least = h + gap + if self.late_notes.is_empty() { f.parts.first().map_or(f.h, |p| p.bottom) } else { f.h };
+                h += f.h + gap;
             }
         }
-        h
+        (h, least)
     }
 
     /// Least height that has to be below a paragraph kept with the next.
@@ -635,7 +676,7 @@ impl<'a> Filler<'a> {
                     need = with_next;
                 }
             }
-            let notes: f32 = p.lines.first().map_or(0.0, |l| self.note_height(p, l));
+            let notes: f32 = p.lines.first().map_or(0.0, |l| self.note_height(p, l).1);
             if self.y + gap + edge(top_edge) + need + notes > self.bottom - self.notes_h + 0.05 {
                 self.next_column(false);
                 gap = self.gap(p);
@@ -689,12 +730,12 @@ impl<'a> Filler<'a> {
             let mut y = self.y;
             let mut notes = 0.0;
             for l in lines {
-                let more = self.note_height(p, l);
+                let (all, more) = self.note_height(p, l);
                 let last = if k + 1 == n { edge(end_edge) } else { 0.0 };
                 if y + l.height - l.spare + last > self.bottom - self.notes_h - notes - more + 0.05 {
                     break;
                 }
-                notes += more;
+                notes += all;
                 y += l.height;
                 k += 1;
             }
@@ -781,10 +822,7 @@ impl<'a> Filler<'a> {
         self.parts.push(Part { top: y0, bottom: y1, draws });
         for m in &l.marks {
             for (_, n) in p.notes.iter().filter(|(k, _)| k == m) {
-                if let Some(f) = self.notes.get(*n) {
-                    self.notes_h += f.h + if self.page_notes.is_empty() { NOTE_GAP } else { 0.0 };
-                    self.page_notes.push(*n);
-                }
+                self.note(*n, 0, y1);
             }
             for a in p.anchors.iter().filter(|a| a.mark == *m && a.wrap == Wrap::None) {
                 self.floats.push((a.clone(), para_top));

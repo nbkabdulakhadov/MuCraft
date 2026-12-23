@@ -405,6 +405,13 @@ mod tests {
         // The note stands at the bottom, its number is that of the reference.
         let (_, y) = find(&d, 0, "1the note");
         assert!(y > 155.0 && y < 170.0, "{y}");
+        // A long one begins on the page of its reference and goes on after it.
+        let long: String = (0..12).map(|i| p(&format!("n{i}."))).collect();
+        let notes = format!("<w:footnotes><w:footnote w:id='7'>{long}</w:footnote></w:footnotes>");
+        let d = docx(&format!("{}<w:p><w:r><w:t>text</w:t></w:r><w:r><w:footnoteReference w:id='7'/></w:r></w:p>{}{PAGE}", p("up").repeat(3), p("down")), &[("footnotes.xml", &notes)]);
+        assert_eq!(d.pages.len(), 2);
+        assert!(d.page_text(0).contains("n0.") && !d.page_text(0).contains("n11.") && !d.page_text(0).contains("down"));
+        assert!(d.page_text(1).contains("n11.") && !d.page_text(1).contains("n0.") && d.page_text(1).starts_with("down"));
         // A high header moves the text down only on its own pages.
         let high = format!("<w:hdr>{}</w:hdr>", p("high").repeat(6));
         let sect = PAGE.replacen("<w:sectPr>", "<w:sectPr><w:headerReference w:type='first' r:id='r0'/><w:titlePg/>", 1);
