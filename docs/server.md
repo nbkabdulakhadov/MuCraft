@@ -68,6 +68,7 @@ Pages load their stylesheets, scripts, pictures and fonts over http and https, w
 |---|---|
 | `--chromium-allow-list`, `--chromium-deny-list` | regular expressions, separated by commas: only addresses that match one, and none that match one |
 | `--chromium-deny-private-ips`, `--chromium-deny-public-ips` | nothing from private networks, nothing from the internet; asked again after every redirect |
+| `--chromium-cache-limit` | what pages load is kept for as long as its server allows and used again by later requests, up to 64 MB in all (`0`: nothing is kept); never what was asked for with cookies or headers of the form, nor the page itself |
 | `--api-download-from-…` | the same for `downloadFrom`, and how many files, how many at a time, how often again |
 | `--pdf-…` | the same for the time-stamp authorities of signatures |
 

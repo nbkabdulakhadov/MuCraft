@@ -9,8 +9,9 @@ use crate::crypt::x509;
 use crate::js::regex::Regex;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------------------
 // Addresses
@@ -540,6 +541,106 @@ pub struct Header {
     pub scope: Option<Regex>,
 }
 
+impl Header {
+    fn is_for(&self, url: &str) -> bool {
+        self.scope.as_ref().is_none_or(|r| r.decide(url) == Some(true))
+    }
+}
+
+/// Answers kept for as long as their servers allow (RFC 9111), to be used
+/// by many loaders. Only those to requests that had nothing personal are.
+pub struct Cache {
+    /// The most bytes of all of them; one may have a quarter of that.
+    most: usize,
+    kept: Mutex<Kept>,
+}
+
+#[derive(Default)]
+struct Kept {
+    /// By address and the name that the loader went under.
+    all: HashMap<(String, String), (Arc<Answer>, Instant, u64)>,
+    bytes: usize,
+    /// Counts the uses: those used longest ago go first.
+    uses: u64,
+}
+
+impl Cache {
+    pub fn new(most: usize) -> Cache {
+        Cache { most, kept: Mutex::default() }
+    }
+
+    fn get(&self, key: &(String, String)) -> Option<Arc<Answer>> {
+        let mut k = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        k.uses += 1;
+        let now = k.uses;
+        let (a, until, used) = k.all.get_mut(key)?;
+        if *until > Instant::now() {
+            *used = now;
+            return Some(a.clone());
+        }
+        k.forget(key);
+        None
+    }
+
+    fn put(&self, key: (String, String), a: &Answer) {
+        let Some(time) = lasts(a, SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)) else { return };
+        let size = weight(a);
+        if size > self.most / 4 {
+            return;
+        }
+        let mut k = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        k.forget(&key);
+        while k.bytes + size > self.most {
+            let Some(old) = k.all.iter().min_by_key(|(_, v)| v.2).map(|(o, _)| o.clone()) else { break };
+            k.forget(&old);
+        }
+        k.uses += 1;
+        k.bytes += size;
+        let now = k.uses;
+        k.all.insert(key, (Arc::new(a.clone()), Instant::now() + time, now));
+    }
+}
+
+impl Kept {
+    fn forget(&mut self, key: &(String, String)) {
+        if let Some((a, ..)) = self.all.remove(key) {
+            self.bytes -= weight(&a);
+        }
+    }
+}
+
+/// The bytes that an answer takes in a cache.
+fn weight(a: &Answer) -> usize {
+    a.body.len() + a.headers.iter().map(|h| h.0.len() + h.1.len() + 48).sum::<usize>() + 512
+}
+
+/// How long an answer that came at `now` may be used again; None: not at all.
+fn lasts(a: &Answer, now: i64) -> Option<Duration> {
+    const YEAR: i64 = 365 * 86400;
+    if !matches!(a.status, 200 | 301 | 302 | 307 | 308) || a.header("Set-Cookie").is_some() || a.header("Vary").is_some_and(|v| v.contains('*')) {
+        return None;
+    }
+    let rules: Vec<String> = a.headers.iter().filter(|h| h.0.eq_ignore_ascii_case("Cache-Control")).flat_map(|h| h.1.split(',')).map(|w| w.trim().to_ascii_lowercase()).collect();
+    if rules.iter().any(|r| r == "no-store" || r.starts_with("no-cache")) {
+        return None;
+    }
+    let date = |n: &str| a.header(n).and_then(http_date);
+    let seconds = |v: &str| v.trim_matches('"').parse::<i64>().ok();
+    let made = date("Date").unwrap_or(now);
+    let fresh = if let Some(r) = rules.iter().find_map(|r| r.strip_prefix("max-age=")) {
+        seconds(r)?
+    } else if let Some(e) = a.header("Expires") {
+        http_date(e)? - made
+    } else if a.status == 200 && a.header("Pragma").is_none() {
+        // A tenth of its age, as browsers have it.
+        ((made - date("Last-Modified")?) / 10).min(86400)
+    } else {
+        return None;
+    };
+    let left = fresh.min(YEAR) - a.header("Age").and_then(seconds).unwrap_or(0).max(0);
+    (left > 0).then(|| Duration::from_secs(left as u64))
+}
+
 /// Loads things. Several threads may use one at the same time.
 pub struct Loader {
     pub rules: Rules,
@@ -552,6 +653,8 @@ pub struct Loader {
     pub until: Instant,
     /// The most bytes of an answer.
     pub most: usize,
+    /// Where [`Loader::part`] finds and keeps answers.
+    pub cache: Option<Arc<Cache>>,
     idle: Mutex<Vec<Line>>,
 }
 
@@ -574,6 +677,7 @@ impl Loader {
             cookies: Mutex::new(Vec::new()),
             until: Instant::now() + time,
             most: 1 << 30,
+            cache: None,
             idle: Mutex::new(Vec::new()),
         }
     }
@@ -582,11 +686,24 @@ impl Loader {
         self.fetch("GET", url, &[], &[])
     }
 
+    /// Loads something that a page names, or takes it from the cache.
+    pub fn part(&self, url: &Url) -> Result<Answer, Trouble> {
+        self.follow("GET", url, &[], &[], self.cache.as_deref())
+    }
+
     /// Sends a request and follows where the answers point to.
     pub fn fetch(&self, method: &str, url: &Url, headers: &[(String, String)], body: &[u8]) -> Result<Answer, Trouble> {
+        self.follow(method, url, headers, body, None)
+    }
+
+    /// The same, asking a cache before the servers.
+    fn follow(&self, method: &str, url: &Url, headers: &[(String, String)], body: &[u8], cache: Option<&Cache>) -> Result<Answer, Trouble> {
         let (mut url, mut headers, mut method, mut body) = (url.clone(), headers.to_vec(), method, body);
         for _ in 0..=20 {
-            let a = self.once(method, &url, &headers, body)?;
+            let a = match cache {
+                Some(c) => self.cached(c, &url)?,
+                None => self.once(method, &url, &headers, body)?,
+            };
             let Some(to) = a.header("Location").filter(|_| matches!(a.status, 301 | 302 | 303 | 307 | 308)) else { return Ok(a) };
             let next = url.join(to).ok_or_else(|| Trouble::Broken(format!("{url} points to '{to}'")))?;
             if a.status == 303 && method != "HEAD" {
@@ -600,6 +717,23 @@ impl Loader {
             url = next;
         }
         Err(Trouble::Broken(format!("{url} points on and on")))
+    }
+
+    /// The answer to a GET from the cache or its server; the rules for what
+    /// may be reached hold for both.
+    fn cached(&self, cache: &Cache, url: &Url) -> Result<Answer, Trouble> {
+        let text = url.to_string();
+        if url.user.is_some() || !self.cookies_for(url).is_empty() || self.headers.iter().any(|h| h.is_for(&text)) {
+            return self.once("GET", url, &[], &[]);
+        }
+        self.rules.words(url)?;
+        let key = (text, self.agent.clone());
+        if let Some(a) = cache.get(&key).filter(|a| a.body.len() <= self.most) {
+            return Ok(Answer::clone(&a));
+        }
+        let a = self.once("GET", url, &[], &[])?;
+        cache.put(key, &a);
+        Ok(a)
     }
 
     /// One request and its answer.
@@ -666,7 +800,7 @@ impl Loader {
         if let Some(u) = &url.user {
             all.push(("Authorization", format!("Basic {}", crate::util::base64_encode(u.as_bytes()))));
         }
-        let own = self.headers.iter().filter(|h| h.scope.as_ref().is_none_or(|r| r.decide(&text) == Some(true))).map(|h| (h.name.as_str(), h.value.clone()));
+        let own = self.headers.iter().filter(|h| h.is_for(&text)).map(|h| (h.name.as_str(), h.value.clone()));
         for (k, v) in own.chain(headers.iter().map(|h| (h.0.as_str(), h.1.clone()))).filter(|h| settable(h.0)) {
             all.retain(|h| !h.0.eq_ignore_ascii_case(k));
             all.push((k, v));
@@ -798,7 +932,7 @@ impl Loader {
         }
     }
 
-    /// Loads several at once, `lines` at a time, and hands each answer out
+    /// Loads several parts at once, `lines` at a time, and hands each answer out
     /// with its number.
     pub fn get_all(&self, urls: &[Url], lines: usize, take: &(dyn Fn(usize, Result<Answer, Trouble>) + Sync)) {
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -807,7 +941,7 @@ impl Loader {
                 s.spawn(|| loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(u) = urls.get(i) else { return };
-                    take(i, self.get(u));
+                    take(i, self.part(u));
                 });
             }
         });
@@ -1003,6 +1137,88 @@ mod tests {
         assert_eq!(l.get(&url("/")).unwrap_err(), Trouble::Dropped);
         assert!(get("http://127.0.0.1:1/").unwrap_err().contains("refused"));
         assert!(matches!(l.get(&Url::parse("http://nope.invalid/").unwrap()), Err(Trouble::NoHost(_))));
+    }
+
+    #[test]
+    fn answers_are_used_again() {
+        let ok = |h: &str, b: &str| format!("HTTP/1.1 200 OK\r\n{h}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{b}", b.len()).into_bytes();
+        let (at, told) = server(vec![
+            b"HTTP/1.1 301 Moved\r\nLocation: /b\r\nCache-Control: max-age=60\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            ok("Cache-Control: private, max-age=60", "one"),
+            ok("Cache-Control: max-age=60", "two"),
+            ok("Cache-Control: no-store", "three"),
+            ok("Cache-Control: max-age=60", "four"),
+            ok("Cache-Control: max-age=60", "five"),
+            ok("Cache-Control: max-age=60", "six"),
+        ]);
+        let url = |p: &str| Url::parse(&format!("{at}{p}")).unwrap();
+        let cache = Arc::new(Cache::new(1 << 20));
+        let loader = || {
+            let mut l = Loader::new(Rules::default(), Duration::from_secs(5));
+            l.cache = Some(cache.clone());
+            l
+        };
+        let l = loader();
+        let body = |l: &Loader, p: &str| String::from_utf8(l.part(&url(p)).unwrap().body).unwrap();
+        assert_eq!(body(&l, "/a"), "one");
+        let a = loader().part(&url("/a")).unwrap();
+        assert_eq!((&a.body[..], a.url.path.as_str()), (&b"one"[..], "/b"));
+        // The page itself always comes from its server.
+        assert_eq!(l.get(&url("/b")).unwrap().body, b"two");
+        assert_eq!(body(&l, "/b"), "one");
+        assert_eq!((body(&l, "/c"), body(&l, "/c")), ("three".into(), "four".into()));
+        // Those with something personal neither take nor give.
+        let mut own = loader();
+        own.headers = vec![Header { name: "Authorization".into(), value: "x".into(), scope: None }];
+        assert_eq!(body(&own, "/c"), "five");
+        assert_eq!(body(&l, "/c"), "four");
+        let mut own = loader();
+        own.agent = "other".into();
+        assert_eq!(body(&own, "/c"), "six");
+        assert_eq!(told.try_iter().count(), 7);
+        // What may not be reached is not there either.
+        let mut shut = loader();
+        shut.rules.deny = vec![Regex::new("/c$", "").unwrap()];
+        assert!(matches!(shut.part(&url("/c")), Err(Trouble::Denied(_))));
+    }
+
+    #[test]
+    fn how_long_answers_last() {
+        let at = |status: u16, h: &[(&str, &str)]| {
+            let a = Answer { status, headers: h.iter().map(|h| (h.0.into(), h.1.into())).collect(), body: Vec::new(), url: Url::parse("http://a/").unwrap() };
+            lasts(&a, http_date("Wed, 21 Oct 2015 07:28:00 GMT").unwrap()).map(|d| d.as_secs())
+        };
+        let made = ("Date", "Wed, 21 Oct 2015 07:28:00 GMT");
+        assert_eq!(at(200, &[]), None);
+        assert_eq!(at(200, &[("Cache-Control", "public, Max-Age=90"), ("Age", "30")]), Some(60));
+        assert_eq!(at(200, &[("Cache-Control", "max-age=90"), ("Age", "100")]), None);
+        assert_eq!(at(200, &[("Cache-Control", "max-age=90, no-cache")]), None);
+        assert_eq!(at(200, &[("Cache-Control", "max-age=90"), ("Vary", "*")]), None);
+        assert_eq!(at(200, &[("Cache-Control", "max-age=90"), ("Set-Cookie", "a=b")]), None);
+        assert_eq!(at(404, &[("Cache-Control", "max-age=90")]), None);
+        assert_eq!(at(302, &[("Expires", "Wed, 21 Oct 2015 08:28:00 GMT"), made]), Some(3600));
+        assert_eq!(at(200, &[("Expires", "0"), made]), None);
+        assert_eq!(at(200, &[("Last-Modified", "Wed, 21 Oct 2015 07:18:00 GMT"), made]), Some(60));
+        assert_eq!(at(200, &[("Last-Modified", "Wed, 21 Oct 2005 07:18:00 GMT"), made]), Some(86400));
+        assert_eq!(at(302, &[("Last-Modified", "Wed, 21 Oct 2005 07:18:00 GMT"), made]), None);
+    }
+
+    #[test]
+    fn caches_have_an_end() {
+        let cache = Cache::new(10_000);
+        let key = |n: usize| (n.to_string(), String::new());
+        let put = |n: usize, size: usize| cache.put(key(n), &Answer { status: 200, headers: vec![("Cache-Control".into(), "max-age=9".into())], body: vec![0; size], url: Url::parse("http://a/").unwrap() });
+        (0..4).for_each(|n| put(n, 1500));
+        // One more pushes out what was used longest ago.
+        assert!(cache.get(&key(0)).is_some());
+        put(4, 1500);
+        assert_eq!([0, 1, 2, 3, 4].map(|n| cache.get(&key(n)).is_some()), [true, false, true, true, true]);
+        // One alone may not have much of it.
+        put(9, 3000);
+        assert!(cache.get(&key(9)).is_none());
+        put(4, 10);
+        let k = cache.kept.lock().unwrap();
+        assert!(k.bytes <= 10_000 && k.bytes == k.all.values().map(|v| weight(&v.0)).sum::<usize>());
     }
 
     #[test]
