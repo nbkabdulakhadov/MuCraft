@@ -901,6 +901,7 @@ impl Ps {
 
     pub fn save(&mut self) -> Obj {
         self.level += 1;
+        self.bytes += self.gs.size();
         self.saves.push(Saved { undo: self.undo.len(), states: self.states.len(), state: self.gs.clone(), dicts: self.dicts.len() });
         Obj::lit(Val::Save(self.level))
     }

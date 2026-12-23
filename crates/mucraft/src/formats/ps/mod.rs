@@ -45,6 +45,8 @@ impl Paper {
 }
 
 const MOST_PAGES: usize = 20_000;
+/// Bytes of content of all pages at most.
+const MOST_CONTENT: usize = 1 << 31;
 
 /// Ends a page; the next one starts empty, or with what is on this.
 pub fn show_page(s: &mut Ps, fresh: bool) -> Res {
@@ -64,7 +66,7 @@ pub fn show_page(s: &mut Ps, fresh: bool) -> Res {
         s.canvas[0].out = copy;
         s.canvas[0].used = used;
     }
-    if s.page.pages.len() >= MOST_PAGES {
+    if s.page.pages.len() >= MOST_PAGES || s.page.pages.iter().map(|p| p.0.len()).sum::<usize>() > MOST_CONTENT {
         return Err(Stop::Quit);
     }
     Ok(())
@@ -348,7 +350,7 @@ mod tests {
 
     #[test]
     fn programs_without_end_are_ended() {
-        for t in ["%!PS\n{ [ 1 2 3 ] pop } loop", "%!PS\n/f { f f } def f", "%!PS\n[] { [ exch ] } 300000 { dup exec } repeat"] {
+        for t in ["%!PS\n{ [ 1 2 3 ] pop } loop", "%!PS\n/f { f f } def f", "%!PS\n[] { [ exch ] } 300000 { dup exec } repeat", "%!PS\n0 0 moveto { 1 1 1000 { dup lineto } for gsave } loop", "%!PS\n{ save } loop", "%!PS\n{ 0 0 9 9 rectclip } loop", "%!PS\n0 0 moveto { 9 9 lineto clip } loop"] {
             assert_eq!(doc(t).page_count(), 1);
         }
     }

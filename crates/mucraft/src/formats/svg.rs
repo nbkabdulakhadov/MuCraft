@@ -562,6 +562,10 @@ impl Default for Style {
     }
 }
 
+/// Elements drawn by way of others (`use`, patterns, filters...) at most; a
+/// few lines can ask for billions.
+const MOST_STEPS: u32 = 1_000_000;
+
 struct Ctx<'a, 'd> {
     dev: &'a mut dyn Device,
     fonts: HashMap<(String, bool, bool), Option<Arc<TextFont>>>,
@@ -572,6 +576,26 @@ struct Ctx<'a, 'd> {
     /// Containers being rendered (for BackgroundImage): element, its style
     /// and matrix, and the index of the child being rendered.
     anc: Vec<Frame<'d>>,
+    /// What is being drawn by way of another element, and how much was.
+    within: Vec<*const Element>,
+    steps: u32,
+}
+
+impl Ctx<'_, '_> {
+    /// Begins drawing `e` by way of another element; not within itself.
+    fn enter(&mut self, e: &Element) -> bool {
+        let ok = !self.within.iter().any(|w| std::ptr::eq(*w, e)) && !self.anc.iter().any(|f| std::ptr::eq(f.e, e));
+        if ok {
+            self.within.push(e);
+        }
+        ok
+    }
+
+    /// One more element; false when it is too much.
+    fn step(&mut self) -> bool {
+        self.steps += !self.within.is_empty() as u32;
+        self.depth <= 64 && self.steps < MOST_STEPS
+    }
 }
 
 #[derive(Clone)]
@@ -1113,7 +1137,7 @@ impl SvgDocument {
     }
 
     fn element<'d>(&'d self, ctx: &mut Ctx<'_, 'd>, e: &'d Element, parent: &Style, ctm: &Matrix, out_text: &mut String) {
-        if ctx.depth > 64 {
+        if !ctx.step() {
             return;
         }
         let tag = e.tag();
@@ -1169,8 +1193,11 @@ impl SvgDocument {
             let (ms, _) = self.style(me, &Style::default());
             let mut sink = String::new();
             ctx.depth += 1;
-            for c in me.elements() {
-                self.element(ctx, c, &ms, &cm, &mut sink);
+            if ctx.enter(me) {
+                for c in me.elements() {
+                    self.element(ctx, c, &ms, &cm, &mut sink);
+                }
+                ctx.within.pop();
             }
             ctx.depth -= 1;
             ctx.dev.pop_clip();
@@ -1202,7 +1229,7 @@ impl SvgDocument {
             }
             "use" => {
                 let href = e.attr("href").unwrap_or("").trim_start_matches('#');
-                if let Some(target) = self.ids.get(href) {
+                if let Some(target) = self.ids.get(href).filter(|t| ctx.enter(t)) {
                     let (x, y) = (self.len(e, "x", &s, ctx.vp.0), self.len(e, "y", &s, ctx.vp.1));
                     let um = Matrix::translate(x, y).concat(&m);
                     if target.tag() == "symbol" {
@@ -1212,6 +1239,7 @@ impl SvgDocument {
                     } else {
                         self.element(ctx, target, &s, &um, out_text);
                     }
+                    ctx.within.pop();
                 }
             }
             "text" => {
@@ -1291,7 +1319,7 @@ impl SvgDocument {
     /// Bounding box of an element's geometry in its own user space (after
     /// its `transform`), without stroke.
     fn bbox(&self, ctx: &mut Ctx<'_, '_>, e: &Element, s: &Style) -> Option<Rect> {
-        if ctx.depth > 64 {
+        if !ctx.step() {
             return None;
         }
         let local = match e.tag() {
@@ -1314,10 +1342,11 @@ impl SvgDocument {
             }
             "use" => {
                 let href = e.attr("href").unwrap_or("").trim_start_matches('#');
-                let t = self.ids.get(href)?;
+                let t = self.ids.get(href).filter(|t| ctx.enter(t))?;
                 ctx.depth += 1;
                 let b = self.bbox(ctx, t, s);
                 ctx.depth -= 1;
+                ctx.within.pop();
                 let (x, y) = (self.len(e, "x", s, ctx.vp.0), self.len(e, "y", s, ctx.vp.1));
                 b.map(|b| Matrix::translate(x, y).transform_rect(&b))
             }
@@ -1362,7 +1391,7 @@ impl SvgDocument {
     /// Tiles a pattern over the current clip (`bb`: the painted shape's
     /// bounds in user space, `ctm`: user space to device).
     fn pattern<'d>(&'d self, ctx: &mut Ctx<'_, 'd>, pe: &'d Element, bb: Rect, ctm: &Matrix, alpha: f32) {
-        if ctx.depth > 16 || alpha <= 0.0 {
+        if ctx.depth > 16 || alpha <= 0.0 || ctx.within.iter().any(|w| std::ptr::eq(*w, pe)) {
             return;
         }
         let units_bbox = self.pattern_attr(pe, "patternUnits") != Some("userSpaceOnUse");
@@ -1411,6 +1440,7 @@ impl SvgDocument {
         }
         let mut sink = String::new();
         ctx.depth += 1;
+        ctx.within.push(pe);
         for j in j0..=j1 {
             for i in i0..=i1 {
                 let tm = Matrix::translate(x + i as f32 * w, y + j as f32 * h).concat(&pm);
@@ -1424,6 +1454,7 @@ impl SvgDocument {
                 ctx.dev.pop_clip();
             }
         }
+        ctx.within.pop();
         ctx.depth -= 1;
         if group {
             ctx.dev.end_group();
@@ -1529,7 +1560,7 @@ impl SvgDocument {
     }
 
     fn marker<'d>(&'d self, ctx: &mut Ctx<'_, 'd>, me: &'d Element, at: Point, angle: f32, stroke_width: f32, ctm: &Matrix) {
-        if ctx.depth > 32 {
+        if ctx.depth > 32 || ctx.within.iter().any(|w| std::ptr::eq(*w, me)) {
             return;
         }
         let (ms, _) = self.style(me, &Style::default());
@@ -1557,9 +1588,11 @@ impl SvgDocument {
         let cm = v.concat(&vp_m);
         let mut sink = String::new();
         ctx.depth += 1;
+        ctx.within.push(me);
         for c in me.elements() {
             self.element(ctx, c, &ms, &cm, &mut sink);
         }
+        ctx.within.pop();
         ctx.depth -= 1;
         if clip {
             ctx.dev.pop_clip();
@@ -1618,8 +1651,12 @@ impl SvgDocument {
         let render = |this: &'d Self, ctx: &mut Ctx<'_, 'd>, f: &mut dyn FnMut(&'d Self, &mut Ctx<'_, 'd>)| -> super::svg_filter::Buf {
             let mut dd = DrawDevice::new(Pixmap::new(IRect::new(0, 0, pw, ph), 4, true), None);
             {
-                let mut c2 = Ctx { dev: &mut dd, fonts: HashMap::new(), depth: ctx.depth + 1, vp: ctx.vp, skip_filter: false, anc: ctx.anc.clone() };
+                let mut within = ctx.within.clone();
+                within.push(e);
+                // A picture of its own is as much work as many elements.
+                let mut c2 = Ctx { dev: &mut dd, fonts: HashMap::new(), depth: ctx.depth + 1, vp: ctx.vp, skip_filter: false, anc: ctx.anc.clone(), within, steps: ctx.steps + 1000 };
                 f(this, &mut c2);
+                ctx.steps = c2.steps;
             }
             let pix = dd.finish();
             super::svg_filter::Buf::from_rgba8(pw as usize, ph as usize, &pix.data)
@@ -1673,7 +1710,7 @@ impl PagedDocument for SvgDocument {
         (self.width, self.height)
     }
     fn run_page(&self, _: usize, dev: &mut dyn Device, ctm: &Matrix) {
-        let mut ctx = Ctx { dev, fonts: HashMap::new(), depth: 0, vp: (self.width, self.height), skip_filter: false, anc: Vec::new() };
+        let mut ctx = Ctx { dev, fonts: HashMap::new(), depth: 0, vp: (self.width, self.height), skip_filter: false, anc: Vec::new(), within: Vec::new(), steps: 0 };
         let m = self.view.concat(ctm);
         let mut text = String::new();
         self.element(&mut ctx, &self.root, &Style { color: self.color, ..Style::default() }, &m, &mut text);
@@ -1739,6 +1776,18 @@ mod tests {
         // A flat surface lit from straight above: diffuse colour = light colour.
         let p = render(r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><defs><filter id="l" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feDiffuseLighting lighting-color="#808080"><feDistantLight elevation="90"/></feDiffuseLighting></filter></defs><rect width="20" height="20" fill="#000" filter="url(#l)"/></svg>"##);
         assert_eq!(px(&p, 10, 10), [128, 128, 128]);
+    }
+
+    #[test]
+    fn what_draws_itself_ends() {
+        // Within itself, and ten times each of ten things ten times over.
+        let uses = |id: &str| format!(r##"<use href="#{id}"/>"##).repeat(10);
+        let svg = |body: &str| format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">{body}<rect width="10" height="10" fill="#00f"/></svg>"##);
+        let p = render(&svg(&format!(r##"<g id="a" filter="url(#f)"><rect x="20" width="10" height="10" fill="#f00"/>{}</g><filter id="f"><feOffset/></filter>"##, uses("a"))));
+        assert_eq!((px(&p, 5, 5), px(&p, 25, 5)), ([0, 0, 255], [255, 0, 0]));
+        let laughs: String = (0..12).map(|i| format!(r#"<g id="l{}">{}</g>"#, i + 1, uses(&format!("l{i}")))).collect();
+        render(&svg(&format!(r##"<defs><g id="l0"><rect width="1" height="1"/></g>{laughs}</defs><use href="#l12"/>"##)));
+        render(&svg(&format!(r##"<pattern id="p" width="5" height="5">{0}{0}</pattern><mask id="m">{0}<rect mask="url(#m)" width="9" height="9"/></mask><rect mask="url(#m)" fill="url(#p)" width="9" height="9"/>"##, r##"<rect fill="url(#p)" width="9" height="9"/>"##)));
     }
 
     #[test]

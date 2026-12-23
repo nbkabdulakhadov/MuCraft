@@ -65,6 +65,18 @@ pub struct Clip {
     pub up: Option<Rc<Clip>>,
     pub path: Vec<Seg>,
     pub even_odd: bool,
+    /// About how many bytes it and those above it take.
+    size: usize,
+}
+
+impl Drop for Clip {
+    /// One after the other: there can be too many for the stack.
+    fn drop(&mut self) {
+        let mut up = self.up.take();
+        while let Some(mut c) = up.and_then(|c| Rc::try_unwrap(c).ok()) {
+            up = c.up.take();
+        }
+    }
 }
 
 /// Colour spaces, as the PDF has them.
@@ -95,6 +107,9 @@ pub struct Colour {
     pub pattern: Option<Dict>,
 }
 
+/// Bytes of the states kept by `gsave`, and of their clips, at most.
+const MOST_KEPT: usize = 1 << 29;
+
 #[derive(Clone)]
 pub struct State {
     pub ctm: M,
@@ -113,6 +128,15 @@ pub struct State {
     pub font: Option<Dict>,
     /// What is only kept to be given back.
     pub kept: BTreeMap<&'static str, Vec<Obj>>,
+    /// Of a kept state: how many bytes it and those under it take.
+    pub under: usize,
+}
+
+impl State {
+    /// About how many bytes it takes.
+    pub fn size(&self) -> usize {
+        size_of::<State>() + self.path.len() * size_of::<Seg>() + self.dash.0.len() * 8
+    }
 }
 
 impl Default for State {
@@ -133,6 +157,7 @@ impl Default for State {
             adjust: false,
             font: None,
             kept: BTreeMap::new(),
+            under: 0,
         }
     }
 }
@@ -304,9 +329,8 @@ impl Ps {
             list.push(c);
         }
         list.reverse();
-        // What is painted takes room as well.
-        self.bytes += 40 + self.gs.path.len();
         let k = self.canvas.last_mut().unwrap();
+        let from = k.out.len();
         k.painted = true;
         let same = k.clips.len() <= list.len() && k.clips.iter().zip(&list).all(|(a, b)| Rc::ptr_eq(a, b));
         if !same {
@@ -327,6 +351,8 @@ impl Ps {
             }
             k.text(if c.even_odd { "W* n\n" } else { "W n\n" });
         }
+        // What is painted takes room as well.
+        self.bytes += 40 + self.gs.path.len() + list.len() * 16 + k.out.len() - from;
         k.clips = list;
     }
 
@@ -454,8 +480,24 @@ impl Ps {
         Ok(())
     }
 
-    fn clip(&mut self, path: Vec<Seg>, even_odd: bool) {
-        self.gs.clip = Some(Rc::new(Clip { up: self.gs.clip.take(), path, even_odd }));
+    fn clip(&mut self, path: Vec<Seg>, even_odd: bool) -> Res {
+        let size = self.gs.clip.as_ref().map_or(0, |c| c.size) + size_of::<Clip>() + path.len() * size_of::<Seg>();
+        if size > MOST_KEPT {
+            return Err(Stop::Error("limitcheck"));
+        }
+        self.gs.clip = Some(Rc::new(Clip { up: self.gs.clip.take(), path, even_odd, size }));
+        Ok(())
+    }
+
+    fn keep_state(&mut self) -> Res {
+        let last = self.states.last();
+        let clip = self.gs.clip.as_ref().filter(|c| !last.and_then(|s| s.clip.as_ref()).is_some_and(|l| Rc::ptr_eq(l, c)));
+        let under = last.map_or(0, |s| s.under) + self.gs.size() + clip.map_or(0, |c| c.size);
+        if under > MOST_KEPT {
+            return Err(Stop::Error("limitcheck"));
+        }
+        self.states.push(State { under, ..self.gs.clone() });
+        Ok(())
     }
 
     fn new_path(&mut self) {
@@ -1380,13 +1422,7 @@ fn user_path(s: &mut Ps, o: &Obj) -> Res {
 pub fn operators() -> Vec<(&'static str, super::interp::Action)> {
     vec![
         // States.
-        ("gsave", |s| {
-            if s.states.len() > 100_000 {
-                return Err(Stop::Error("limitcheck"));
-            }
-            s.states.push(s.gs.clone());
-            Ok(())
-        }),
+        ("gsave", |s| s.keep_state()),
         ("grestore", |s| {
             if let Some(g) = s.states.pop() {
                 s.gs = g;
@@ -1400,6 +1436,7 @@ pub fn operators() -> Vec<(&'static str, super::interp::Action)> {
             Ok(())
         }),
         ("gstate", |s| {
+            s.bytes += s.gs.size();
             let g = Rc::new(std::cell::RefCell::new(s.gs.clone()));
             s.push(Obj::lit(Val::State(g)))
         }),
@@ -1712,25 +1749,20 @@ pub fn operators() -> Vec<(&'static str, super::interp::Action)> {
         }),
         ("clip", |s| {
             let p = s.gs.path.clone();
-            s.clip(p, false);
-            Ok(())
+            s.clip(p, false)
         }),
         ("eoclip", |s| {
             let p = s.gs.path.clone();
-            s.clip(p, true);
-            Ok(())
+            s.clip(p, true)
         }),
         ("rectclip", |s| {
             let r = s.rects()?;
             let p = s.rect_path(&r);
-            s.clip(p, false);
+            s.clip(p, false)?;
             s.new_path();
             Ok(())
         }),
-        ("clipsave", |s| {
-            s.states.push(s.gs.clone());
-            Ok(())
-        }),
+        ("clipsave", |s| s.keep_state()),
         ("cliprestore", |s| {
             if let Some(g) = s.states.pop() {
                 s.gs.clip = g.clip;
@@ -2013,7 +2045,7 @@ pub fn operators() -> Vec<(&'static str, super::interp::Action)> {
                 s.gs.ctm = matrix.then(&s.gs.ctm);
                 if let Some(b) = Ps::get(&d, m.bbox).and_then(|b| b.nums()).filter(|b| b.len() == 4) {
                     let r = s.rect_path(&[[b[0], b[1], b[2] - b[0], b[3] - b[1]]]);
-                    s.clip(r, false);
+                    s.clip(r, false)?;
                 }
                 s.new_path();
                 let states = s.states.len();
