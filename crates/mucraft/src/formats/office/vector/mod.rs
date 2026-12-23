@@ -9,6 +9,8 @@ mod svm;
 mod wpg;
 mod wpg2;
 
+pub use pict::is_picture;
+
 use super::draw::{Draw, Fill, OfficeDocument, Page, Pen, Resources};
 use super::fonts::{symbol_char, Face, Fonts};
 use super::package::Package;

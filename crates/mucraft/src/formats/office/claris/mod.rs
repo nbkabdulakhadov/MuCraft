@@ -1,6 +1,8 @@
-//! Spreadsheets and databases of ClarisWorks and AppleWorks 5 and 6
-//! (`.cwk`): zones with their size before them, whose tables say how many
-//! entries of which size they have.
+//! ClarisWorks and AppleWorks documents (`.cwk`): zones with their size
+//! before them, whose tables say how many entries of which size they have.
+//! Spreadsheets and databases of versions 5 and 6 are read here.
+
+mod doc;
 
 use super::book::{Book, Column, Font, Look, Page, Row, Sheet, Value};
 use super::package::Package;
@@ -70,12 +72,16 @@ struct Styles<'a> {
     chars: Option<Entries<'a>>,
     cells: Option<Entries<'a>>,
     fonts: Option<Entries<'a>>,
+    graphs: Option<Entries<'a>>,
+    rulers: Option<Entries<'a>>,
+    frames: Option<Entries<'a>>,
 }
 
 impl<'a> Styles<'a> {
     fn read(d: &'a [u8]) -> Styles<'a> {
         let mut s = Styles::default();
-        let start = d.windows(4).enumerate().filter(|w| w.1 == b"STYL").map(|w| w.0 + 8).find(|p| Entries::read(d, p + 4).or_else(|| Entries::read(d, *p)).is_some_and(|e| e.0.head.starts_with(b"STYL")));
+        // Version 4 has no size of all of them.
+        let start = d.windows(4).enumerate().filter(|w| w.1 == b"STYL").flat_map(|w| [w.0 + 8, w.0 + 4]).find(|p| Entries::read(d, p + 4).or_else(|| Entries::read(d, *p)).is_some_and(|e| e.0.head.starts_with(b"STYL")));
         let Some(mut p) = start else { return s };
         while p + 4 <= d.len() {
             if u32_at(d, p) == 0 {
@@ -89,6 +95,9 @@ impl<'a> Styles<'a> {
                 Some(b"CELL") => &mut s.cells,
                 Some(b"LKUP") => &mut s.lookup,
                 Some(b"FNTM") => &mut s.fonts,
+                Some(b"GRPH") => &mut s.graphs,
+                Some(b"RULR") => &mut s.rulers,
+                Some(b"KSEN") => &mut s.frames,
                 _ => {
                     p = end;
                     continue;
@@ -98,6 +107,27 @@ impl<'a> Styles<'a> {
             p = end;
         }
         s
+    }
+
+    /// What a style has at `at`: the number of an entry of a table.
+    fn part(&self, n: usize, at: usize, table: &Option<Entries<'a>>, size: usize) -> Option<&'a [u8]> {
+        let style = self.styles.as_ref()?.get(u16_at(self.lookup.as_ref()?.get(n), 0));
+        table.as_ref()?.get(u16_at(style.get(at..)?, 0)).get(..size)
+    }
+
+    /// The lines and the fill of a style.
+    fn graph(&self, n: usize) -> Option<&'a [u8]> {
+        self.part(n, 22, &self.graphs, 18)
+    }
+
+    fn ruler(&self, n: usize) -> Option<&'a [u8]> {
+        self.part(n, 24, &self.rulers, 108)
+    }
+
+    /// The kind of a border; where the text of a cell stands, and the lines
+    /// across it.
+    fn cell(&self, n: usize) -> Option<&'a [u8]> {
+        self.part(n, 26, &self.frames, 13)
     }
 
     fn look(&self, n: usize) -> Look {
@@ -125,28 +155,67 @@ impl<'a> Styles<'a> {
             };
         }
         if let Some(c) = self.cells.as_ref().map(|c| c.get(u16_at(s, 20))).filter(|c| c.len() >= 14) {
-            let dot = |n: u8| if n == 0 { String::new() } else { format!(".{}", "0".repeat(n.min(15) as usize)) };
-            let digits = dot(c[11]);
-            l.format = match c[10] {
-                1 => format!("\"$\"#,##0{digits}"),
-                2 => format!("0{digits}%"),
-                3 => format!("0{digits}E+00"),
-                4 => format!("0{digits}"),
-                5 => DATE.into(),
-                6 => "mmm d, yyyy".into(),
-                7 => "mmmm d, yyyy".into(),
-                8 => "ddd, mmm d, yyyy".into(),
-                9 => "dddd, mmmm d, yyyy".into(),
-                14 => "h:mm AM/PM".into(),
-                15 => "h:mm:ss AM/PM".into(),
-                16 => "hh:mm".into(),
-                17 => TIME.into(),
-                _ => String::new(),
-            };
+            l.format = format(c[10], c[11]);
             l.across = ["", "left", "center", "right"].get(c[12] as usize).copied().unwrap_or("");
         }
         l
     }
+}
+
+/// The number format of a kind, with a number of digits.
+fn format(kind: u8, digits: u8) -> String {
+    let digits = if digits == 0 { String::new() } else { format!(".{}", "0".repeat(digits.min(15) as usize)) };
+    match kind {
+        1 => format!("\"$\"#,##0{digits}"),
+        2 => format!("0{digits}%"),
+        3 => format!("0{digits}E+00"),
+        4 => format!("0{digits}"),
+        5 => DATE.into(),
+        6 => "mmm d, yyyy".into(),
+        7 => "mmmm d, yyyy".into(),
+        8 => "ddd, mmm d, yyyy".into(),
+        9 => "dddd, mmmm d, yyyy".into(),
+        // Times have other numbers up to version 4.
+        10 | 14 => "h:mm AM/PM".into(),
+        11 | 15 => "h:mm:ss AM/PM".into(),
+        12 | 16 => "hh:mm".into(),
+        13 | 17 => TIME.into(),
+        _ => String::new(),
+    }
+}
+
+/// A cell of versions 1 to 3: its kind and format, its looks when it has
+/// some, and its value.
+fn old_cell(c: &[u8], fonts: &[(usize, String)]) -> Option<(Look, Value)> {
+    let (kind, digits) = (*c.first()?, *c.get(1)?);
+    let mut l = plain();
+    let mut p = 2;
+    if digits & 1 != 0 {
+        let f = c.get(2..8)?;
+        p = 8;
+        if u16_at(f, 0) != 0xFFFF {
+            let n = u16_at(f, 0);
+            l.font.name = fonts.iter().find(|f| f.0 == n).map_or_else(|| super::legacy::mac_font(n).0.into(), |f| f.1.clone());
+        }
+        if f[2] > 0 {
+            l.font.size = f[2] as f32;
+        }
+        (l.font.bold, l.font.italic, l.font.underline) = (f[3] & 1 != 0, f[3] & 2 != 0, f[3] & 4 != 0);
+        l.font.color = (f[4] > 1).then(|| doc::color(f[4]));
+        l.across = ["", "left", "center", "right"][(f[5] >> 2 & 3) as usize];
+    }
+    l.format = format(kind & 15, digits >> 4);
+    let d = c.get(p..)?;
+    let v = match kind >> 4 {
+        4 => {
+            // A formula, and its result at the next even place.
+            let at = (p + 1 + *d.first()? as usize).next_multiple_of(2);
+            value(*c.get(at)?, c.get(at + 2..)?)?
+        }
+        k @ 0..=3 => value(k, d)?,
+        _ => return None,
+    };
+    Some((l, v))
 }
 
 const DATE: &str = "m/d/yyyy";
@@ -161,22 +230,28 @@ const PIECE: usize = 64;
 
 pub fn read(d: &[u8]) -> Result<Package> {
     let set = d.windows(4).position(|w| w == b"DSET").filter(|p| *p >= 4).ok_or_else(|| Error::Unsupported("this version of ClarisWorks".into()))?;
+    match d.get(set + 20) {
+        Some(2 | 3) => sheet(d, set),
+        _ => doc::read(d),
+    }
+}
+
+fn sheet(d: &[u8], set: usize) -> Result<Package> {
     let (head, mut p) = Entries::read(d, set + 4).ok_or_else(|| Error::Unsupported("this version of ClarisWorks".into()))?;
-    let base = match u16_at(head.head, 0) >> 8 {
-        2 => false,
-        3 => true,
-        _ => return Err(Error::Unsupported("texts, drawings and presentations of ClarisWorks".into())),
-    };
+    let base = u16_at(head.head, 0) >> 8 == 3;
     let styles = Styles::read(d);
+    let old = d[0] < 4;
+    let fonts = doc::fonts(d, &styles);
     let mut b = Book::new(plain());
     b.base1904 = true;
     let mut s = Sheet::new("Sheet1");
     let at = |p: usize| u16_at(d, p) as f32;
     // The page: its size, its margins from the top around to the left.
-    let (height, width) = (at(0x1E), at(0x20));
+    let top = if d[0] >= 5 { 0x1E } else { 0x12 };
+    let (height, width) = (at(top), at(top + 2));
     if (72.0..5000.0).contains(&width) && (72.0..5000.0).contains(&height) {
         let edge = |p: usize, whole: f32| at(p).min(whole / 3.0);
-        s.page = Page { size: Some((width, height)), margin: [edge(0x22, height), edge(0x28, width), edge(0x26, height), edge(0x24, width), 0.0, 0.0], ..Page::default() };
+        s.page = Page { size: Some((width, height)), margin: [edge(top + 4, height), edge(top + 10, width), edge(top + 8, height), edge(top + 6, width), 0.0, 0.0], ..Page::default() };
     }
     // Fields of a database: text, numbers, dates and times.
     let mut fields: Vec<u8> = Vec::new();
@@ -191,7 +266,7 @@ pub fn read(d: &[u8]) -> Result<Package> {
         for c in 0..fields.len().max(1) as u32 {
             s.columns.push(Column { first: c, last: c, width: Some(if c == 0 { -144.0 } else { -72.0 }), hidden: false, style: 0 });
         }
-    } else if let Some(w) = width_table(head.head) {
+    } else if let Some(w) = width_table(head.head, d[0] < 4) {
         for (c, w) in w.iter().enumerate().filter(|w| *w.1 > 0) {
             s.columns.push(Column { first: c as u32, last: c as u32, width: Some(-(*w as f32) * 2.0), hidden: false, style: 0 });
         }
@@ -214,9 +289,15 @@ pub fn read(d: &[u8]) -> Result<Package> {
             let Some(z) = d.get(p + 4..(p + 4).saturating_add(n)) else { break };
             for r in 0..PIECE {
                 let at = u16_at(z, 12 + r * 2);
-                let Some(cell) = z.get(at + 2..at + 2 + u16_at(z, at)).filter(|c| at >= 12 + PIECE * 2 && c.len() > 1) else { continue };
+                let sized = if old { z.get(at..) } else { z.get(at + 2..at + 2 + u16_at(z, at)) };
+                let Some(cell) = sized.filter(|c| at >= 12 + PIECE * 2 && c.len() > 1) else { continue };
                 let row = (piece * PIECE + r) as u32;
-                let (v, style) = if base {
+                let (v, style) = if old && !base {
+                    match old_cell(cell, &fonts) {
+                        Some((l, v)) => (Some(v), (b.look(&l), l.font.size)),
+                        None => continue,
+                    }
+                } else if base {
                     let kind = fields.get(column).copied().unwrap_or(0).min(3);
                     let v = if kind == 0 {
                         let t = cell.get(2..2 + u16_at(cell, 0)).unwrap_or(&[]);
@@ -267,10 +348,12 @@ fn done(mut b: Book, mut s: Sheet) -> Package {
     b.finish()
 }
 
-/// Half the widths of 256 columns: they follow the usual width and height.
-fn width_table(h: &[u8]) -> Option<&[u8]> {
-    let p = (16..h.len().saturating_sub(272)).step_by(2).find(|p| (1..=1000).contains(&u16_at(h, *p)) && (6..=100).contains(&u16_at(h, p + 2)) && h[p + 4..p + 12] == [0; 8] && h[p + 16] as usize * 2 <= 2 * u16_at(h, *p).max(127))?;
-    h.get(p + 16..p + 272)
+/// Half the widths of 256 columns: they follow the usual width and height,
+/// nearer to those up to version 3.
+fn width_table(h: &[u8], old: bool) -> Option<&[u8]> {
+    let zeros = if old { 4 } else { 8 };
+    let p = (16..h.len().saturating_sub(264 + zeros)).step_by(2).find(|p| (1..=1000).contains(&u16_at(h, *p)) && (6..=100).contains(&u16_at(h, p + 2)) && h[p + 4..p + 4 + zeros].iter().all(|b| *b == 0) && h[p + 8 + zeros] as usize * 2 <= 2 * u16_at(h, *p).max(127))?;
+    h.get(p + 8 + zeros..p + 264 + zeros)
 }
 
 /// The value of a cell of a spreadsheet.
@@ -394,9 +477,23 @@ mod tests {
         d.extend(columns(&[&[b"\0\x02it", b"", b"\0\x02is"], &[&[0, 0, 0x40, 0x0E, 0x8E, 0xAD, 0, 0, 0, 0, 0, 0]]]));
         let t = page(&d);
         assert_eq!(t.split_whitespace().collect::<Vec<_>>(), ["it", "1/1/2004", "is"], "{t}");
-        // Texts are not read yet.
-        let at = d.windows(4).position(|w| w == b"DSET").unwrap() + 20;
-        d[at] = 1;
-        assert!(read(&d).is_err());
+        // Cells of version 2 have no size; its page is described earlier.
+        let mut d = b"\x02\0\x37\0BOBO".to_vec();
+        d.resize(0x60, 0);
+        d.extend(b"DSET");
+        d.extend(table(&w(&[0x200, 1]), 0x30, &[&[]]));
+        let cells: &[&[u8]] = &[&[0x30, 0x20, 3, b'o', b'n', b'e'], &[0x25, 0x21, 0, 21, 9, 1, 6, 8, 0x40, 0x0E, 0x8E, 0xAD, 0, 0, 0, 0, 0, 0], &[0x42, 0x10, 3, 9, 9, 9, 0, 0, 0, 7]];
+        let c = old_cell(cells[1], &[]).unwrap();
+        assert_eq!((c.0.font.name.as_str(), c.0.font.bold, c.0.across, c.0.font.color), ("Helvetica", true, "center", Some([0xDD, 0, 0])));
+        d.extend(columns(&[cells]));
+        // The sizes that newer versions have go.
+        let size = d.len();
+        for c in cells {
+            let at = d.windows(c.len() + 2).position(|x| x[..2] == (c.len() as u16).to_be_bytes() && x[2..] == **c).unwrap();
+            d.copy_within(at + 2..at + 2 + c.len(), at);
+        }
+        assert_eq!(size, d.len());
+        let t = page(&d);
+        assert_eq!(t.split_whitespace().collect::<Vec<_>>(), ["one", "1/1/2004", "700.0%"], "{t}");
     }
 }

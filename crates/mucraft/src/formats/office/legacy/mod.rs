@@ -4,6 +4,7 @@
 pub mod equation;
 mod flow;
 mod lwp;
+mod macwrite;
 mod pocketword;
 mod t602;
 pub mod works;
@@ -13,6 +14,8 @@ mod wp5;
 mod wp6;
 pub mod wpchars;
 mod write;
+
+pub use macwrite::font as mac_font;
 
 use super::escher::{dib, placeable, u16_at, u32_at};
 use super::package::Package;
@@ -38,6 +41,9 @@ pub fn read(d: &[u8], ext: &str) -> Option<(&'static str, Result<Package>)> {
     }
     if t602::is_t602(d, ext) {
         return Some(("T602", Ok(t602::read(d))));
+    }
+    if macwrite::is_macwrite(d, ext) {
+        return Some(("MWRT", macwrite::read(d)));
     }
     if matches!(ext, "wpd" | "wp" | "wp4" | "wp5" | "doc" | "") && wp4::is_wp4(d) {
         return Some(("WPD", Ok(wp4::read(d))));

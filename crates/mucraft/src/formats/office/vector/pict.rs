@@ -30,6 +30,11 @@ pub fn is_pict(d: &[u8]) -> bool {
     start(d).is_some_and(|s| s.1)
 }
 
+/// Whether what should be a picture is one, of either version.
+pub fn is_picture(d: &[u8]) -> bool {
+    start(d).is_some()
+}
+
 struct Player<'a> {
     r: Reader<'a>,
     out: Sketch<'a>,

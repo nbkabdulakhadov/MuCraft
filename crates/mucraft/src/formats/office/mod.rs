@@ -163,7 +163,10 @@ pub fn open_old(d: &[u8], ext: &str, flow: &Flow) -> Option<Result<Box<dyn Paged
         return Some(pocketexcel::read(d).and_then(|p| xlsx::open(p, "xl/workbook.xml", "PXL", flow)));
     }
     if claris::is_claris(d) {
-        return Some(claris::read(d).and_then(|p| xlsx::open(p, "xl/workbook.xml", "CWK", flow)));
+        return match claris::read(d) {
+            Ok(p) if p.part("word/document.xml").is_some() => word(p, "CWK"),
+            p => Some(p.and_then(|p| xlsx::open(p, "xl/workbook.xml", "CWK", flow))),
+        };
     }
     if let Some((kind, p)) = quattro::read(d).or_else(|| tabular::read(d, ext)) {
         return Some(xlsx::open(p, "xl/workbook.xml", kind, flow));

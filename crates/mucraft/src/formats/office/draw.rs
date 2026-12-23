@@ -226,7 +226,7 @@ impl Resources {
         if let Some(p) = self.pictures.lock().unwrap().0.get(part) {
             return p.clone();
         }
-        let pic = Arc::new(self.package.part(part).map_or(Pic::Unreadable, |d| self.decode(&d)));
+        let pic = Arc::new(self.package.part(part).map_or(Pic::Unreadable, |d| self.decode(&d, if part.ends_with(".pct") { "pct" } else { "" })));
         let size = match &*pic {
             Pic::Raster(i) => i.data.len(),
             Pic::Drawn { items, .. } => items.len() * std::mem::size_of::<Draw>(),
@@ -242,8 +242,8 @@ impl Resources {
         pic
     }
 
-    fn decode(&self, d: &[u8]) -> Pic {
-        if let Some((w, h, items)) = super::vector::read(d, "", &self.fonts).and_then(|p| p.1.into_iter().next()) {
+    fn decode(&self, d: &[u8], ext: &str) -> Pic {
+        if let Some((w, h, items)) = super::vector::read(d, ext, &self.fonts).and_then(|p| p.1.into_iter().next()) {
             return Pic::Drawn { w, h, items };
         }
         if let Some(i) = crate::formats::image_doc::decode_image_file(d) {

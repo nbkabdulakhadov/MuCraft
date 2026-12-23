@@ -613,13 +613,18 @@ impl Word {
 
     /// Adds an image file; returns the id to show it by.
     pub fn media(&mut self, data: Vec<u8>) -> u32 {
-        let id = self.id();
         // Metafiles are told from their names when text is extracted.
         let ext = match &data[..data.len().min(4)] {
             [1, 0, 0, 0] if data.get(40..44) == Some(b" EMF") => "emf",
             [0xD7, 0xCD, 0xC6, 0x9A] | [1, 0, 9, 0] => "wmf",
             _ => "img",
         };
+        self.media_of(data, ext)
+    }
+
+    /// Adds an image file of a kind that its content does not tell.
+    pub fn media_of(&mut self, data: Vec<u8>, ext: &str) -> u32 {
+        let id = self.id();
         let name = format!("word/media/i{id}.{ext}");
         self.package.put(&name, data);
         let _ = write!(self.rels, "<Relationship Id=\"r{id}\" Type=\"/image\" Target=\"/{name}\"/>");
