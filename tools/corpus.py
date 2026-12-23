@@ -3,12 +3,12 @@
 tools/corpus/*.txt only say where each one is and what its SHA-256 is.
 
 usage: tools/corpus.py fetch [-d DIR] [SET...]     download what is missing, check the rest
-       tools/corpus.py make                        write the lists anew (after changing what is picked)
+       tools/corpus.py make [large]                write the lists anew (after changing what is picked)
 
 Sets: pdfjs (Mozilla pdf.js), pdfium and pdfium-tests (PDFium), govdocs (Govdocs1, papers of US
-authorities), commoncrawl (PDF files of the web, spread over the programs that made them), and
-small, a piece of the first three for every commit. All but small by default. DIR is $MUCRAFT_CORPUS,
-else out/corpus.
+authorities), commoncrawl (PDF files of the web, spread over the programs that made them), large
+(7000 more of the last two; with it there are over 10 000 files), and small, a piece of the first
+three for every commit. All but small and large by default. DIR is $MUCRAFT_CORPUS, else out/corpus.
 
 A list is made of lines "@ KIND URL", where KIND is raw (a file is at URL + its name), tgz or zip
 (the files are in the archive; of a zip only those named are downloaded), each followed by lines
@@ -141,13 +141,15 @@ def fetch(sets, to):
 
 
 def write_list(name, about, parts):
+    """Parts as read_list gives them, or with the files themselves in place of (sum, size)."""
+    parts = [(kind, url, {n: d if isinstance(d, tuple) else (digest(d), len(d)) for n, d in files.items()}) for kind, url, files in parts]
     with open(f'{LISTS}/{name}.txt', 'w', encoding='utf8') as f:
         f.write(f'# {about}\n')
         for kind, url, files in parts:
             f.write(f'@ {kind} {url}\n')
-            for n, d in sorted(files.items()):
-                f.write(f'{digest(d)} {len(d)} {n}\n')
-    print(name, sum(len(p[2]) for p in parts), 'files,', sum(len(d) for p in parts for d in p[2].values()) // 1000000, 'MB')
+            for n, (total, size) in sorted(files.items()):
+                f.write(f'{total} {size} {n}\n')
+    print(name, sum(len(p[2]) for p in parts), 'files,', sum(d[1] for p in parts for d in p[2].values()) // 1000000, 'MB')
 
 
 def spread(groups, count):
@@ -158,6 +160,24 @@ def spread(groups, count):
             if g and len(out) < count:
                 out.append(g.pop(0))
     return out
+
+
+def make_large():
+    """Keeps the files, too: they are 3 GB."""
+    pool, parts, to = ThreadPoolExecutor(48), [], os.environ.get('MUCRAFT_CORPUS', 'out/corpus') + '/large'
+    os.makedirs(to, exist_ok=True)
+    web = CORPORA + 'CC-MAIN-2021-31-PDF-UNTRUNCATED/zipfiles/'
+    for url, count in [(f'{CORPORA}govdocs1/zipfiles/{n:03}.zip', 200) for n in range(50, 1000, 60)] + [(f'{web}{n}000-{n}999/{n}500.zip', 550) for n in range(1, 8)]:
+        z = Zip(url)
+        names = sorted(n for n, e in z.entries.items() if n.lower().endswith('.pdf') and e[2] < 2e6)[:count]
+        files = {}
+        for n, d in files_of('zip', url, names, pool):
+            if d:
+                files[n] = digest(d), len(d)
+                with open(f'{to}/{local(n)}', 'wb') as f:
+                    f.write(d)
+        parts.append(('zip', url, files))
+    write_list('large', 'More files of Govdocs1 and Common Crawl (digitalcorpora.org)', parts)
 
 
 def make():
@@ -208,7 +228,7 @@ def make():
 def main():
     a = sys.argv[1:]
     if a[:1] == ['make']:
-        return make()
+        return make_large() if a[1:] == ['large'] else make()
     if a[:1] != ['fetch']:
         sys.exit(__doc__)
     to, sets = os.environ.get('MUCRAFT_CORPUS', 'out/corpus'), []
@@ -219,7 +239,7 @@ def main():
             to = a.pop(0)
         else:
             sets.append(x)
-    sets = sets or sorted(f[:-4] for f in os.listdir(LISTS) if f.endswith('.txt') and f != 'small.txt')
+    sets = sets or sorted(f[:-4] for f in os.listdir(LISTS) if f.endswith('.txt') and f not in ('small.txt', 'large.txt'))
     sys.exit(1 if fetch(sets, to) else 0)
 
 

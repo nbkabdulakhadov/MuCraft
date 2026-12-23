@@ -1,20 +1,22 @@
 # Quality and speed
 
-`tools/pixeldiff.py` draws the first three pages of 3348 real files at 72 dpi with MuCraft, MuPDF 1.28.6 and PDFium 159 and compares them: the test files of pdf.js and PDFium, files of US authorities (Govdocs1) and of the web (Common Crawl, spread over the programs that made them). `tools/corpus.py fetch` gets the files.
+`tools/pixeldiff.py` draws the first three pages of 10 115 real files at 72 dpi with MuCraft, MuPDF 1.28.6 and PDFium 159 and compares them: the test files of pdf.js and PDFium, files of US authorities (Govdocs1) and of the web (Common Crawl, spread over the programs that made them). `tools/corpus.py fetch` gets a third of the files, `tools/corpus.py fetch large` the rest.
 
-Mean difference per pixel, out of 255, over the 5034 pages that all three draw:
+Mean difference per pixel, out of 255, over the 21 100 pages that all three draw:
 
 | pair | mean |
 |---|---|
-| MuCraft and PDFium | 2.8 |
-| MuCraft and MuPDF | 3.3 |
-| MuPDF and PDFium | 5.2 |
+| MuCraft and MuPDF | 1.6 |
+| MuCraft and PDFium | 3.5 |
+| MuPDF and PDFium | 4.2 |
 | MuCraft and the nearer of the two | 0.9 |
 
-So MuCraft is nearer to each of the two than they are to each other. No file crashes or hangs. 51 pages (1 %) differ from both by more than 10 or are of another size, many of them where the two differ from each other as well; they are listed in `tools/corpus/known.tsv`, and any other such page fails the check.
+So MuCraft is nearer to each of the two than they are to each other. No file crashes or hangs. 113 pages (0.5 %) differ from both by more than 10 or are of another size, 48 of them because a font is not in the file and each program takes another one; they are listed in `tools/corpus/known.tsv`, and any other such page fails the check. Another 24 pages are of files that only one side opens: broken ones, and web pages with a name in .pdf, which MuPDF draws as web pages.
 
 - Lossless JPEG 2000 decodes bit-exactly against OpenJPEG.
 - JPEG output is within ±3 of libjpeg.
+
+Word writes into a document how many pages it has. Of 271 documents of Govdocs1 (Word 6 to 2003) where that number can be right, 183 (68 %) have just as many in MuCraft, and 229 (85 %) are within one page or 5 %. Liberation fonts stood in for Times New Roman and Arial.
 
 ## Speed against MuPDF
 

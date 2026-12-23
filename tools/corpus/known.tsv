@@ -1,4 +1,4 @@
-# Pages that may differ: file, page, why. Written by tools/pixeldiff.py --learn.
+# Pages that may differ: file, page, why. "differs" alone is written by tools/pixeldiff.py --learn.
 0000000.pdf	1	differs
 0000000.pdf	2	differs
 0000000.pdf	3	differs
@@ -22,8 +22,70 @@
 0000988.pdf	1	differs
 0000988.pdf	2	differs
 0000988.pdf	3	differs
+1500124.pdf	1	fonts that are not in the file
+1500124.pdf	2	fonts that are not in the file
+1500140.pdf	1	fonts that are not in the file
+1500140.pdf	3	fonts that are not in the file
+1500228.pdf	1	fonts that are not in the file
+1500304.pdf	2	a scan made smaller
+1500304.pdf	3	a scan made smaller
+1500369.pdf	1	a scan made smaller
+1500369.pdf	2	a scan made smaller
+1500369.pdf	3	a scan made smaller
+1500412.pdf	1	fonts that are not in the file
+1500412.pdf	2	fonts that are not in the file
+1500412.pdf	3	fonts that are not in the file
+1500526.pdf	2	fonts that are not in the file
+1500526.pdf	3	fonts that are not in the file
+2500064.pdf	1	fonts that are not in the file
+2500064.pdf	2	fonts that are not in the file
+2500064.pdf	3	fonts that are not in the file
+2500436.pdf	1	fonts that are not in the file
+2500436.pdf	2	fonts that are not in the file
+3500082.pdf	1	fonts that are not in the file
+3500107.pdf	1	fonts that are not in the file
+3500107.pdf	2	fonts that are not in the file
+3500107.pdf	3	fonts that are not in the file
+3500127.pdf	1	fonts that are not in the file
+3500148.pdf	2	fonts that are not in the file
+3500148.pdf	3	fonts that are not in the file
+3500593.pdf	1	fonts that are not in the file
+3500593.pdf	3	fonts that are not in the file
 400_400544.pdf	2	differs
 400_400544.pdf	3	differs
+4500002.pdf	1	lines thinner than a pixel
+4500002.pdf	3	lines thinner than a pixel
+4500019.pdf	1	fonts that are not in the file
+4500019.pdf	2	fonts that are not in the file
+4500036.pdf	1	fonts that are not in the file
+4500036.pdf	2	fonts that are not in the file
+4500602.pdf	1	fonts that are not in the file
+4500602.pdf	2	fonts that are not in the file
+4500608.pdf	1	fonts that are not in the file
+4500627.pdf	1	fonts that are not in the file
+4500627.pdf	2	fonts that are not in the file
+4500627.pdf	3	fonts that are not in the file
+470_470248.pdf	2	a scan made smaller
+530_530317.pdf	3	a scan made smaller
+5500118.pdf	1	fonts that are not in the file
+5500137.pdf	1	fonts that are not in the file
+5500137.pdf	2	fonts that are not in the file
+5500137.pdf	3	fonts that are not in the file
+5500339.pdf	1	fonts that are not in the file
+6500203.pdf	1	fonts that are not in the file
+6500473.pdf	1	fonts that are not in the file
+6500473.pdf	2	fonts that are not in the file
+6500474.pdf	3	fonts that are not in the file
+6500516.pdf	1	fonts that are not in the file
+6500516.pdf	2	fonts that are not in the file
+6500516.pdf	3	fonts that are not in the file
+7500354.pdf	1	fonts that are not in the file
+7500354.pdf	2	fonts that are not in the file
+7500375.pdf	1	lines thinner than a pixel
+7500521.pdf	1	a fine pattern of an image made smaller
+770_770109.pdf	1	lines thinner than a pixel
+770_770109.pdf	2	lines thinner than a pixel
+770_770109.pdf	3	lines thinner than a pixel
 boundingBox_invalid.pdf	3	other size
 bug1050040.pdf	1	differs
 bug2086012.pdf	1	differs

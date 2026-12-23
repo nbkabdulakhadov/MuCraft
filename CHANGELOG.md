@@ -49,7 +49,7 @@ Nothing has been released yet: all of this will be version 0.1.0. Details of eac
 
 - `run`: JavaScript that opens, reads, draws, changes and saves documents.
 - `show`, `pages`, `info`, `extract`, `js` and `bench`.
-- Tests against 3348 real PDF files with MuPDF and PDFium, a golden test of 300 documents, and fuzz targets.
+- Tests against 10 115 real PDF files with MuPDF and PDFium, a golden test of 300 documents, and fuzz targets.
 
 **Fonts**
 
