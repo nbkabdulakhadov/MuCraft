@@ -14,11 +14,14 @@ RUN cargo build --release --locked -p mucraft-cli && cp target/release/mucraft /
 
 FROM debian:stable-slim AS files
 # Liberation for Arial, Times New Roman and Courier New, Carlito for Calibri,
-# Caladea for Cambria, DejaVu for signs and further alphabets. More packages,
-# such as fonts-noto-cjk, are for FONTS.
+# Caladea for Cambria, DejaVu for signs and further alphabets, Droid for Chinese
+# and Japanese, Nanum Gothic for Korean. More packages, such as the larger
+# fonts-noto-cjk, are for FONTS.
 ARG FONTS=""
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
-        fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea fonts-dejavu-core $FONTS
+        fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea fonts-dejavu-core \
+        fonts-droid-fallback fonts-nanum $FONTS \
+    && find /usr/share/fonts -name "Nanum*" ! -name "NanumGothic.ttf" -delete
 RUN mkdir -p /out/etc/ssl/certs /out/usr/share /out/work && install -d -m 1777 /out/tmp \
     && cp /etc/ssl/certs/ca-certificates.crt /out/etc/ssl/certs/ \
     && cp -rL /usr/share/fonts /out/usr/share/ \

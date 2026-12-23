@@ -1,5 +1,5 @@
 //! Substitutes for non-embedded fonts, loaded at runtime from the system
-//! font directories (no fonts are bundled, keeping MuCraft MIT-clean).
+//! font directories, or those of the program where the system has none.
 
 use super::font::FontProgram;
 use crate::font::data::FontData;
@@ -68,8 +68,8 @@ fn candidates(k: SubstKey) -> Vec<&'static str> {
             2 => vec!["NimbusMonoPS-Italic.t1", "NimbusMonoPS-Italic.otf", "n022023l.pfb", "LiberationMono-Italic.ttf", "DejaVuSansMono-Oblique.ttf", "Courier New Italic.ttf", "couri.ttf"],
             _ => vec!["NimbusMonoPS-BoldItalic.t1", "NimbusMonoPS-BoldItalic.otf", "n022024l.pfb", "LiberationMono-BoldItalic.ttf", "DejaVuSansMono-BoldOblique.ttf", "Courier New Bold Italic.ttf", "courbi.ttf"],
         },
-        Family::Symbol => vec!["StandardSymbolsPS.t1", "StandardSymbolsPS.otf", "s050000l.pfb", "Symbol.ttf", "symbol.ttf"],
-        Family::Dingbats => vec!["D050000L.t1", "D050000L.otf", "d050000l.pfb"],
+        Family::Symbol => vec!["StandardSymbolsPS.t1", "StandardSymbolsPS.otf", "s050000l.pfb", "Symbol.ttf", "symbol.ttf", "DejaVuSans.ttf"],
+        Family::Dingbats => vec!["D050000L.t1", "D050000L.otf", "d050000l.pfb", "DejaVuSans.ttf"],
     }
 }
 
@@ -81,6 +81,13 @@ pub(crate) fn find_file(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// The first of these files that there is: in the usual folders, then anywhere,
+/// also within the program.
+fn first(names: &[&str]) -> Option<Arc<FontProgram>> {
+    let open = |p: PathBuf| FontProgram::from_file_bytes(FontData::open(&p).ok()?).map(Arc::new);
+    names.iter().find_map(|n| open(find_file(n)?)).or_else(|| names.iter().find_map(|n| open(font_index().get(&n.to_lowercase())?.clone())))
 }
 
 /// Classifies a PDF base font name (and descriptor flags) into a substitute.
@@ -134,17 +141,7 @@ pub fn load(key: SubstKey) -> Option<Arc<FontProgram>> {
     if let Some(v) = cache().lock().unwrap().get(&key) {
         return v.clone();
     }
-    let mut found = None;
-    for cand in candidates(key) {
-        if let Some(path) = find_file(cand) {
-            if let Ok(data) = FontData::open(&path) {
-                if let Some(p) = FontProgram::from_file_bytes(data) {
-                    found = Some(Arc::new(p));
-                    break;
-                }
-            }
-        }
-    }
+    let mut found = first(&candidates(key));
     if found.is_none() && key.bold {
         found = load(SubstKey { bold: false, ..key });
     }
@@ -161,19 +158,7 @@ pub fn load(key: SubstKey) -> Option<Arc<FontProgram>> {
 /// A broad-coverage Unicode font (for CID fonts without embedded programs).
 pub fn load_unicode_fallback() -> Option<Arc<FontProgram>> {
     static F: OnceLock<Option<Arc<FontProgram>>> = OnceLock::new();
-    F.get_or_init(|| {
-        for cand in ["DejaVuSans.ttf", "LiberationSans-Regular.ttf", "NotoSans-Regular.ttf", "FreeSans.ttf", "Arial Unicode.ttf", "Arial.ttf", "arial.ttf"] {
-            if let Some(path) = find_file(cand) {
-                if let Ok(data) = FontData::open(&path) {
-                    if let Some(p) = FontProgram::from_file_bytes(data) {
-                        return Some(Arc::new(p));
-                    }
-                }
-            }
-        }
-        None
-    })
-    .clone()
+    F.get_or_init(|| first(&["DejaVuSans.ttf", "LiberationSans-Regular.ttf", "NotoSans-Regular.ttf", "FreeSans.ttf", "Arial Unicode.ttf", "Arial.ttf", "arial.ttf"])).clone()
 }
 
 /// A CJK character collection (CIDSystemInfo /Ordering).
@@ -247,7 +232,8 @@ impl Cjk {
 }
 
 /// Lower-case file name -> path of every font file under the system font
-/// directories (scanned once).
+/// directories (scanned once), and of those within the program that are not
+/// there.
 pub(crate) fn font_index() -> &'static HashMap<String, PathBuf> {
     static I: OnceLock<HashMap<String, PathBuf>> = OnceLock::new();
     I.get_or_init(|| {
@@ -279,6 +265,9 @@ pub(crate) fn font_index() -> &'static HashMap<String, PathBuf> {
         }
         for r in roots {
             walk(&r, 0, &mut map);
+        }
+        for (name, path) in crate::font::builtin::files() {
+            map.entry(name.to_lowercase()).or_insert(path);
         }
         map
     })

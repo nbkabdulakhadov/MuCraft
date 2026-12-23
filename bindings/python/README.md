@@ -56,7 +56,7 @@ All are `mucraft.Error`: `PasswordError`, `FileDataError` (too damaged), `Unsupp
 
 ## Fonts
 
-Text of documents that bring no fonts is drawn with those of the system. Small containers have none: install some there, such as `fonts-liberation` (Debian, Ubuntu) or `font-liberation` (Alpine).
+Text of documents that bring no fonts is drawn with those of the system. Where there are none, as in small containers, the library has Liberation (with the widths of Arial, Times New Roman and Courier New) and DejaVu Sans itself; for Chinese, Japanese and Korean install one, such as `fonts-noto-cjk`.
 
 ## Building
 

@@ -30,7 +30,7 @@ MuCraft aims to be a permissively licensed alternative to MuPDF, with comparable
 - Simple fonts: encodings, Differences, symbolic TrueType cmap rules and `/Widths`.
 - Composite fonts (Type 0): embedded and predefined CMaps (Adobe's, which are part of the program), CIDToGIDMap, W/W2/DW, vertical writing. Fonts that are named but not in the file are read by the glyph numbers of the real ones.
 - ToUnicode, and the Adobe Glyph List for name-to-Unicode mapping.
-- Non-embedded fonts fall back to system substitutes (URW base35, Liberation, DejaVu), with glyphs stretched to match the PDF widths. Non-embedded CJK CID fonts get a system CJK font for their collection (Adobe-Japan1/GB1/CNS1/Korea1: Noto CJK faces, Droid Sans Fallback, WenQuanYi, IPA, Un, Windows and macOS fonts; serif or sans by name and flags; `$MUCRAFT_CJK_FONT` overrides), reached through the collection's CID-to-Unicode table, with vertical forms for vertical writing; text without a ToUnicode map is extracted through the same tables.
+- Non-embedded fonts fall back to system substitutes (URW base35, Liberation, DejaVu), or to those that are part of the program (Liberation, DejaVu Sans) where there are none, with glyphs stretched to match the PDF widths. Non-embedded CJK CID fonts get a system CJK font for their collection (Adobe-Japan1/GB1/CNS1/Korea1: Noto CJK faces, Droid Sans Fallback, WenQuanYi, IPA, Un, Windows and macOS fonts; serif or sans by name and flags; `$MUCRAFT_CJK_FONT` overrides), reached through the collection's CID-to-Unicode table, with vertical forms for vertical writing; text without a ToUnicode map is extracted through the same tables.
 
 ## Rendering
 

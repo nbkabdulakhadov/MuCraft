@@ -415,7 +415,7 @@ mod tests {
                     match y % 50 {
                         0..=9 => 255,
                         10..=19 => (i % (w * ch as u32) / 7) as u8,
-                        20..=29 => (y * 3) as u8 + (x >> 30) as u8,
+                        20..=29 => ((y * 3) as u8).wrapping_add((x >> 30) as u8),
                         _ => (i / 5 + y) as u8 ^ (x >> 29) as u8,
                     }
                 })

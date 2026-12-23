@@ -28,7 +28,7 @@ docker run --rm -p 3000:3000 -e API_TIMEOUT=2m mucraft                        # 
 docker run --rm -v "$PWD:/work" -u "$(id -u)" mucraft convert -o a.pdf a.docx # any other command
 ```
 
-Its fonts are Liberation, Carlito, Caladea and DejaVu, which have the widths of Arial, Times New Roman, Courier New, Calibri and Cambria, for Latin, Greek and Cyrillic. More packages of Debian can be named: `docker build --build-arg FONTS="fonts-noto-cjk fonts-noto-core" -t mucraft .`; or mount a folder with fonts at `/usr/share/fonts/more`.
+Its fonts are Liberation, Carlito and Caladea, which have the widths of Arial, Times New Roman, Courier New, Calibri and Cambria, for Latin, Greek and Cyrillic; DejaVu for signs; Droid Sans Fallback for Chinese and Japanese, and Nanum Gothic for Korean. More packages of Debian can be named: `docker build --build-arg FONTS="fonts-noto-cjk fonts-noto-core" -t mucraft .`; or mount a folder with fonts at `/usr/share/fonts/more`.
 
 ## Routes
 

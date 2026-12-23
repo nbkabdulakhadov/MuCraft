@@ -277,16 +277,17 @@ impl Ps {
     /// Copies of a font that are only scaled share their glyphs.
     fn drawn_key(&mut self, d: &Dict) -> usize {
         let n = self.n;
+        let mix = |a: usize, b: Option<usize>| a.wrapping_mul(31).wrapping_add(b.unwrap_or(0));
         let mut place = 0;
         for k in [n.build_glyph, n.build_char] {
-            place = place * 31 + Ps::get(d, k).map_or(0, |o| o.place());
+            place = mix(place, Ps::get(d, k).map(|o| o.place()));
         }
         for k in ["CharProcs", "CharDefs", "BitMaps", "GlyphDictionary", "Glyphs", "CharData", "CharStrings"] {
-            place = place * 31 + self.value(d, k).map_or(0, |o| o.place());
+            place = mix(place, self.value(d, k).map(|o| o.place()));
         }
         // Without any of these only the font itself tells.
-        place = place * 31 + Ps::get(d, n.encoding).map_or(0, |o| o.place());
-        place * 31 + Ps::get(d, n.fid).map_or(0, |o| o.whole().unwrap_or(0) as usize)
+        place = mix(place, Ps::get(d, n.encoding).map(|o| o.place()));
+        mix(place, Ps::get(d, n.fid).and_then(|o| o.whole()).map(|n| n as usize))
     }
 
     fn same_size(&self, d: &Dict, f: &Font) -> bool {

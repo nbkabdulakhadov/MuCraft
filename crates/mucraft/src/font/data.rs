@@ -58,7 +58,11 @@ impl FontData {
     /// An installed font file. Where the system can, it is mapped, so that of
     /// a large file only what is used gets read. The file must not be cut
     /// short while it is used (font packages replace files, which is fine).
+    /// The paths of [`super::builtin`] work, too.
     pub fn open(path: &Path) -> io::Result<FontData> {
+        if let Some(d) = super::builtin::open(path) {
+            return Ok(d);
+        }
         #[cfg(all(unix, target_pointer_width = "64"))]
         if let Some(d) = map::file(&std::fs::File::open(path)?) {
             return Ok(d);

@@ -1,6 +1,7 @@
 //! Font programs (TrueType/OpenType, CFF, Type 1), encodings, CMaps, AFM.
 
 pub mod afm;
+pub mod builtin;
 pub mod cff;
 pub mod cmap;
 mod compose;

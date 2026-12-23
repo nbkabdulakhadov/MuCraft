@@ -68,4 +68,4 @@ All measurements, and how they were made: [docs/performance.md](docs/performance
 
 ## License
 
-MIT. See LICENSE and THIRD_PARTY.md. The Adobe Glyph List data is BSD-3-Clause; the JPEG XR decoder is a port of jxrlib (BSD-2-Clause).
+MIT. See LICENSE and THIRD_PARTY.md. The fonts that are part of the program, Liberation (SIL OFL 1.1) and DejaVu Sans, have their own licences; the Adobe Glyph List data is BSD-3-Clause; the JPEG XR decoder is a port of jxrlib (BSD-2-Clause).

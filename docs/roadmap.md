@@ -198,7 +198,7 @@ Ishni to'xtatadigan bosqich qavsda.
 1. ~~Binding dependency'lari~~ — hal qilindi: faqat C# va Python, tashqi crate'siz, viewer yo'q.
 2. ~~OCR modeli~~ — yopildi: OCR rejadan chiqdi.
 3. **Ruxsatli litsenziyadagi kod.** Topshiriq «faqat ochiq spetsifikatsiyalar» deydi. Hozir MIT/BSD/Apache manbalar ham THIRD_PARTY.md'da ko'rsatilib ishlatilgan. Shu tartib qoladimi?
-4. **Shriftlar (8).** Docker'ga qaysi to'plam kirsin: faqat lotin/kirill (Liberation, Carlito, Caladea, DejaVu) yoki CJK ham? CJK image'ni ancha kattalashtiradi. Hozircha faqat lotin/kirill; qolgani `--build-arg FONTS=…` bilan qo'shiladi.
+4. **Shriftlar (8).** Docker'ga qaysi to'plam kirsin: faqat lotin/kirill (Liberation, Carlito, Caladea, DejaVu) yoki CJK ham? Hal qilindi (2026-12-23): xitoy va yapon uchun Droid Sans Fallback, koreys uchun Nanum Gothic — hammasi 9 MB; kattaroq to'plam `--build-arg FONTS=…` bilan qo'shiladi.
 5. **Compress mezoni (2, 9).** iLovePDF bilan solishtirish uchun fayllarni ularning saytiga yuklash kerak. Faqat ochiq test fayllar ishlatiladimi va buni kim qiladi?
 6. ~~Servis qatlami~~ — yopildi: Summarizer va Translate rejadan chiqdi.
 7. **Akkauntlar (8).** NuGet va PyPI'da paket nomi va publish huquqi sizda bo'ladi. Hozircha nomlar `MuCraft` va `mucraft`; hech narsa chiqarilmagan.
