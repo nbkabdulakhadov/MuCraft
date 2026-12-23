@@ -383,6 +383,20 @@ mod tests {
         // As many lines as fit, and no page for nothing.
         let d = docx(&format!("{}{PAGE}", p("x").repeat(30)), &[]);
         assert!(d.pages.len() >= 2 && d.pages.len() <= 4, "{}", d.pages.len());
+        // The end of a paragraph stays before the break, or as in Word 2003
+        // is on the new page; the break alone takes no room there.
+        let br = "<w:p><w:r><w:br w:type='page'/></w:r></w:p>";
+        let full = (1..20).take_while(|n| docx(&format!("{}{PAGE}", p("x").repeat(*n)), &[]).pages.len() == 1).last().unwrap();
+        let old = [("settings.xml", "<w:settings><w:compat><w:splitPgBreakAndParaMark/></w:compat></w:settings>")];
+        for (parts, pages, down) in [(&[][..], 3, false), (&old[..], 2, true)] {
+            let d = docx(&format!("{}{br}{}{PAGE}", p("one"), p("two")), parts);
+            assert_eq!((d.pages.len(), find(&d, 1, "two").1 > y + 8.0), (2, down));
+            let cell = format!("<w:tbl><w:tr><w:tc>{br}{}</w:tc></w:tr></w:tbl>", p("in"));
+            let d = docx(&format!("{cell}{PAGE}"), parts);
+            assert!(find(&d, 0, "in").1 < y + 20.0);
+            let d = docx(&format!("{}{br}{}{PAGE}", p("x").repeat(full), p("two")), parts);
+            assert_eq!(d.pages.len(), pages);
+        }
     }
 
     #[test]

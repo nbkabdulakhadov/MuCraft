@@ -98,6 +98,7 @@ pub struct Parts {
     pub page: u16,
     pub facing: bool,
     pub add_spaces: bool,
+    pub split_breaks: bool,
     /// Sections: where each ends, and its formatting.
     pub sections: Vec<(u32, Vec<u8>)>,
     pub old: bool,
@@ -388,6 +389,8 @@ fn parts97(mut main: Vec<u8>, cfb: &Cfb, key: &str) -> Result<Parts> {
     p.facing = p.place(31).first().is_some_and(|b| b & 1 != 0);
     // Word 2000 and later may count only the larger of two spaces.
     p.add_spaces = p.place(31).get(512).is_none_or(|b| b & 4 != 0);
+    // Word 2007 and later say it; what is shorter is from before.
+    p.split_breaks = p.place(31).get(515).filter(|_| p.place(31).len() > 616).is_none_or(|b| b & 8 != 0);
     p.pieces = pieces(p.place(33));
     if p.pieces.is_empty() {
         // One piece from where the text starts.
@@ -831,7 +834,7 @@ impl Doc {
             return p.clone();
         }
         let s = self.d.styles.get(id as usize).cloned().unwrap_or(Style { base: 0xFFF, ..Style::default() });
-        let mut p = if s.base != 0xFFF && s.base != id && depth < 20 { self.para_style(s.base, depth + 1) } else { ParaInfo { p: Para { widow: false, ..Para::default() }, ..ParaInfo::default() } };
+        let mut p = if s.base != 0xFFF && s.base != id && depth < 20 { self.para_style(s.base, depth + 1) } else { ParaInfo { p: Para::default(), ..ParaInfo::default() } };
         self.apply_para(&mut p, &s.para);
         p.style = id;
         self.style_paras.insert(id, p.clone());
@@ -1259,6 +1262,7 @@ impl Doc {
         let end = self.d.counts[0];
         w.even_odd = self.d.facing;
         w.add_spaces = self.d.add_spaces;
+        w.split_breaks = self.d.split_breaks;
         let sections = std::mem::take(&mut self.d.sections);
         // Headers: six for separators, then six for each section; before
         // Word 97 only those that a section has.

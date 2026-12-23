@@ -16,7 +16,7 @@ So MuCraft is nearer to each of the two than they are to each other. No file cra
 - Lossless JPEG 2000 decodes bit-exactly against OpenJPEG.
 - JPEG output is within ±3 of libjpeg.
 
-Word writes into a document how many pages it has. Of 271 documents of Govdocs1 (Word 6 to 2003) where that number can be right, 183 (68 %) have just as many in MuCraft, and 229 (85 %) are within one page or 5 %. Liberation fonts stood in for Times New Roman and Arial. Of 162 presentations (.ppt, .pptx) that say how many slides they have, 160 have as many pages; in the other two hidden slides are left out.
+Word writes into a document how many pages it has. Of 271 documents of Govdocs1 (Word 6 to 2003) where that number can be right, 186 (69 %) have just as many in MuCraft, and 230 (85 %) are within one page or 5 %. Liberation fonts stood in for Times New Roman and Arial. Of 162 presentations (.ppt, .pptx) that say how many slides they have, 160 have as many pages; in the other two hidden slides are left out.
 
 ## Speed against MuPDF
 

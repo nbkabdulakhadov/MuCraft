@@ -207,6 +207,7 @@ pub fn build<'a>(doc: &Doc<'a>, e: El<'a>, width: f32, part: &DocPart<'_>, base:
         v
     };
     let mut whole = base.clone();
+    whole.cell = true;
     whole.back = None;
     let mut table_shade = None;
     for s in &chain {

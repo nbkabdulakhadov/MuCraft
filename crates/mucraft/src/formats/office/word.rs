@@ -342,6 +342,8 @@ pub struct Word {
     /// The spaces after a paragraph and before the next count both, not only
     /// the larger.
     pub add_spaces: bool,
+    /// The end of a paragraph after a page break is on the new page.
+    pub split_breaks: bool,
     /// The colour of the pages.
     pub back: Option<[u8; 3]>,
     /// Distance of the usual tab stops, when not half an inch.
@@ -368,6 +370,7 @@ impl Word {
             format: None,
             even_odd: false,
             add_spaces: true,
+            split_breaks: false,
             back: None,
             tab: 36.0,
             fonts: Vec::new(),
@@ -792,8 +795,9 @@ impl Word {
         let _ = write!(self.rels, "<Relationship Id=\"fonts\" Type=\"/fontTable\" Target=\"/word/fontTable.xml\"/>");
         let even = if self.even_odd { "<evenAndOddHeaders/>" } else { "" };
         let add = if self.add_spaces { "<doNotUseHTMLParagraphAutoSpacing/>" } else { "" };
+        let split = if self.split_breaks { "<splitPgBreakAndParaMark/>" } else { "" };
         let shown = if self.back.is_some() { "<displayBackgroundShape/>" } else { "" };
-        p.put("word/settings.xml", format!("<settings>{shown}{even}<defaultTabStop val=\"{}\"/><compat>{add}<compatSetting name=\"compatibilityMode\" val=\"15\"/></compat></settings>", tw(self.tab)).into_bytes());
+        p.put("word/settings.xml", format!("<settings>{shown}{even}<defaultTabStop val=\"{}\"/><compat>{add}{split}<compatSetting name=\"compatibilityMode\" val=\"15\"/></compat></settings>", tw(self.tab)).into_bytes());
         let rels = format!("<Relationships>{}</Relationships>", self.rels).into_bytes();
         for part in self.shared {
             p.put(&format!("word/_rels/{}.rels", part.trim_start_matches("word/")), rels.clone());

@@ -262,6 +262,7 @@ pub fn parts(main: Vec<u8>) -> Result<Parts> {
     };
     p.facing = at(31).first().is_some_and(|b| b & 1 != 0);
     p.add_spaces = true;
+    p.split_breaks = true;
     // Fast-saved files have their text in pieces.
     let clx = at(33);
     let mut pieces: Vec<Piece> = Vec::new();

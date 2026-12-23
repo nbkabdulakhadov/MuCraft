@@ -655,6 +655,9 @@ impl<'a> Filler<'a> {
         if p.page_break_before && !p.continued && self.pager.is_some() && !(self.empty && self.pager.as_ref().unwrap().col == 0) {
             self.next_page(true);
         }
+        if p.lines.is_empty() && p.then == Some(Break::Page) && self.pager.is_some() {
+            return self.next_page(true);
+        }
         // Borders of paragraphs alike in a row are drawn around all of them.
         let sides = (p.ls.left + p.ls.first.min(0.0), p.ls.right);
         let joined = self.prev.as_ref().is_some_and(|v| v.borders == p.borders && v.sides == sides && p.borders.iter().any(|b| b.is_some()));

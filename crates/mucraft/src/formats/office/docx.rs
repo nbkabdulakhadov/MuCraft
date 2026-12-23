@@ -30,6 +30,9 @@ pub(super) struct Doc<'a> {
     /// text.
     pub(super) modern: bool,
     add_spaces: bool,
+    /// A paragraph that ends right after a page break has its end on the new
+    /// page, as in Word 2003 and before.
+    split_breaks: bool,
     /// Labels of numbered paragraphs, and numbers of notes by their id.
     labels: HashMap<(usize, u32), String>,
     footnotes: HashMap<String, usize>,
@@ -72,6 +75,8 @@ pub(super) struct Base<'a> {
     pub(super) run: RunProps<'a>,
     /// Background of the cell, which decides what "automatic" colour is.
     pub(super) back: Option<[u8; 3]>,
+    /// In a table's cell, where a page break starts no page.
+    pub(super) cell: bool,
 }
 
 /// Opens a document that was made from another format.
@@ -119,6 +124,7 @@ fn lay_out(package: &Package, main: &str, asked: &Asked, refs: &HashMap<String, 
     }
     let set = settings.as_ref().map(|d| d.root());
     let compat = set.and_then(|s| s.child("compat")).and_then(|c| c.elements().find(|e| e.name() == "compatSetting" && e.attr("name") == Some("compatibilityMode"))).and_then(|e| e.num::<i32>("val"));
+    let as_before = |what: &str| set.and_then(|s| s.child("compat")).and_then(|c| c.child(what)).is_some_and(|e| e.attr("val").is_none_or(super::dom::is_on));
     let mut doc = Doc {
         package,
         fonts: &fonts,
@@ -128,7 +134,8 @@ fn lay_out(package: &Package, main: &str, asked: &Asked, refs: &HashMap<String, 
         lists: Lists::new(numbering.as_ref()),
         default_tab: set.and_then(|s| s.child("defaultTabStop")).and_then(|e| twips(e, "val")).filter(|t| *t > 1.0).unwrap_or(36.0),
         modern: compat.unwrap_or(12) >= 15,
-        add_spaces: set.and_then(|s| s.child("compat")).and_then(|c| c.child("doNotUseHTMLParagraphAutoSpacing")).is_some_and(|e| e.attr("val").is_none_or(super::dom::is_on)),
+        add_spaces: as_before("doNotUseHTMLParagraphAutoSpacing"),
+        split_breaks: as_before("splitPgBreakAndParaMark"),
         labels: HashMap::new(),
         footnotes: HashMap::new(),
         endnotes: HashMap::new(),
@@ -688,7 +695,7 @@ impl Runs {
 impl<'a> Doc<'a> {
     fn base(&self) -> Base<'a> {
         let (para, run) = self.styles.defaults(self.theme, &self.lists);
-        Base { para, run, back: None }
+        Base { para, run, back: None, cell: false }
     }
 
     pub(super) fn rules(&self) -> Rules<'static> {
@@ -947,9 +954,10 @@ impl<'a> Doc<'a> {
         let end_style = self.char_style(&end, back);
         let ls = LineStyle { align: p.align, left: p.left, right: p.right, first: p.first + shift, line: p.line, tabs: p.tabs.clone(), tab: self.default_tab, rtl: p.rtl, nowrap: false, gap_above: true };
         let Runs { pieces, anchors, notes, spots, mut done, .. } = runs;
-        // Nothing after a page break but the paragraph's end: that stays
-        // before the break.
-        let ends_here = !done.is_empty() && pieces.iter().all(|p| matches!(p, Piece::Mark(_)));
+        // Nothing after a page break but the paragraph's end: that mostly
+        // stays before the break.
+        let split = self.split_breaks && !base.cell;
+        let ends_here = !done.is_empty() && !(split && done.last().is_some_and(|d| matches!(d.3, Break::Page))) && pieces.iter().all(|p| matches!(p, Piece::Mark(_)));
         let last_break = if ends_here { done.last().map(|d| d.3) } else { None };
         if ends_here {
             let l = done.last_mut().unwrap();
@@ -972,7 +980,10 @@ impl<'a> Doc<'a> {
                 if i > 0 {
                     ls.first = 0.0;
                 }
-                let lines = shaped.lines(&ls, &mut |_, _| (0.0, width, 0.0));
+                // A page break alone takes no room where the paragraph's end
+                // is on the new page.
+                let alone = split && i + 1 < n && then == Break::Page && anchors.is_empty() && notes.is_empty() && pieces.iter().all(|p| matches!(p, Piece::Mark(_)));
+                let lines = if alone { Vec::new() } else { shaped.lines(&ls, &mut |_, _| (0.0, width, 0.0)) };
                 Block::Para(Box::new(Para {
                     style: style.clone(),
                     ls,

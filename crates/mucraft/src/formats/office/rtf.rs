@@ -1428,6 +1428,7 @@ impl<'a> Reader<'a> {
             "gutter" => self.both(|s| s.margin[3] += v * TW),
             "facingp" => self.word.even_odd = true,
             "htmautsp" => self.word.add_spaces = false,
+            "spltpgpar" => self.word.split_breaks = true,
             "pgwsxn" => self.section.width = v * TW,
             "pghsxn" => self.section.height = v * TW,
             "marglsxn" => self.section.margin[3] = v * TW,
