@@ -16,13 +16,13 @@ So MuCraft is nearer to each of the two than they are to each other. No file cra
 - Lossless JPEG 2000 decodes bit-exactly against OpenJPEG.
 - JPEG output is within ±3 of libjpeg.
 
-Word writes into a document how many pages it has. Of 271 documents of Govdocs1 (Word 6 to 2003) where that number can be right, 183 (68 %) have just as many in MuCraft, and 229 (85 %) are within one page or 5 %. Liberation fonts stood in for Times New Roman and Arial.
+Word writes into a document how many pages it has. Of 271 documents of Govdocs1 (Word 6 to 2003) where that number can be right, 183 (68 %) have just as many in MuCraft, and 229 (85 %) are within one page or 5 %. Liberation fonts stood in for Times New Roman and Arial. Of 162 presentations (.ppt, .pptx) that say how many slides they have, 160 have as many pages; in the other two hidden slides are left out.
 
 ## Speed against MuPDF
 
 `tools/bench.py` times both command-line tools in the same way: the whole process, from start to exit, with every page written to a real file (in memory, so the disk is not measured). Each number is the best of 7 or 9 runs, in milliseconds, on an Intel Core Ultra 7 265KF (20 cores). Lower is better.
 
-- **MuPDF**: `mutool draw` 1.29.0, which uses one thread unless told otherwise.
+- **MuPDF**: `mutool` 1.29.0, newer than its last release (1.28.7), which uses one thread unless told otherwise.
 - **MuCraft, 1 thread**: `mucraft draw -T 1`, the like-for-like comparison.
 - **MuCraft**: `mucraft draw` as it comes, on all cores.
 
@@ -32,20 +32,33 @@ PDF pages at 150 dpi:
 
 | document | pages | PPM: MuPDF | MuCraft, 1 thread | MuCraft | PNG: MuPDF | MuCraft, 1 thread | MuCraft |
 |---|---|---|---|---|---|---|---|
-| RELEASE-NOTES | 206 | 511 | 392 | 87 | 4492 | 1188 | 101 |
-| improvingDisassembly | 111 | 128 | 75 | 18 | 591 | 170 | 19 |
-| manual | 93 | 195 | 155 | 40 | 1913 | 466 | 46 |
-| rfbproto-3.8 | 43 | 112 | 91 | 23 | 849 | 191 | 28 |
-| introduction | 21 | 70 | 52 | 16 | 280 | 106 | 21 |
-| shared-mime-info-spec | 19 | 60 | 47 | 13 | 429 | 120 | 16 |
-| data | 4 | 27 | 18 | 9.8 | 93 | 27 | 9.7 |
-| test_document | 2 | 17 | 5.7 | 4.2 | 44 | 6.8 | 4.7 |
-| default-testpage | 1 | 41 | 22 | 22 | 57 | 26 | 23 |
-| form_english | 1 | 45 | 16 | 16 | 61 | 19 | 18 |
-| form_russian | 1 | 23 | 11 | 11 | 43 | 14 | 13 |
-| qoi-specification | 1 | 13 | 6.5 | 6.4 | 42 | 15 | 7.3 |
+| RELEASE-NOTES | 206 | 536 | 400 | 93 | 4720 | 999 | 115 |
+| improvingDisassembly | 111 | 123 | 67 | 17 | 594 | 218 | 23 |
+| manual | 93 | 200 | 159 | 44 | 1954 | 373 | 56 |
+| rfbproto-3.8 | 43 | 114 | 86 | 29 | 877 | 182 | 34 |
+| introduction | 21 | 69 | 49 | 15 | 284 | 121 | 28 |
+| shared-mime-info-spec | 19 | 62 | 44 | 14 | 445 | 106 | 23 |
+| data | 4 | 28 | 18 | 9.9 | 94 | 35 | 10.9 |
+| test_document | 2 | 18 | 6.2 | 4.9 | 46 | 11 | 6.8 |
+| default-testpage | 1 | 41 | 11 | 10.7 | 59 | 18 | 14 |
+| form_english | 1 | 44 | 16 | 16 | 63 | 20 | 19 |
+| form_russian | 1 | 23 | 11 | 11 | 43 | 15 | 13 |
+| qoi-specification | 1 | 14 | 5.9 | 6.1 | 43 | 18 | 8.0 |
 
-Text of the same documents (`-F txt`) comes out 1.1–2.8 times as fast as from MuPDF on one thread (RELEASE-NOTES 76 ms against 109, manual 15 against 28, data.pdf, the closest, 4.0 against 4.6) and up to 9 times on all cores.
+Text of the same documents (`-F txt`) comes out 1.1–7.1 times as fast as from MuPDF on one thread (RELEASE-NOTES 69 ms against 109, manual 16 against 28, data.pdf, the closest, 4.2 against 4.7) and up to 9 times on all cores.
+
+Merging files, and making them smaller without loss, on one core (`tools/bench.py -f merge,optimize`):
+
+| task | MuPDF | MuCraft, 1 core | MuCraft |
+|---|---|---|---|
+| merging the 12 documents above | 38 | 28 | 22 |
+| merging 25 files of the web | 41 | 26 | 23 |
+| merging 48 files of the web, 32 MB | 81 | 61 | 52 |
+| merging 34 papers of US authorities | 360 | 51 | 41 |
+| merging 48 papers of US authorities, 31 MB | 158 | 151 | 116 |
+| optimizing the 12 documents, all together | 122 | 60 | 37 |
+
+Optimizing (`mucraft clean -O` against `mutool clean -gggg -Z -z -f -i`) is 1.3 to 2.4 times as fast for each of the documents, and 11 of the 12 results are smaller than MuPDF's or as small. MuCraft also keeps the tags of a merged document and its form fields, layers and attached files, which makes the last set the closest.
 
 Scanned A4 pages in PDF, generated for the test, at 150 dpi to PPM:
 
@@ -63,15 +76,15 @@ Image files of 3000×2000 pixels to PPM:
 
 | image | MuPDF | MuCraft, 1 thread | MuCraft |
 |---|---|---|---|
-| JPEG 4:2:0 | 74 | 39 | 25 |
-| JPEG 4:4:4 | 92 | 48 | 37 |
-| JPEG progressive | 104 | 63 | 57 |
-| JPEG greyscale | 45 | 32 | 20 |
-| PNG | 169 | 70 | 70 |
-| TIFF, LZW | 146 | 68 | 17 |
-| TIFF, Deflate | 118 | 50 | 14 |
-| JPEG 2000, 9/7 | 185 | 118 | 24 |
-| JPEG 2000, 5/3 lossless | 967 | 713 | 78 |
+| JPEG 4:2:0 | 75 | 42 | 25 |
+| JPEG 4:4:4 | 87 | 48 | 37 |
+| JPEG progressive | 101 | 64 | 55 |
+| JPEG greyscale | 47 | 31 | 20 |
+| PNG | 170 | 73 | 70 |
+| TIFF, LZW | 143 | 65 | 18 |
+| TIFF, Deflate | 118 | 51 | 15 |
+| JPEG 2000, 9/7 | 186 | 118 | 25 |
+| JPEG 2000, 5/3 lossless | 1007 | 728 | 77 |
 
 Office documents cannot be compared page by page: `mutool` pours their text onto A5 pages and leaves out pictures, charts, shapes and the borders of tables, while MuCraft lays them out on the document's own pages, as Word, PowerPoint and Excel print them, and so draws more, on larger pages. The table gives the size of the PPM output beside the times (150 dpi), and what a megabyte of it takes:
 
