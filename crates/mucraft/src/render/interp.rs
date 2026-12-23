@@ -1,18 +1,19 @@
 //! Content stream interpreter (ISO 32000-1 §8–9, Annex A operators).
 
 use super::colorspace::ColorSpace;
+use super::draw::{DrawDevice, CELL_SAMPLES};
 use super::device::{Device, GlyphPos, Ink, Paint, PaintState, TextRun};
 use super::font::PdfFont;
 use super::function::Function;
 use super::image::Image;
 use super::shading::Shading;
-use crate::geom::{Matrix, Rect};
+use crate::geom::{IRect, Matrix, Rect};
 use crate::pdf::document::Document;
 use crate::pdf::lexer::{Lexer, Token};
 use crate::pdf::object::{Dict, Name, ObjRef, Object, Stream};
 use crate::pdf::parser::parse_dict_body;
 use crate::raster::path::Path;
-use crate::raster::pixmap::BlendMode;
+use crate::raster::pixmap::{BlendMode, Pixmap};
 use crate::raster::stroke::{LineCap, LineJoin, StrokeState};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -624,8 +625,13 @@ impl<'a> Interp<'a> {
         if area.is_empty() {
             return;
         }
-        let r = inv.transform_rect(&area);
         let (xs, ys) = (xs.abs(), ys.abs());
+        let color = if stroke { self.gs.stroke_rgb } else { self.gs.fill_rgb };
+        let uncolored = paint_type == 2;
+        if self.small_cells(&bbox, xs, ys, &pctm, area, uncolored.then_some(color.unwrap_or([0, 0, 0])), stroke, &content, res.as_ref()) {
+            return;
+        }
+        let r = inv.transform_rect(&area);
         let i0 = ((r.x0 - bbox.x1) / xs).floor() as i64;
         let i1 = ((r.x1 - bbox.x0) / xs).ceil() as i64;
         let j0 = ((r.y0 - bbox.y1) / ys).floor() as i64;
@@ -634,8 +640,6 @@ impl<'a> Interp<'a> {
         if count <= 0 || count > 40_000 {
             return;
         }
-        let uncolored = paint_type == 2;
-        let color = if stroke { self.gs.stroke_rgb } else { self.gs.fill_rgb };
         // The cells are one group, painted with the opacity and the blend mode
         // of the object the pattern paints.
         let alpha = if stroke { self.gs.stroke_alpha } else { self.gs.fill_alpha };
@@ -660,15 +664,7 @@ impl<'a> Interp<'a> {
                 self.gs.fill_pat = None;
                 self.gs.stroke_pat = None;
                 let prev_forced = self.forced_color;
-                if uncolored {
-                    let c = color.unwrap_or([0, 0, 0]);
-                    self.gs.fill_rgb = Some(c);
-                    self.gs.stroke_rgb = Some(c);
-                    self.forced_color = true;
-                } else {
-                    self.set_cs(false, Arc::new(ColorSpace::Gray));
-                    self.set_cs(true, Arc::new(ColorSpace::Gray));
-                }
+                self.cell_color(uncolored.then_some(color.unwrap_or([0, 0, 0])));
                 let mut clip = Path::new();
                 clip.rect(bbox.x0, bbox.y0, bbox.width(), bbox.height());
                 self.dev.clip_path(&clip, false, &m);
@@ -684,6 +680,47 @@ impl<'a> Interp<'a> {
             self.dev.end_group();
         }
         self.restore();
+    }
+
+    /// The colour a pattern cell starts with: the one it is painted in, or
+    /// black when it has colours of its own.
+    fn cell_color(&mut self, color: Option<[u8; 3]>) {
+        if color.is_some() {
+            self.gs.fill_rgb = color;
+            self.gs.stroke_rgb = color;
+            self.forced_color = true;
+        } else {
+            self.set_cs(false, Arc::new(ColorSpace::Gray));
+            self.set_cs(true, Arc::new(ColorSpace::Gray));
+        }
+    }
+
+    /// Paints a pattern of cells of a few pixels, each touching the next, from
+    /// one picture of a cell: drawn one by one, their edges, that cover parts
+    /// of pixels, would let what is below show through. Returns whether it is
+    /// such a pattern.
+    #[allow(clippy::too_many_arguments)]
+    fn small_cells(&mut self, bbox: &Rect, xs: f32, ys: f32, pctm: &Matrix, area: Rect, color: Option<[u8; 3]>, stroke: bool, content: &[u8], res: Option<&Arc<Dict>>) -> bool {
+        const SMALL: f32 = 8.0;
+        let touch = |size: f32, step: f32| (size - step).abs() <= step * 1e-3;
+        let (w, h) = (xs * pctm.a.hypot(pctm.b), ys * pctm.c.hypot(pctm.d));
+        let level = pctm.b.abs().max(pctm.c.abs()) < 1e-6 || pctm.a.abs().max(pctm.d.abs()) < 1e-6;
+        if !self.dev.paints_cells() || !level || !touch(bbox.width(), xs) || !touch(bbox.height(), ys) || !(w <= SMALL && h <= SMALL) {
+            return false;
+        }
+        let (pw, ph) = ((w * CELL_SAMPLES).ceil().max(8.0), (h * CELL_SAMPLES).ceil().max(8.0));
+        let to_cell = Matrix::translate(-bbox.x0, -bbox.y0).concat(&Matrix::scale(pw / xs, ph / ys));
+        let Some(from_cell) = to_cell.invert() else { return false };
+        let mut dev = DrawDevice::new(Pixmap::new(IRect::new(0, 0, pw as i32, ph as i32), 4, true), Some(&self.doc.inner.resources));
+        let mut cell = Interp::new(self.doc, &mut dev, to_cell, self.oc.clone());
+        cell.depth = self.depth + 1;
+        cell.forms.clone_from(&self.forms);
+        cell.cell_color(color);
+        cell.run(content, res);
+        let pix = dev.finish();
+        let alpha = if stroke { self.gs.stroke_alpha } else { self.gs.fill_alpha };
+        self.dev.fill_cells(&pix, &from_cell.concat(pctm), area, alpha, self.gs.blend);
+        true
     }
 
     // ------------------------------------------------------------------

@@ -245,6 +245,27 @@ mod tests {
     }
 
     #[test]
+    fn small_pattern_cells_have_no_seams() {
+        let cell = |body: &str| {
+            format!("<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Matrix [0.96 0 0 -0.96 3.3 98.2] /Resources << >> /Length {} >>\nstream\n{body}\nendstream", body.len())
+        };
+        let res = "<< /Pattern << /P 5 0 R >> /ExtGState << /H << /ca 0.5 >> >> >>";
+        let o = RenderOptions { overprint: Some(false), ..Default::default() };
+        // A cell all of one colour gives that colour everywhere.
+        let d = pdf(res, "/Pattern cs /P scn 10 10 80 80 re f", &[cell("0 0 1 rg 0 0 1 1 re f")]);
+        assert!((12..88).all(|i| px(&d, o, i, 50) == [0, 0, 255] && px(&d, o, 50, i) == [0, 0, 255]));
+        assert_eq!(px(&d, o, 5, 50), [255; 3]);
+        let d = pdf(res, "/H gs /Pattern cs /P scn 10 10 80 80 re f", &[cell("0 0 1 rg 0 0 1 1 re f")]);
+        assert!((12..88).all(|i| (126..=128).contains(&px(&d, o, i, 50)[0])));
+        // Half of it: about half everywhere.
+        let d = pdf(res, "/Pattern cs /P scn 10 10 80 80 re f", &[cell("0 g 0 0 0.5 1 re f")]);
+        assert!((12..88).all(|i| (100..=156).contains(&px(&d, o, i, 50)[0])));
+        // Turned by 90 degrees, its halves are above each other.
+        let turned = RenderOptions { rotate: 90, ..o };
+        assert!((12..88).all(|i| (100..=156).contains(&px(&d, turned, 50, i)[0])));
+    }
+
+    #[test]
     fn overprint_simulation() {
         let res = "<< /ExtGState << /OP << /OP true /op true /OPM 1 >> >> /ColorSpace << /S [/Separation /Spot /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0 1 0] /N 1 >>] >> >>";
         let content = "1 0 0 0 k 0 0 100 100 re f /OP gs 0 1 0 0 k 0 0 50 100 re f 0 0 0 0 k 50 0 25 100 re f /S cs 1 scn 75 0 25 100 re f";
@@ -264,6 +285,10 @@ mod tests {
         assert!(near(px(&d, on, 90, 50), conv([1.0, 0.0, 1.0, 0.0])));
         // The page uses overprint, so it is simulated by default.
         assert_eq!(px(&d, auto, 25, 50), px(&d, on, 25, 50));
+        // Where nothing is below, a spot colour is the one that its alternate says.
+        let res = "<< /ExtGState << /OP << /OP true /op true /OPM 1 >> >> /ColorSpace << /S [/Separation /Spot /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [0.13 0.5 0.53] /N 1 >>] >> >>";
+        let d = pdf(res, "/OP gs /S cs 1 scn 0 0 100 100 re f", &[]);
+        assert!(near(px(&d, on, 50, 50), [33, 128, 135]));
     }
 
     #[test]

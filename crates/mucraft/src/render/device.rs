@@ -8,7 +8,7 @@ use super::shading::Shading;
 use crate::geom::{Matrix, Rect};
 use crate::pdf::object::ObjRef;
 use crate::raster::path::Path;
-use crate::raster::pixmap::BlendMode;
+use crate::raster::pixmap::{BlendMode, Pixmap};
 use crate::raster::stroke::StrokeState;
 use std::sync::Arc;
 
@@ -144,6 +144,14 @@ pub trait Device {
     fn fill_image_mask(&mut self, img: &Image, ctm: &Matrix, ps: &PaintState);
     fn clip_image_mask(&mut self, img: &Image, ctm: &Matrix);
     fn fill_shade(&mut self, shade: &Shading, ctm: &Matrix, alpha: f32, blend: BlendMode);
+    /// Covers `area` (device space) with copies of `cell`, each touching the
+    /// next; `m` maps its pixels to device space, with sides that stay level
+    /// and upright.
+    fn fill_cells(&mut self, _cell: &Pixmap, _m: &Matrix, _area: Rect, _alpha: f32, _blend: BlendMode) {}
+    /// Whether [`fill_cells`](Self::fill_cells) does anything.
+    fn paints_cells(&self) -> bool {
+        false
+    }
 
     /// Removes the most recent clip (any kind, including soft masks).
     fn pop_clip(&mut self);

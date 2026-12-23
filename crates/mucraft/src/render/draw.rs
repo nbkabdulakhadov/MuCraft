@@ -71,8 +71,10 @@ fn rgb_to_ink(rgb: [u8; 3]) -> [u8; 4] {
 }
 
 /// Paints an overprinting element: the inks change as `ink` says and the
-/// pixel's colour changes by the difference in how the inks look.
-fn overprint_span(layer: &mut Layer, y: i32, x: i32, cov: &[u8], mask: Option<&[u8]>, a8: u8, ink: &Ink, conv: &CmykConv) {
+/// pixel's colour changes by the difference in how the inks look. Where no
+/// ink is yet, the element has its own colour `rgb`.
+#[allow(clippy::too_many_arguments)]
+fn overprint_span(layer: &mut Layer, y: i32, x: i32, cov: &[u8], mask: Option<&[u8]>, rgb: [u8; 3], a8: u8, ink: &Ink, conv: &CmykConv) {
     let n = layer.pix.n;
     let alpha = layer.pix.alpha;
     let Some(ip) = layer.ink.as_mut() else { return };
@@ -89,7 +91,8 @@ fn overprint_span(layer: &mut Layer, y: i32, x: i32, cov: &[u8], mask: Option<&[
         if new == old && !(alpha && prow[i * n + 3] == 0) {
             continue;
         }
-        let (d_old, d_new) = (conv(old), conv(new));
+        let d_old = conv(old);
+        let d_new = if old == [0; 4] { std::array::from_fn(|c| (mul255(rgb[c] as u32, a) + mul255(d_old[c] as u32, 255 - a)).min(255) as u8) } else { conv(new) };
         let p = &mut prow[i * n..i * n + n];
         if alpha && n == 4 {
             let ao = p[3] as u32;
@@ -116,7 +119,7 @@ fn overprint_span(layer: &mut Layer, y: i32, x: i32, cov: &[u8], mask: Option<&[
 fn span_solid(layer: &mut Layer, y: i32, x: i32, cov: &[u8], mask: Option<&[u8]>, rgb: [u8; 3], a8: u8, blend: BlendMode, cx: &Cx) {
     let op = match (cx.conv, &cx.ink) {
         (Some(conv), Some(ink)) if layer.ink.is_some() && ink.overprints() => {
-            overprint_span(layer, y, x, cov, mask, a8, ink, conv);
+            overprint_span(layer, y, x, cov, mask, rgb, a8, ink, conv);
             true
         }
         _ => {
@@ -229,6 +232,9 @@ pub struct DrawDevice<'a> {
     /// The inks of the element being painted.
     cur_ink: Option<Ink>,
 }
+
+/// The samples of a pixel in each direction where it is covered with cells.
+pub const CELL_SAMPLES: f32 = 8.0;
 
 impl<'a> DrawDevice<'a> {
     pub fn new(pix: Pixmap, caches: Option<&'a DocCaches>) -> Self {
@@ -1022,6 +1028,54 @@ impl Device for DrawDevice<'_> {
         if ko {
             self.ko_end();
         }
+    }
+
+    fn fill_cells(&mut self, cell: &Pixmap, m: &Matrix, area: Rect, alpha: f32, blend: BlendMode) {
+        let area = self.scissor().intersect(&area.round_out());
+        let Some(inv) = m.invert() else { return };
+        if area.is_empty() || cell.w <= 0 || cell.h <= 0 {
+            return;
+        }
+        const N: usize = CELL_SAMPLES as usize;
+        // Where the samples of each column and each row are in the cell, as
+        // offsets that add up: one gives the pixel, the other the line.
+        let at = |from: i32, count: i32, k: f32, o: f32, size: i32, unit: i32| -> Vec<usize> {
+            let place = |i: usize| ((k * (from as f32 + (i as f32 + 0.5) / N as f32) + o).floor() as i32).rem_euclid(size) * unit * 4;
+            (0..count as usize * N).map(|i| place(i) as usize).collect()
+        };
+        let (cols, rows) = if inv.b.abs() < inv.a.abs() {
+            (at(area.x0, area.width(), inv.a, inv.e, cell.w, 1), at(area.y0, area.height(), inv.d, inv.f, cell.h, cell.w))
+        } else {
+            (at(area.x0, area.width(), inv.b, inv.f, cell.h, cell.w), at(area.y0, area.height(), inv.c, inv.e, cell.w, 1))
+        };
+        self.cur_ink = None;
+        let ko = self.ko_begin(area.to_rect());
+        let mut row = vec![0u8; area.width() as usize * 4];
+        for (y, lines) in (area.y0..).zip(rows.chunks_exact(N)) {
+            for (o, cols) in row.chunks_exact_mut(4).zip(cols.chunks_exact(N)) {
+                let mut sum = [0u32; 4];
+                for l in lines {
+                    for c in cols {
+                        for (s, v) in sum.iter_mut().zip(&cell.data[l + c..l + c + 4]) {
+                            *s += *v as u32;
+                        }
+                    }
+                }
+                let n = (N * N) as u32;
+                for (o, s) in o.iter_mut().zip(sum) {
+                    *o = ((s + n / 2) / n) as u8;
+                }
+            }
+            self.paint_rows_rgba(y, area.x0, &row, alpha, blend);
+        }
+        if ko {
+            self.ko_end();
+        }
+    }
+
+    fn paints_cells(&self) -> bool {
+        // Cells have no inks of their own.
+        self.sim.is_none()
     }
 
     fn pop_clip(&mut self) {

@@ -145,18 +145,17 @@ impl Rasterizer {
             self.vline(0.0, y0, y1, dir);
             return;
         }
-        // Split at x = 0.
+        // Split at x = 0; what is left may still go past the other side.
         if (x0 < 0.0) != (x1 < 0.0) {
             let ty = y0 + (0.0 - x0) / dxdy;
             let ty = ty.clamp(y0, y1);
             if x0 < 0.0 {
                 self.vline(0.0, y0, ty, dir);
-                self.seg(0.0, ty, x1, y1, dir);
+                (x0, y0) = (0.0, ty);
             } else {
-                self.seg(x0, y0, 0.0, ty, dir);
                 self.vline(0.0, ty, y1, dir);
+                (x1, y1) = (0.0, ty);
             }
-            return;
         }
         // Split at x = w (drop the part right of it; but it still matters as
         // a vertical edge at w for nothing to its left, so we can ignore it).
@@ -398,6 +397,23 @@ mod tests {
         r.add_polygon(&[(5.0, 5.0), (15.0, 5.0), (15.0, 15.0), (5.0, 15.0)]);
         let a = total(&mut r, FillRule::EvenOdd);
         assert!((a - 300.0).abs() < 1.0, "{a}");
+    }
+
+    #[test]
+    fn lines_past_both_sides() {
+        // A thin band from far left to far right keeps its slope and its width.
+        for (y0, y1) in [(0.0, 100.0), (100.0, 0.0)] {
+            let mut r = Rasterizer::new();
+            r.reset(IRect { x0: 0, y0: 0, x1: 20, y1: 100 });
+            r.add_polygon(&[(-40.0, y0), (60.0, y1), (60.0, y1 + 1.0), (-40.0, y0 + 1.0)]);
+            let mut rows = 0;
+            r.render(FillRule::NonZero, &mut |y, x, c| {
+                let middle = if y1 > y0 { y - 40 } else { 60 - y };
+                assert!((x - middle).abs() <= 2 && c.len() <= 3, "row {y}: from {x}, {} wide", c.len());
+                rows += 1;
+            });
+            assert!((20..=22).contains(&rows), "{rows}");
+        }
     }
 
     #[test]
