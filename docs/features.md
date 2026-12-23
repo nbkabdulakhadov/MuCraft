@@ -19,7 +19,7 @@ MuCraft aims to be a permissively licensed alternative to MuPDF, with comparable
 - JPEG XR (HD Photo) decoder, ported from Microsoft's jxrlib: spatial and frequency order, tiles (soft and hard), all subband modes and trimmed flexbits, both operator sets, overlap 0–2, 4:2:0/4:2:2/4:4:4, gray, CMYK and N-channel, interleaved and planar alpha, premultiplied formats, windowing and orientation. Every pixel format decodes to 8 bits as jxrlib's converters do: 16-bit, fixed point, half and float (linear scRGB to sRGB), RGBE, 555/565/101010 and black-and-white. The output was checked byte for byte against jxrlib's decoder across its encoder's options and pixel formats.
 - JBIG2 decoder: generic regions (arithmetic templates 0–3 with TPGDON, and MMR), refinement, symbol dictionaries and text regions (arithmetic and Huffman, including refinement/aggregate symbols), patterns and halftones, custom tables.
 - CCITT G3/G4 fax decoder.
-- PNG encoder, plus a deflate encoder.
+- Encoders for PNG, JPEG (baseline and progressive) and WebP (lossy and lossless), plus a deflate encoder.
 
 ## Fonts
 

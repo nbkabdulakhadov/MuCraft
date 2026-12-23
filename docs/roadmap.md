@@ -213,4 +213,4 @@ Ishni to'xtatadigan bosqich qavsda.
 
 ## 6. Keyingi qadam
 
-Boshlash buyrug'i berilgach: 0-bosqich, keyin 1 va 2. 4-bo'limdagi savollar 0–1-bosqichlarni to'xtatmaydi.
+2026-12-23 holatiga 0–7-bosqichlar tugadi. Navbatda 8-bosqich: C ABI, C# va Python kutubxonasi, release. Undan oldin 4-bo'limdagi 4- va 7-savollarga javob kerak.

@@ -9,9 +9,9 @@ It is a clean-room alternative to MuPDF: written from the public specifications,
 ## What it does
 
 - **Opens** PDF, Word, Excel and PowerPoint (new and old formats), OpenDocument and OpenOffice.org 1 files, Apple Keynote, Pages and Numbers, Hangul (HWP and HWPX), WordPerfect, Lotus Word Pro, ClarisWorks, MacWrite, Windows Write, Text602 and Pocket Word documents, Pocket Excel workbooks, Visio, CorelDRAW and AutoCAD DXF drawings, Publisher, PostScript and EPS, CGM, RTF, CSV, EPUB, Kindle (MOBI, AZW3) and Palm books, FB2, HTML with its JavaScript, Markdown, plain text, MathML, XPS, SVG, comic books and images
-- **Draws** pages as images and **extracts** their text
+- **Draws** pages as images (PNG, JPEG, WebP, SVG) and **extracts** their text, also as Markdown, HTML or JSON
 - **Converts** any of these to PDF, with the text still searchable
-- **Edits** PDF: clean, merge, linearize, fill forms, redact, run JavaScript
+- **Edits** PDF: merge, split, reorder, rotate, crop, stamp, annotate, redact, fill forms, encrypt and decrypt, make smaller, change metadata, bookmarks and attached files, one by one or several in turn
 - **Serves** all this over HTTP with the routes of Gotenberg: `mucraft serve`, see [docs/server.md](docs/server.md)
 - **Signs** PDF and verifies signatures, with time stamps and revocation checks
 
@@ -28,7 +28,7 @@ mucraft convert -o out.pdf letter.docx       # any document to PDF
 mucraft merge -o all.pdf a.pdf b.pdf 2-5
 ```
 
-All commands: [docs/cli.md](docs/cli.md)
+All commands: [docs/cli.md](docs/cli.md). What is new: [CHANGELOG.md](CHANGELOG.md)
 
 ```rust
 let doc = mucraft::Document::open("file.pdf")?;

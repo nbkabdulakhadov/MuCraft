@@ -12,9 +12,10 @@ decoder (below). It embeds these data files:
 | `crates/mucraft/src/render/cmyk.bin` | A table of what CMYK colours look like, made by `tools/mkcmyk.py` | The measurements of ANSI/CGATS TR 001-1995, "Color Characterization Data for Type 1 Printing" (SWOP), published by [CGATS/APTech](https://printtechnologies.org/standards/characterization-data-sets) |
 | `crates/mucraft/src/formats/office/widths.bin` | Advance widths (numbers only, no outlines) of Carlito and Caladea, which have those of Calibri and Cambria | SIL OFL 1.1, Copyright 2013 The Carlito Project Authors; Apache-2.0, Copyright 2012 The Caladea Project Authors |
 
-No fonts, ICC profiles or CMap resources are bundled. Substitute fonts for
-non-embedded PDF fonts (e.g. URW base35, Liberation, DejaVu) and predefined
-CJK CMaps are loaded at runtime from the system's font directories when present.
+No fonts or ICC profiles are bundled. Substitute fonts for non-embedded PDF
+fonts (e.g. URW base35, Liberation, DejaVu) are loaded at runtime from the
+system's font directories when present. The predefined CJK CMaps are part of
+the program (see "Adobe CMap resources").
 
 MuPDF (AGPL-3.0) is **not** part of MuCraft. MuCraft is a clean-room
 implementation written from the public specifications; the `mutool` binary
