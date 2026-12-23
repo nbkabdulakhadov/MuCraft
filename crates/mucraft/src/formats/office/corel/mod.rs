@@ -11,7 +11,7 @@ use super::fonts::{Face, Fonts};
 use super::package::Package;
 use super::word::{emu, hex};
 use crate::error::{Error, Result};
-use crate::formats::zip::Zip;
+use crate::formats::{zip::Zip, AnyDocument};
 use crate::render::colorspace::cmyk8_to_rgb8;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -191,7 +191,10 @@ enum Fill {
     None,
     Solid([u8; 3]),
     Fountain(Fountain),
-    /// A picture laid like tiles of a size, or as large as the shape.
+    /// A colour that fades along a line or around a point: between two
+    /// places, with how much it hides at them.
+    Fade { color: [u8; 3], line: bool, from: (Pt, f64), to: (Pt, f64) },
+    /// A picture laid like tiles of a scale, or as large as the shape.
     Picture(String, Option<(f64, f64)>),
 }
 
@@ -206,6 +209,8 @@ struct Fountain {
     /// The share that has the first and the last colour alone.
     edge: f64,
     stops: Vec<(f64, [u8; 3])>,
+    /// How much its first and its last colour hide.
+    hides: (f64, f64),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -300,6 +305,47 @@ fn bitmap(d: &[u8]) -> Option<Vec<u8>> {
     Some(crate::codec::png::encode_png(p.w as u32, p.h as u32, n as u8, &px, 1))
 }
 
+/// A tile of dots in two colours, from a bitmap for Windows without its file
+/// header, with its size.
+fn two_colors(d: &[u8], fore: [u8; 3], back: [u8; 3]) -> Option<(Vec<u8>, (f64, f64))> {
+    let (w, h) = (u32_at(d, 4) as usize, u32_at(d, 8) as usize);
+    if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) || u16_at(d, 14) != 1 {
+        return None;
+    }
+    // Its rows are at its end, the lowest first.
+    let row = w.div_ceil(32) * 4;
+    let bits = d.get(d.len().checked_sub(row * h)?..)?;
+    let px: Vec<u8> = (0..w * h).flat_map(|i| if bits[(h - 1 - i / w) * row + i % w / 8] >> (7 - i % w % 8) & 1 == 0 { fore } else { back }).collect();
+    Some((crate::codec::png::encode_png(w as u32, h as u32, 3, &px, 6), (w as f64, h as f64)))
+}
+
+/// A drawing in the exchange format as a picture of the part in a box (left,
+/// top, right, bottom), with its size.
+fn drawn(d: &[u8], [l, t, r, b]: [f64; 4]) -> Option<(Vec<u8>, (f64, f64))> {
+    let (package, corner) = cmx::read_at(d)?;
+    let page = AnyDocument::Other(Box::new(super::slides::open(package, "ppt/presentation.xml", "CMX", &Default::default()).ok()?));
+    let (w, h) = ((r - l).abs() * UNIT, (t - b).abs() * UNIT);
+    if !(0.5..5000.0).contains(&w) || !(0.5..5000.0).contains(&h) {
+        return None;
+    }
+    // Small ones in more dots, as they may be seen large.
+    let zoom = (400.0 / w.max(h)).clamp(0.5, 8.0);
+    let seen = page.render(0, &crate::RenderOptions { zoom: zoom as f32, alpha: true, ..Default::default() }).ok()?;
+    let all = (seen.w, seen.h, seen.to_rgba());
+    let (x, y) = ((l.min(r) - corner.0) * UNIT * zoom, (corner.1 - t.max(b)) * UNIT * zoom);
+    let (w, h) = ((w * zoom).round().max(1.0) as i32, (h * zoom).round().max(1.0) as i32);
+    let (x, y) = (x.round() as i32, y.round() as i32);
+    let mut px = vec![0; (w * h * 4) as usize];
+    for (i, o) in px.chunks_exact_mut(4).enumerate() {
+        let (sx, sy) = (x + i as i32 % w, y + i as i32 / w);
+        if (0..all.0).contains(&sx) && (0..all.1).contains(&sy) {
+            let at = ((sy * all.0 + sx) * 4) as usize;
+            o.copy_from_slice(&all.2[at..at + 4]);
+        }
+    }
+    Some((crate::codec::png::encode_png(w as u32, h as u32, 4, &px, 6), (w as f64, h as f64)))
+}
+
 /// Puts shapes on pages.
 struct Canvas {
     deck: Deck,
@@ -347,7 +393,14 @@ impl Canvas {
                 Seg::Close => Seg::Close,
             })
             .collect();
-        shape(&mut self.out, &segs, fill, pen, self.alpha);
+        match fill {
+            // Its places are those of objects, too.
+            Fill::Fade { color, line, from, to } => {
+                let fill = Fill::Fade { color: *color, line: *line, from: (self.pt(from.0), from.1), to: (self.pt(to.0), to.1) };
+                shape(&mut self.out, &segs, &fill, pen, self.alpha);
+            }
+            _ => shape(&mut self.out, &segs, fill, pen, self.alpha),
+        }
         // The tips of its lines.
         let Some(pen) = pen.filter(|p| p.tips.iter().any(|t| !t.is_empty())) else { return };
         for line in segs.split(|s| *s == Seg::Close).filter(|_| !segs.contains(&Seg::Close)) {
@@ -538,6 +591,33 @@ fn shape(out: &mut String, segs: &[Seg], fill: &Fill, pen: Option<&Pen>, alpha: 
             let _ = write!(out, "<solidFill>{}</solidFill>", shade(*c, alpha));
         }
         Fill::Fountain(f) => fountain(out, f, alpha),
+        Fill::Fade { color, line, from, to } => {
+            let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+            let (dx, dy) = (to.0 .0 - from.0 .0, to.0 .1 - from.0 .1);
+            let far = dx.hypot(dy).max(1e-6);
+            // Where the two are on the way through the whole box.
+            let (stops, way) = if *line {
+                let (ux, uy) = (dx / far, dy / far);
+                let long = ((w * ux).abs() + (h * uy).abs()).max(1e-6);
+                let at = |p: Pt| 0.5 + ((p.0 - mid.0) * ux + (p.1 - mid.1) * uy) / long;
+                ([(at(from.0), from.1), (at(to.0), to.1)], format!("<lin ang=\"{}\"/>", (uy.atan2(ux).to_degrees().rem_euclid(360.0) * 60_000.0) as i64))
+            } else {
+                let share = |v: f64, from: f64, long: f64| (((v - from) / long.max(1e-6)).clamp(0.0, 1.0) * 100_000.0) as i64;
+                let (x, y) = (share(from.0 .0, a.0, w), share(from.0 .1, a.1, h));
+                let reach = w.max(h) / 2.0;
+                ([(0.0, from.1), (far / reach.max(1e-6), to.1)], format!("<path path=\"circle\"><fillToRect l=\"{x}\" t=\"{y}\" r=\"{}\" b=\"{}\"/></path>", 100_000 - x, 100_000 - y))
+            };
+            let [(t0, a0), (t1, a1)] = stops;
+            let mix = |t: f64| if t <= t0 { a0 } else if t >= t1 { a1 } else { a0 + (a1 - a0) * (t - t0) / (t1 - t0) };
+            out.push_str("<gradFill><gsLst>");
+            let mut places: Vec<f64> = [0.0, t0, t1, 1.0].into_iter().filter(|t| (0.0..=1.0).contains(t)).collect();
+            places.sort_by(f64::total_cmp);
+            places.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+            for t in places {
+                let _ = write!(out, "<gs pos=\"{}\">{}</gs>", (t * 100_000.0) as i64, shade(*color, alpha * mix(t)));
+            }
+            let _ = write!(out, "</gsLst>{way}</gradFill>");
+        }
         Fill::Picture(id, tile) => {
             let _ = write!(out, "<blipFill><blip r:embed=\"{id}\"/>");
             if let Some((x, y)) = tile {
@@ -572,17 +652,17 @@ fn shade(c: [u8; 3], alpha: f64) -> String {
 fn fountain(out: &mut String, f: &Fountain, alpha: f64) {
     out.push_str("<gradFill><gsLst>");
     let edge = f.edge.clamp(0.0, 0.49);
-    let mut stop = |at: f64, c: [u8; 3]| {
-        let _ = write!(out, "<gs pos=\"{}\">{}</gs>", (at.clamp(0.0, 1.0) * 100_000.0) as i64, shade(c, alpha));
+    let mut stop = |at: f64, c: [u8; 3], place: f64| {
+        let _ = write!(out, "<gs pos=\"{}\">{}</gs>", (at.clamp(0.0, 1.0) * 100_000.0) as i64, shade(c, alpha * (f.hides.0 + (f.hides.1 - f.hides.0) * place)));
     };
     if f.linear {
         for &(at, c) in &f.stops {
-            stop(edge + at * (1.0 - 2.0 * edge), c);
+            stop(edge + at * (1.0 - 2.0 * edge), c, at);
         }
     } else {
         // From the last colour in the middle to the first one outside.
         for &(at, c) in f.stops.iter().rev() {
-            stop((1.0 - at) * (1.0 - edge), c);
+            stop((1.0 - at) * (1.0 - edge), c, at);
         }
     }
     if f.linear {

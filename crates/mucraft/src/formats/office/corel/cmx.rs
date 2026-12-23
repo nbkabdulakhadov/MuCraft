@@ -5,7 +5,7 @@
 
 use super::super::deck::Run;
 use super::super::package::Package;
-use super::{bitmap, color, ellipse, num, path_of, real, rectangle, u16_at, u32_at, Canvas, Fill, Fountain, Map, Pen, Seg, UNIT};
+use super::{bitmap, color, ellipse, num, path_of, real, rectangle, u16_at, u32_at, Canvas, Fill, Fountain, Map, Pen, Pt, Seg, UNIT};
 use crate::util::codepage::decode;
 
 /// Instructions beyond this many are left out.
@@ -45,6 +45,12 @@ fn chunks(d: &[u8], from: usize) -> Vec<(&[u8], &[u8])> {
     let mut v = Vec::new();
     let mut p = from;
     while let (Some(name), true) = (d.get(p..p.saturating_add(4)), v.len() < 100_000) {
+        // Instructions may be between the chunks of drawings within others.
+        if !name.iter().all(|c| c.is_ascii_graphic() || *c == b' ') {
+            let Some(next) = d[p..].windows(4).take(256).position(|w| w == b"LIST" || w.iter().all(|c| c.is_ascii_lowercase())) else { break };
+            p += next;
+            continue;
+        }
         let n = u32_at(d, p + 4) as usize;
         let Some(body) = d.get(p + 8..(p + 8).saturating_add(n).min(d.len())) else { break };
         v.push((name, body));
@@ -288,7 +294,7 @@ impl Reader<'_> {
                 match stops.as_slice() {
                     [] => Fill::None,
                     [one] => Fill::Solid(one.1),
-                    _ => Fill::Fountain(Fountain { linear: index == 0, angle: num(one, 6) / 1e6, middle: (0.5 + num(one, 10) / 100.0, 0.5 - num(one, 14) / 100.0), edge: u16_at(one, 4) as f64 / 100.0, stops }),
+                    _ => Fill::Fountain(Fountain { linear: index == 0, angle: num(one, 6) / 1e6, middle: (0.5 + num(one, 10) / 100.0, 0.5 - num(one, 14) / 100.0), edge: u16_at(one, 4) as f64 / 100.0, stops, hides: (1.0, 1.0) }),
                 }
             }
             // Patterns of two colours by the mean of them.
@@ -476,6 +482,11 @@ impl Reader<'_> {
 }
 
 pub fn read(d: &[u8]) -> Option<Package> {
+    read_at(d).map(|r| r.0)
+}
+
+/// The same, and where the upper left corner of the last page is.
+pub fn read_at(d: &[u8]) -> Option<(Package, Pt)> {
     let all = chunks(d, 12);
     let cont = all.iter().find(|c| c.0 == b"cont")?.1;
     // How many bytes numbers have, as a digit, and what one of them is of
@@ -491,7 +502,8 @@ pub fn read(d: &[u8]) -> Option<Package> {
             r.page(b.as_ptr() as usize - d.as_ptr() as usize);
         }
     }
-    r.canvas.finish()
+    let corner = r.canvas.corner;
+    r.canvas.finish().map(|p| (p, corner))
 }
 
 #[cfg(test)]
