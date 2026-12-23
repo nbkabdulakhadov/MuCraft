@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn word_lists_headers_and_notes() {
         let numbering = "<w:numbering><w:abstractNum w:abstractNumId='1'><w:lvl w:ilvl='0'><w:start w:val='3'/><w:numFmt w:val='decimal'/><w:lvlText w:val='%1.'/><w:pPr><w:ind w:left='400' w:hanging='400'/></w:pPr></w:lvl></w:abstractNum><w:num w:numId='1'><w:abstractNumId w:val='1'/></w:num></w:numbering>";
-        let header = "<w:hdr><w:p><w:r><w:fldChar w:fldCharType='begin'/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType='separate'/></w:r><w:r><w:t>9</w:t></w:r><w:r><w:fldChar w:fldCharType='end'/></w:r><w:r><w:t xml:space='preserve'> of </w:t></w:r><w:fldSimple w:instr='NUMPAGES'><w:r><w:t>9</w:t></w:r></w:fldSimple></w:p></w:hdr>";
+        let header = "<w:hdr><w:p><w:r><w:fldChar w:fldCharType='begin'/></w:r><w:r><w:instrText> page </w:instrText></w:r><w:r><w:fldChar w:fldCharType='separate'/></w:r><w:r><w:t>9</w:t></w:r><w:r><w:fldChar w:fldCharType='end'/></w:r><w:r><w:t xml:space='preserve'> of </w:t></w:r><w:fldSimple w:instr='NumPages'><w:r><w:t>9</w:t></w:r></w:fldSimple></w:p></w:hdr>";
         let notes = "<w:footnotes><w:footnote w:id='7'><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t>the note</w:t></w:r></w:p></w:footnote></w:footnotes>";
         let item = |t: &str| format!("<w:p><w:pPr><w:numPr><w:ilvl w:val='0'/><w:numId w:val='1'/></w:numPr></w:pPr><w:r><w:t>{t}</w:t></w:r></w:p>");
         let sect = PAGE.replacen("<w:sectPr>", "<w:sectPr><w:headerReference w:type='default' r:id='r1'/>", 1);

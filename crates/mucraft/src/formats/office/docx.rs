@@ -473,7 +473,7 @@ impl HeaderParts {
                         let Some(dom) = doc.package.xml(part) else { continue };
                         let mut text = String::new();
                         fields(dom.root(), &mut text);
-                        let counts = text.contains("PAGE");
+                        let counts = text.to_ascii_uppercase().contains("PAGE");
                         h.stories.push(Story { dom, rels: doc.package.rels(part), id: 1000 + h.stories.len(), counts, made: Mutex::default() });
                         known.insert(part.clone(), h.stories.len() - 1);
                         h.stories.len() - 1
