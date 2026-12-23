@@ -83,8 +83,7 @@ impl fmt::Debug for Bytes {
 // ---------------------------------------------------------------------------
 // Names
 
-/// Common names, sorted (byte order) for binary search. Interned names
-/// never allocate.
+/// Common names. Interned names never allocate.
 static COMMON_NAMES: &[&[u8]] = &[
     b"A", b"AA", b"AESV2", b"AESV3", b"AIS", b"AP", b"AS", b"ASCII85Decode", b"ASCIIHexDecode", b"Action",
     b"Alternate", b"Annot", b"Annots", b"AntiAlias", b"Array", b"Ascent", b"AvgWidth", b"B", b"BBox", b"BC",
@@ -120,14 +119,31 @@ static COMMON_NAMES: &[&[u8]] = &[
     b"YStep", b"op", b"ca",
 ];
 
-fn common_names_sorted() -> &'static [&'static [u8]] {
+const SLOTS: usize = 2048;
+
+/// Where a name stands in [`common_names`], or the next free place after it.
+fn slot(b: &[u8]) -> usize {
+    let n = b.len();
+    if n == 0 {
+        return 0;
+    }
+    (b[0] as usize * 37 ^ b[n / 2] as usize * 293 ^ b[n - 1] as usize * 1009 ^ n * 61) % SLOTS
+}
+
+/// The names by their [`slot`].
+fn common_names() -> &'static [&'static [u8]; SLOTS] {
     use std::sync::OnceLock;
-    static SORTED: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
-    SORTED.get_or_init(|| {
-        let mut v: Vec<&'static [u8]> = COMMON_NAMES.to_vec();
-        v.sort_unstable();
-        v.dedup();
-        v
+    static TABLE: OnceLock<Box<[&'static [u8]; SLOTS]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = Box::new([&b""[..]; SLOTS]);
+        for name in COMMON_NAMES {
+            let mut i = slot(name);
+            while !t[i].is_empty() && t[i] != *name {
+                i = (i + 1) % SLOTS;
+            }
+            t[i] = name;
+        }
+        t
     })
 }
 
@@ -140,11 +156,15 @@ pub enum Name {
 
 impl Name {
     pub fn new(bytes: &[u8]) -> Name {
-        let table = common_names_sorted();
-        match table.binary_search(&bytes) {
-            Ok(i) => Name::Static(table[i]),
-            Err(_) => Name::Owned(Arc::from(bytes)),
+        let table = common_names();
+        let mut i = slot(bytes);
+        while !table[i].is_empty() {
+            if table[i] == bytes {
+                return Name::Static(table[i]);
+            }
+            i = (i + 1) % SLOTS;
         }
+        Name::Owned(Arc::from(bytes))
     }
 
     #[inline]
