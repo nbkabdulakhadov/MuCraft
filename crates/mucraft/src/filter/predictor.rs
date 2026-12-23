@@ -27,9 +27,84 @@ pub fn apply_predictor(
     Err(FilterError(format!("unknown predictor {predictor}")))
 }
 
+/// Undoes a predictor row by row, for data that comes in pieces.
+pub struct Rows {
+    /// Bytes of a row as they come, and as they are without the predictor.
+    stride: usize,
+    row_len: usize,
+    colors: usize,
+    bpc: usize,
+    /// The row above, with the filters of PNG.
+    prev: Option<Vec<u8>>,
+    /// The start of a row whose end has not come yet.
+    part: Vec<u8>,
+}
+
+impl Rows {
+    /// None where there is nothing to undo.
+    pub fn new(predictor: i32, colors: usize, bits_per_component: usize, columns: usize) -> Option<Rows> {
+        let png = predictor >= 10;
+        if !png && predictor != 2 {
+            return None;
+        }
+        let (colors, bpc) = (colors.clamp(1, 32), bits_per_component.clamp(1, 16));
+        let row_len = (colors * bpc * columns.clamp(1, 1 << 24)).div_ceil(8);
+        Some(Rows { stride: row_len + png as usize, row_len, colors, bpc, prev: png.then(|| vec![0; row_len]), part: Vec::new() })
+    }
+
+    /// Appends the rows that `data` completes to `out`.
+    pub fn push(&mut self, mut data: &[u8], out: &mut Vec<u8>) {
+        if !self.part.is_empty() {
+            let (now, rest) = data.split_at((self.stride - self.part.len()).min(data.len()));
+            self.part.extend_from_slice(now);
+            data = rest;
+            if self.part.len() < self.stride {
+                return;
+            }
+            let part = std::mem::take(&mut self.part);
+            self.row(&part, out);
+        }
+        let mut rows = data.chunks_exact(self.stride);
+        for row in rows.by_ref() {
+            self.row(row, out);
+        }
+        self.part.extend_from_slice(rows.remainder());
+    }
+
+    /// Appends the row that has no end.
+    pub fn end(&mut self, out: &mut Vec<u8>) {
+        let part = std::mem::take(&mut self.part);
+        if !part.is_empty() {
+            self.row(&part, out);
+        }
+    }
+
+    fn row(&mut self, src: &[u8], out: &mut Vec<u8>) {
+        let at = out.len();
+        match &mut self.prev {
+            Some(prev) => {
+                out.extend_from_slice(&src[1..]);
+                out.resize(at + self.row_len, 0);
+                let cur = &mut out[at..];
+                unfilter_row(src[0], cur, prev, (self.colors * self.bpc).div_ceil(8));
+                prev.copy_from_slice(cur);
+            }
+            None => {
+                out.extend_from_slice(src);
+                tiff_rows(&mut out[at..], self.colors, self.bpc, self.row_len);
+            }
+        }
+    }
+}
+
 fn tiff(data: &[u8], colors: usize, bpc: usize, row_len: usize) -> Vec<u8> {
     let mut out = data.to_vec();
-    for row in out.chunks_mut(row_len) {
+    tiff_rows(&mut out, colors, bpc, row_len);
+    out
+}
+
+fn tiff_rows(data: &mut [u8], colors: usize, bpc: usize, row_len: usize) {
+    for row in data.chunks_mut(row_len) {
         match bpc {
             8 => {
                 for i in colors..row.len() {
@@ -66,7 +141,6 @@ fn tiff(data: &[u8], colors: usize, bpc: usize, row_len: usize) -> Vec<u8> {
             _ => {}
         }
     }
-    out
 }
 
 /// Undoes the PNG filters of rows of `row_len` bytes, each after its filter
@@ -192,6 +266,29 @@ mod tests {
         let data = [1, 1, 1, 1, 2, 0, 1, 2];
         let out = apply_predictor(&data, 12, 1, 8, 3).unwrap();
         assert_eq!(out, vec![1, 2, 3, 1, 3, 5]);
+    }
+
+    #[test]
+    fn rows_that_come_in_pieces() {
+        let mut x = 5u32;
+        for (predictor, colors, bpc, columns) in [(2, 3, 8, 31), (2, 1, 4, 9), (2, 4, 16, 5), (12, 3, 8, 31), (15, 1, 2, 13), (10, 1, 16, 1)] {
+            let stride = (colors * bpc * columns as usize).div_ceil(8) + (predictor >= 10) as usize;
+            let data: Vec<u8> = (0..stride * 9 - 1)
+                .map(|i| {
+                    x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    if predictor >= 10 && i % stride == 0 { (i / stride % 5) as u8 } else { (x >> 16) as u8 }
+                })
+                .collect();
+            let want = apply_predictor(&data, predictor, colors, bpc, columns).unwrap();
+            for piece in [1, 2, 7, stride, stride + 1, 1000] {
+                let mut rows = Rows::new(predictor, colors, bpc, columns).unwrap();
+                let mut out = Vec::new();
+                data.chunks(piece).for_each(|d| rows.push(d, &mut out));
+                rows.end(&mut out);
+                assert_eq!(out, want, "predictor {predictor}, pieces of {piece}");
+            }
+        }
+        assert!(Rows::new(1, 3, 8, 10).is_none());
     }
 
     #[test]

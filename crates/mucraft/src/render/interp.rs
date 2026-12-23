@@ -1192,13 +1192,14 @@ impl<'a> Interp<'a> {
         let ih = self.doc.dict_get_int(&s.dict, b"Height").unwrap_or(0) as f32;
         let reduced = want.0 * 10.0 <= iw && want.1 * 10.0 <= ih;
         let bilevel = self.doc.dict_get(&s.dict, b"ImageMask").as_bool() == Some(true) || self.doc.dict_get_int(&s.dict, b"BitsPerComponent") == Some(1);
-        let want_arg = if reduced || bilevel { want } else { (0.0, 0.0) };
+        let large = super::image::large_shrink(iw as usize, ih as usize, want);
+        let want_arg = if reduced || bilevel || large != (1, 1) { want } else { (0.0, 0.0) };
         // What the decoded image depends on besides the object.
         let scale = if bilevel {
             let (fx, fy) = super::image::bilevel_shrink(iw as usize, ih as usize, want);
             (fx << 16 | fy << 1) as u32
         } else {
-            reduced as u32
+            (large.0 << 16 | large.1 << 1) as u32 | reduced as u32
         };
         let caches = &self.doc.inner.resources;
         let img = match id {

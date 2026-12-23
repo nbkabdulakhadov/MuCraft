@@ -70,15 +70,22 @@ fn pbool(p: &Option<Dict>, k: &[u8], def: bool) -> bool {
     p.as_ref().and_then(|d| d.get_bool(k)).unwrap_or(def)
 }
 
+/// The predictor, colours, bits to a colour and columns.
+fn predictor(p: &Option<Dict>) -> (i32, usize, usize, usize) {
+    (
+        pint(p, b"Predictor", 1) as i32,
+        pint(p, b"Colors", 1).clamp(1, 32) as usize,
+        pint(p, b"BitsPerComponent", 8).clamp(1, 16) as usize,
+        pint(p, b"Columns", 1).clamp(1, 1 << 24) as usize,
+    )
+}
+
 fn predict(data: Vec<u8>, p: &Option<Dict>) -> Vec<u8> {
-    let pred = pint(p, b"Predictor", 1);
+    let (pred, colors, bpc, cols) = predictor(p);
     if pred <= 1 {
         return data;
     }
-    let colors = pint(p, b"Colors", 1).clamp(1, 32) as usize;
-    let bpc = pint(p, b"BitsPerComponent", 8).clamp(1, 16) as usize;
-    let cols = pint(p, b"Columns", 1).clamp(1, 1 << 24) as usize;
-    match filter::apply_predictor(&data, pred as i32, colors, bpc, cols) {
+    match filter::apply_predictor(&data, pred, colors, bpc, cols) {
         Ok(v) => v,
         Err(_) => data,
     }
@@ -178,6 +185,67 @@ pub fn decode(doc: &Document, s: &Stream, stop_at_image: bool) -> Result<(Vec<u8
         };
     }
     Ok((data, None))
+}
+
+/// Decodes the stream's data and gives it to `take` in pieces of `piece`
+/// bytes, of which the last may be shorter, without holding all of it where
+/// it is Flate; it ends where `take` says false. Gives false, and nothing to
+/// `take`, for data of an image codec.
+pub fn decode_pieces(doc: &Document, s: &Stream, piece: usize, take: &mut dyn FnMut(Vec<u8>) -> bool) -> Result<bool> {
+    let mut filters = filter_list(&s.dict, &|o| doc.resolve(o));
+    if filters.last().is_some_and(|f| is_image_filter(&f.0)) {
+        return Ok(false);
+    }
+    let flate = filters.pop_if(|f| canonical(&f.0) == b"FlateDecode");
+    let mut data = doc.stream_raw_decrypted(s);
+    for (name, params) in &filters {
+        data = apply_one(name, params, data, &|_| None)?;
+    }
+    let mut out = Vec::new();
+    let mut give = |out: &mut Vec<u8>| {
+        while out.len() >= piece {
+            let mut rest = Vec::with_capacity(piece + (1 << 20));
+            rest.extend_from_slice(&out[piece..]);
+            out.truncate(piece);
+            if !take(std::mem::replace(out, rest)) {
+                return false;
+            }
+        }
+        true
+    };
+    match flate {
+        Some((_, params)) => {
+            let (pred, colors, bpc, cols) = predictor(&params);
+            let mut rows = filter::predictor::Rows::new(pred, colors, bpc, cols);
+            let mut going = true;
+            filter::inflate::zlib_pieces(&data, &mut |d| {
+                match &mut rows {
+                    Some(r) => r.push(d, &mut out),
+                    None => out.extend_from_slice(d),
+                }
+                going = give(&mut out);
+                going
+            });
+            if !going {
+                return Ok(true);
+            }
+            if let Some(r) = &mut rows {
+                r.end(&mut out);
+            }
+        }
+        None => {
+            for d in data.chunks(piece) {
+                out.extend_from_slice(d);
+                if !give(&mut out) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    if give(&mut out) && !out.is_empty() {
+        take(out);
+    }
+    Ok(true)
 }
 
 /// Decodes a stream whose filter parameters are all direct and which is not

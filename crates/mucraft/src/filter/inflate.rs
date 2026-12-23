@@ -307,6 +307,12 @@ fn grow(out: &mut Vec<u8>, min_len: usize, most: usize) -> Result<(), FilterErro
     Ok(())
 }
 
+/// How far back a match may reach.
+const WINDOW: usize = 1 << 15;
+
+/// Takes pieces of the decoded data in order; false ends the decoding.
+type Taker<'a> = &'a mut dyn FnMut(&[u8]) -> bool;
+
 struct Inflater<'a> {
     data: &'a [u8],
     pos: usize,
@@ -319,9 +325,32 @@ struct Inflater<'a> {
     op: usize,
     /// The most bytes that may come out.
     most: usize,
+    /// Takes what is decoded each time `out` is full, but for the bytes that
+    /// it already has, `out[..taken]`; then only a window stays in `out`.
+    taker: Option<Taker<'a>>,
+    taken: usize,
 }
 
 impl<'a> Inflater<'a> {
+    /// Room for `more` bytes in `out` after the `op` that are there; how many
+    /// are there then.
+    #[cold]
+    fn room(&mut self, out: &mut Vec<u8>, op: usize, more: usize) -> Result<usize, FilterError> {
+        let mut op = op;
+        if let Some(take) = &mut self.taker {
+            if !take(&out[self.taken..op]) {
+                return Err(err("stopped"));
+            }
+            self.taken = op.min(WINDOW);
+            out.copy_within(op - self.taken..op, 0);
+            op = self.taken;
+        }
+        if op + more > out.len() {
+            grow(out, op + more, self.most)?;
+        }
+        Ok(op)
+    }
+
     fn refill_slow(&mut self) {
         while self.bc <= 48 {
             match self.data.get(self.pos) {
@@ -393,7 +422,10 @@ impl<'a> Inflater<'a> {
         let p = p + 4;
         let n = (len as usize).min(d.len() - p);
         if self.op + n > self.out.len() {
-            grow(&mut self.out, self.op + n + FAST_OUT_MARGIN, self.most)?;
+            let mut out = std::mem::take(&mut self.out);
+            let op = self.room(&mut out, self.op, n + FAST_OUT_MARGIN);
+            self.out = out;
+            self.op = op?;
         }
         self.out[self.op..self.op + n].copy_from_slice(&d[p..p + n]);
         self.op += n;
@@ -505,8 +537,9 @@ impl<'a> Inflater<'a> {
             // ------------------------------- fast path -------------------------------
             if pos + FAST_IN_MARGIN <= data.len() {
                 if op + FAST_OUT_MARGIN > out.len() {
-                    if let Err(e) = grow(&mut out, op + FAST_OUT_MARGIN, self.most) {
-                        break Err(e);
+                    match self.room(&mut out, op, FAST_OUT_MARGIN) {
+                        Ok(n) => op = n,
+                        Err(e) => break Err(e),
                     }
                 }
                 let in_end = data.len() - FAST_IN_MARGIN;
@@ -603,8 +636,9 @@ impl<'a> Inflater<'a> {
             consume!(used);
             if e & F_LIT != 0 {
                 if op >= out.len() {
-                    if let Err(e) = grow(&mut out, op + FAST_OUT_MARGIN, self.most) {
-                        break Err(e);
+                    match self.room(&mut out, op, FAST_OUT_MARGIN) {
+                        Ok(n) => op = n,
+                        Err(e) => break Err(e),
                     }
                 }
                 out[op] = (e >> 16) as u8;
@@ -653,8 +687,9 @@ impl<'a> Inflater<'a> {
                 break Err(err("invalid distance too far back"));
             }
             if op + length + FAST_OUT_MARGIN > out.len() {
-                if let Err(e) = grow(&mut out, op + length + FAST_OUT_MARGIN, self.most) {
-                    break Err(e);
+                match self.room(&mut out, op, length + FAST_OUT_MARGIN) {
+                    Ok(n) => op = n,
+                    Err(e) => break Err(e),
                 }
             }
             copy_match(&mut out, op, dist, length);
@@ -725,6 +760,8 @@ fn inflate(data: &[u8], size_hint: usize, most: usize) -> (Vec<u8>, Option<Filte
         out: vec![0u8; initial_capacity(data.len(), size_hint).min(most)],
         op: 0,
         most,
+        taker: None,
+        taken: 0,
     };
     let res = st.run();
     let mut out = st.out;
@@ -733,6 +770,26 @@ fn inflate(data: &[u8], size_hint: usize, most: usize) -> (Vec<u8>, Option<Filte
         out.shrink_to_fit();
     }
     (out, res.err())
+}
+
+/// Zlib or raw DEFLATE data given to `take` in pieces of about a megabyte
+/// at most, without holding all of it; decoding ends where `take` says
+/// false or the data is corrupt.
+pub fn zlib_pieces(input: &[u8], take: &mut dyn FnMut(&[u8]) -> bool) {
+    let data = &input[zlib_header_len(input).unwrap_or(0).min(input.len())..];
+    let mut going = true;
+    let mut taker = |d: &[u8]| {
+        going = take(d);
+        going
+    };
+    let out = vec![0u8; 1 << 20];
+    let mut st = Inflater { data, pos: 0, bb: 0, bc: 0, out, op: 0, most: usize::MAX, taker: Some(&mut taker), taken: 0 };
+    // What was decoded before an error counts.
+    let _ = st.run();
+    let (out, from, to) = (st.out, st.taken, st.op);
+    if going && from < to {
+        take(&out[from..to]);
+    }
 }
 
 /// Length of a plausible zlib header at the start of `d` (2, or 6 with a preset dictionary id).
@@ -771,7 +828,7 @@ pub fn zlib_decode(input: &[u8], size_hint: usize) -> (Vec<u8>, Option<FilterErr
 pub fn zlib_decode_used(input: &[u8]) -> (Vec<u8>, usize, bool) {
     let skip = zlib_header_len(input).unwrap_or(0).min(input.len());
     let d = &input[skip..];
-    let mut st = Inflater { data: d, pos: 0, bb: 0, bc: 0, out: vec![0u8; initial_capacity(d.len(), 0)], op: 0, most: usize::MAX };
+    let mut st = Inflater { data: d, pos: 0, bb: 0, bc: 0, out: vec![0u8; initial_capacity(d.len(), 0)], op: 0, most: usize::MAX, taker: None, taken: 0 };
     let res = st.run();
     let mut out = st.out;
     out.truncate(st.op);
@@ -792,6 +849,41 @@ mod tests {
         *seed ^= *seed >> 7;
         *seed ^= *seed << 17;
         *seed
+    }
+
+    #[test]
+    fn data_in_pieces() {
+        let mut seed = 77;
+        // Words, noise that is stored as it is, and matches far back.
+        let noise: Vec<u8> = (0..200_000).map(|_| rng(&mut seed) as u8).collect();
+        let mut data = Vec::new();
+        while data.len() < 3 << 20 {
+            let from = rng(&mut seed) as usize % (noise.len() - 40_000);
+            data.extend_from_slice(&noise[from..from + 32_000]);
+            data.extend_from_within(data.len() - 32_000..);
+            data.extend(std::iter::repeat_n(rng(&mut seed) as u8, 5000));
+        }
+        let packed = crate::filter::deflate::zlib_encode(&data, 6);
+        let mut out = Vec::new();
+        zlib_pieces(&packed, &mut |d| {
+            assert!(d.len() <= 1 << 20);
+            out.extend_from_slice(d);
+            true
+        });
+        assert!(out == data);
+        // As much as there is of a file that was cut.
+        out.clear();
+        zlib_pieces(&packed[..packed.len() / 2], &mut |d| {
+            out.extend_from_slice(d);
+            true
+        });
+        assert!(out == zlib_decode(&packed[..packed.len() / 2], 0).0);
+        let mut calls = 0;
+        zlib_pieces(&packed, &mut |_| {
+            calls += 1;
+            false
+        });
+        assert_eq!(calls, 1);
     }
 
     #[test]
