@@ -439,10 +439,8 @@ fn cmd_clean(argv: &[String]) {
     };
     let a = parse_args(&argv.iter().filter(|x| !matches!(x.as_str(), "-d" | "-z" | "-O" | "-L" | "-s")).cloned().collect::<Vec<_>>());
     let Some(out) = a.pages.clone() else { usage() };
-    let rest: Vec<&String> = argv.iter().filter(|x| !x.starts_with('-')).collect();
-    let pages_spec = rest.get(2).map(|s| s.as_str());
     let doc = open(&a);
-    let pages = pages_spec.map(|p| parse_pages(Some(p), doc.page_count()));
+    let pages = a.more.get(1).map(|p| parse_pages(Some(p), doc.page_count()));
     let has = |o: &str| argv.iter().any(|x| x == o);
     if has("-s") || has("-O") && !has("-d") && !has("-L") {
         let effort = if has("-s") { mucraft::pdf::shrink::Effort::Best } else { mucraft::pdf::shrink::Effort::Quick };
@@ -576,10 +574,9 @@ fn cmd_merge(argv: &[String]) {
 fn cmd_overlay(argv: &[String]) {
     let a = parse_args(&argv.iter().filter(|x| !matches!(x.as_str(), "-d" | "-z" | "-u")).cloned().collect::<Vec<_>>());
     let (Some(out), Some(stamp)) = (a.out.clone(), a.pages.clone()) else { usage() };
-    let rest: Vec<&String> = argv.iter().filter(|x| !x.starts_with('-') && **x != out).collect();
     let doc = open(&a);
     let over = open(&parse_args(&[stamp]));
-    let pages = rest.get(2).map(|p| parse_pages(Some(p), doc.page_count()));
+    let pages = a.more.get(1).map(|p| parse_pages(Some(p), doc.page_count()));
     write_parts(&out, mucraft::pdf::overlay::overlay(&doc, &over, pages.as_deref(), argv.iter().any(|x| x == "-u"), write_opts(argv)));
 }
 
