@@ -1451,7 +1451,7 @@ pub fn operators() -> Vec<(&'static str, Action)> {
         }),
         ("begin", |s| {
             let d = s.pop_dict()?;
-            if s.dicts.len() > 10_000 {
+            if s.dicts.len() > 500 {
                 return Err(Stop::Error("dictstackoverflow"));
             }
             s.dicts.push(d);

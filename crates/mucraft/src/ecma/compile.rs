@@ -1629,6 +1629,12 @@ impl Compiler {
                 self.ex(f)?;
             }
             Ex::Paren(e) if matches!(**e, Ex::Dot(..) | Ex::At(..)) => self.callee(e)?,
+            // What ends a chain early leaves one value, so `this` comes after.
+            f if !self.fun().shorts.is_empty() => {
+                self.ex(f)?;
+                self.op(Op::Undef);
+                self.op(Op::Swap);
+            }
             f => {
                 self.op(Op::Undef);
                 self.ex(f)?;

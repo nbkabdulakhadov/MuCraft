@@ -20,7 +20,7 @@ let fs=[];for(let i=0;i<3;i++)fs.push(()=>i);eq(fs.map(f=>f()),[0,1,2]);
 var vs=[];for(var q=0;q<2;q++)vs.push(()=>q);eq(vs.map(f=>f()),[2,2]);
 eq(typeof undefinedThing,'undefined');try{undefinedThing}catch(e){eq(e.message,'undefinedThing is not defined')}
 try{tdz;let tdz=1}catch(e){eq(e.name,'ReferenceError')}
-eq(null??5,5);eq(0??5,0);eq(o?.v,3);let n=null;eq(n?.a.b.c,undefined);eq(n?.[1],undefined);eq(n?.(),undefined);eq(o.nope?.(),undefined);
+eq(null??5,5);eq(0??5,0);eq(o?.v,3);let n=null;eq(n?.a.b.c,undefined);eq(n?.[1],undefined);eq(n?.(),undefined);eq(o.nope?.(),undefined);eq([1,n?.a()(),n?.()()(2),o.nope?.()()],[1,undefined,undefined,undefined]);eq([7,((a)=>(b)=>a+b)?.(1)(2)],[7,3]);
 let aa={x:1};aa.x+=2;aa.y??=5;aa.x||=9;aa.x&&=8;eq(aa,{x:8,y:5});let bb=[1];bb[0]++;eq(bb[0]--,2);eq(bb,[1]);let cc=5;eq(cc++ + ++cc,12);
 eq(`a${1+1}b${'c'}`,'a2bc');eq(((s,...v)=>s.raw.join('|')+v.join())`x\n${1}y`,'x\\n|y1');
 switch(3){case 1:bad++;case 3:ok++;case 4:ok++;break;default:bad++}

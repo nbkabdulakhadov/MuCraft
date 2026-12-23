@@ -49,7 +49,7 @@ mod tests {
 
     #[test]
     fn the_language() {
-        assert_eq!(run(include_str!("tests.js")).0, ["ok 164 bad 0"]);
+        assert_eq!(run(include_str!("tests.js")).0, ["ok 166 bad 0"]);
     }
 
     #[test]
@@ -57,6 +57,9 @@ mod tests {
         assert_eq!(run("function f() {\n  throw new TypeError('no')\n}\nf()").1, "TypeError: no\n    at f (test.js:2)\n    at <anonymous> (test.js:4)");
         assert_eq!(run("let a = 1;\nlet a = ;").1, "SyntaxError: unexpected ';'\n    at test.js:2");
         assert_eq!(run("Promise.reject(new Error('late'))").0, ["Error: late"]);
+        for t in ["`\\", "f`\\u", "'\\", "/a/\u{49a}"] {
+            assert!(run(t).1.starts_with("SyntaxError"), "{t}");
+        }
     }
 
     #[test]

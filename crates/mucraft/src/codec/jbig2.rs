@@ -36,7 +36,7 @@ fn err<T>(m: &str) -> R<T> {
     Err(Jbig2Error(m.to_string()))
 }
 
-const MAX_PIXELS: u64 = 1 << 31;
+const MAX_PIXELS: u64 = 1 << 30;
 
 // ---------------------------------------------------------------------------
 // Bitmaps
@@ -78,11 +78,12 @@ const BEYOND: u64 = 1 << 21;
 
 impl Bitmap {
     fn new(w: u32, h: u32) -> R<Bitmap> {
-        if w as u64 * h as u64 > MAX_PIXELS {
+        let stride = (w as usize).div_ceil(8);
+        let pixels = stride as u64 * 8 * h as u64;
+        if pixels > MAX_PIXELS {
             return err("bitmap too large");
         }
-        spend(40 + w as u64 * h as u64 / 16)?;
-        let stride = (w as usize).div_ceil(8);
+        spend(40 + pixels / 2)?;
         Ok(Bitmap { w, h, stride, data: vec![0; stride * h as usize] })
     }
 
@@ -322,11 +323,12 @@ fn decode_generic_arith(mq: &mut Mq<'_>, cx: &mut [Cx], p: &GenericParams<'_>) -
     let mut beyond = 0;
     for y in 0..p.h as i32 {
         if mq.spent() {
-            beyond += p.w as u64;
+            beyond += 1 + p.w as u64;
             if beyond > BEYOND {
                 break;
             }
         }
+        spend(10 + p.w as u64)?;
         if p.tpgdon {
             ltp ^= mq.decode(&mut cx[sltp_ctx]);
             if ltp == 1 {
@@ -338,7 +340,7 @@ fn decode_generic_arith(mq: &mut Mq<'_>, cx: &mut [Cx], p: &GenericParams<'_>) -
                 continue;
             }
         }
-        spend(p.w as u64 * 8)?;
+        spend(p.w as u64 * 7)?;
         rows(&mut bm, mq, cx, p, y);
     }
     Ok(bm)
@@ -393,12 +395,12 @@ fn decode_refine(mq: &mut Mq<'_>, cx: &mut [Cx], p: &RefineParams<'_>) -> R<Bitm
     let mut beyond = 0;
     for y in 0..p.h as i32 {
         if mq.spent() {
-            beyond += p.w as u64;
+            beyond += 1 + p.w as u64;
             if beyond > BEYOND {
                 break;
             }
         }
-        spend(p.w as u64 * 30)?;
+        spend(10 + p.w as u64 * 30)?;
         if p.tpgron {
             ltp ^= mq.decode(&mut cx[sltp_ctx]);
         }
@@ -1523,8 +1525,10 @@ impl State {
             None => {
                 let page = self.page.as_ref().ok_or_else(|| Jbig2Error("no page".into()))?;
                 let mut b = Bitmap::new(ri.w, ri.h)?;
-                for y in 0..ri.h {
-                    for x in 0..ri.w {
+                let (w, h) = (ri.w.min(page.w.saturating_sub(ri.x)), ri.h.min(page.h.saturating_sub(ri.y)));
+                spend(w as u64 * h as u64 * 4)?;
+                for y in 0..h {
+                    for x in 0..w {
                         if page.get((ri.x + x) as i32, (ri.y + y) as i32) != 0 {
                             b.set(x, y, 1);
                         }

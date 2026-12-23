@@ -572,7 +572,7 @@ impl<'a> Parser<'a> {
 
     /// An escape at `\`: adds what it means, and says where it ends.
     fn escape(&self, i: usize, out: &mut String) -> R<usize> {
-        let c = self.char_at(i + 1).unwrap_or(' ');
+        let Some(c) = self.char_at(i + 1) else { return self.fail("the text ends in an escape") };
         let mut n = i + 1 + c.len_utf8();
         match c {
             'n' => out.push('\n'),
@@ -657,7 +657,7 @@ impl<'a> Parser<'a> {
                             // Only good for a tag, which gets it as written.
                             Err(_) => {
                                 out = None;
-                                at += 2;
+                                at = (at + 2).min(self.s.len());
                             }
                         }
                     }
@@ -1990,8 +1990,8 @@ impl<'a> Parser<'a> {
                     i += 1;
                 }
                 let mut e = i + 1;
-                while self.char_at(e).is_some_and(is_part) {
-                    e += 1;
+                while let Some(c) = self.char_at(e).filter(|c| is_part(*c)) {
+                    e += c.len_utf8();
                 }
                 let r = Ex::Regex(self.text[from + 1..i].into(), self.text[i + 1..e].into());
                 self.to = e;
