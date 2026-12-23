@@ -8,7 +8,7 @@ use super::fonts::Fonts;
 use super::package::Rels;
 use super::props::number;
 use super::text::{Align, Caps, CharStyle, Line, LineStyle, Piece, Shaped, Spacing, Tab, TabAlign, Underline};
-use crate::geom::Matrix;
+use crate::geom::{Matrix, Rect};
 use std::sync::Arc;
 
 /// What text is read with.
@@ -88,6 +88,36 @@ pub struct BodyFormat {
     pub scale: (f32, f32),
     /// The text is made as wide and as high as the box.
     pub stretch: bool,
+    /// What the text goes around, from the corner of its area.
+    pub holes: Vec<Rect>,
+}
+
+/// Where a line of text at `y` can be in a width with holes: its left and
+/// right edge, and how far it has to move down for that.
+pub fn around(holes: &[Rect], width: f32, y: f32, h: f32) -> (f32, f32, f32) {
+    let least = (width / 3.0).min(36.0);
+    let mut down = 0.0;
+    for _ in 0..holes.len() * 2 {
+        let top = y + down;
+        let (mut x0, mut x1) = (0.0, width);
+        let mut end = f32::MAX;
+        for r in holes {
+            // A little that reaches into the line does not count.
+            if r.y1.min(top + h) - r.y0.max(top) < h * 0.2 || r.x1 <= x0 || r.x0 >= x1 {
+                continue;
+            }
+            // The wider side of it.
+            if r.x0 - x0 >= x1 - r.x1 { x1 = r.x0 } else { x0 = r.x1 }
+            if x1 - x0 < least {
+                end = end.min(r.y1);
+            }
+        }
+        if end == f32::MAX {
+            return (x0, x1, down);
+        }
+        down = (end - y).max(down + 0.5);
+    }
+    (0.0, width, down)
 }
 
 impl BodyFormat {
@@ -112,6 +142,7 @@ impl BodyFormat {
             } + get("rot").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0) / 60_000.0,
             columns: (get("numCol").and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 16), len("spcCol", 0.0)),
             stretch: chain.iter().any(|b| b.child("stretch").is_some()),
+            holes: chain.iter().flat_map(|b| b.elements()).filter(|e| e.name() == "madeHole").filter_map(|e| Some(Rect::new(e.num("l")?, e.num("t")?, e.num("r")?, e.num("b")?))).collect(),
             scale: (pct("fontScale", 1.0), 1.0 - pct("lnSpcReduction", 0.0)),
         }
     }
@@ -501,11 +532,11 @@ pub fn set<'a>(c: &Context<'a>, body: El<'a>, styles: &[El<'a>], d: Defaults, wi
         };
         let end_style = if empty { end.style(c, scale) } else { lead.style(c, scale) };
         let shaped = Shaped::new(c.fonts, &pieces, &end_style, pf.rtl);
-        let made = shaped.lines(&ls, &mut |_, _| (0.0, width, 0.0));
         let space = |(v, share): (f32, bool)| if share { v * end_style.size } else { v * scale };
         if i > 0 {
             y += after + space(pf.before) * tight;
         }
+        let made = shaped.lines(&ls, &mut |at, h| if f.holes.is_empty() { (0.0, width, 0.0) } else { around(&f.holes, width, y + at, h) });
         after = space(pf.after) * tight;
         for l in made {
             used = used.max(l.left + l.width);

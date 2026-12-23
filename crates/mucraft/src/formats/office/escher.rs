@@ -1027,7 +1027,7 @@ pub fn xfrm(s: &mut String, x: &Shape, [l, t, r, b]: [f32; 4]) -> [f32; 4] {
 
 /// Where a shape in a group is, when the group has a box: groups measure
 /// what is in them in units of their own.
-fn inside(group: [i32; 4], at: [f32; 4], c: [i32; 4]) -> [f32; 4] {
+pub fn inside(group: [i32; 4], at: [f32; 4], c: [i32; 4]) -> [f32; 4] {
     let map = |v: i32, i: usize| {
         let (from, size) = (group[i] as f32, group[i + 2] as f32 - group[i] as f32);
         at[i] + if size == 0.0 { 0.0 } else { (v as f32 - from) * (at[i + 2] - at[i]) / size }

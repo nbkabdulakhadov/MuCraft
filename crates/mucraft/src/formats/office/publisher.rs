@@ -6,16 +6,20 @@
 use super::cfb::Cfb;
 use super::deck::{paragraph, Bullet, Deck, Lines, Run};
 use super::escher::{self, i32_at, records, u16_at, u32_at, Look, Props, Shape};
+use super::body::around;
 use super::fonts::Fonts;
 use super::package::Package;
 use super::word::emu;
 use crate::error::{Error, Result};
+use crate::geom::Rect;
 use crate::util::codepage;
 use std::collections::HashMap;
 use std::fmt::Write;
 
 /// English metric units to a point.
 const EMU: f32 = 12_700.0;
+/// The usual room around text in a frame.
+const INSET: f32 = 2.88;
 /// Where the middle of a page is in version 97.
 const MIDDLE: i32 = 22_860_000;
 
@@ -143,7 +147,7 @@ impl<'a> Quill<'a> {
         let of = |name: &'static [u8]| parts.iter().filter(move |p| p.0 == name);
         let first = |name: &'static [u8]| of(name).next().map_or(&[][..], |p| p.2);
         let text = first(b"TEXT");
-        let base = text.as_ptr() as usize - d.as_ptr() as usize;
+        let base = if text.is_empty() { 0 } else { text.as_ptr() as usize - d.as_ptr() as usize };
         let mut q = Quill { text: text.chunks_exact(2).map(|c| u16_at(c, 0)).collect(), looks: Default::default(), styles: Vec::new(), fonts: Vec::new(), colors: Vec::new(), scheme: scheme.clone(), texts: HashMap::new() };
         // Pages of 512 bytes with the ends of runs and where their looks
         // are in the page.
@@ -177,7 +181,7 @@ impl<'a> Quill<'a> {
         }
         let (ids, lens) = (first(b"SYID"), first(b"STRS"));
         let mut at = 0;
-        for i in 0..u32_at(lens, 0).min(u32_at(ids, 4)) as usize {
+        for i in 0..(u32_at(lens, 0).min(u32_at(ids, 4)) as usize).min(lens.len() / 4) {
             let end = (at + u32_at(lens, 12 + 4 * i) as usize).min(q.text.len());
             let cells = of(b"TCD ").find(|p| p.1 as usize == i).map_or(Vec::new(), |(_, _, b)| (0..=u32_at(b, 0).min(100_000) as usize).take(b.len() / 4).map(|k| at + u32_at(b, 12 + 4 * k) as usize).collect());
             q.texts.insert(u32_at(ids, 8 + 4 * i), (at, end, cells));
@@ -311,19 +315,17 @@ fn entries(b: &[u8]) -> impl Iterator<Item = &[u8]> {
     (0..u32_at(b, 4).min(100_000) as usize).take_while(move |i| 24 + 4 * i <= b.len()).map(move |i| b.get((u32_at(b, 20 + 4 * i) as usize).saturating_add(20)..).unwrap_or(&[]))
 }
 
-/// Deals the paragraphs of a text out to the frames that it goes through,
-/// given their widths and heights.
-fn deal(fonts: &Fonts, paras: Vec<Para>, frames: &[(f32, f32)]) -> Vec<Vec<Para>> {
+/// Deals the paragraphs of a text out to the frames that it goes through.
+fn deal(fonts: &Fonts, paras: Vec<Para>, frames: &[Frame]) -> Vec<Vec<Para>> {
     let mut out: Vec<Vec<Para>> = vec![Vec::new()];
     let mut y = 0.0;
     for mut p in paras {
         loop {
             let last = out.len() >= frames.len();
-            let (w, h) = frames.get(out.len() - 1).copied().unwrap_or((1.0, 1.0));
             if last {
                 break;
             }
-            let (high, cut) = fill(fonts, &p, w, h - y);
+            let (high, cut) = fill(fonts, &p, &frames[out.len() - 1], y);
             let Some((run, at)) = cut else {
                 y += high - p.lines.after.min(0.0);
                 break;
@@ -353,16 +355,17 @@ fn deal(fonts: &Fonts, paras: Vec<Para>, frames: &[(f32, f32)]) -> Vec<Vec<Para>
 
 /// The same, with smaller letters where others than those of the document
 /// are at hand and take more room.
-fn fit(fonts: &Fonts, paras: Vec<Para>, frames: &[(f32, f32)]) -> Vec<Vec<Para>> {
+fn fit(fonts: &Fonts, paras: Vec<Para>, frames: &[Frame]) -> Vec<Vec<Para>> {
     let known = |r: &Run| fonts.exact(&r.font, r.bold, r.italic).is_some();
     let mut made = deal(fonts, paras.clone(), frames);
     if paras.iter().flat_map(|p| &p.runs).all(|r| known(&r.0)) {
         return made;
     }
     let fits = |made: &[Vec<Para>]| {
-        let (w, h) = frames.get(made.len() - 1).copied().unwrap_or((1.0, 1.0));
-        let high: f32 = made.last().unwrap().iter().map(|p| fill(fonts, p, w, f32::MAX).0 - p.lines.after.min(0.0)).sum();
-        high <= h * 1.02 + 2.0 && made.iter().zip(frames).all(|(m, f)| m.iter().all(|p| longest(fonts, p) <= f.0 - p.lines.left - p.lines.right))
+        let Some(last) = frames.get(made.len() - 1) else { return true };
+        let open = Frame { h: f32::MAX, ..last.clone() };
+        let high = made.last().unwrap().iter().fold(0.0, |y, p| y + fill(fonts, p, &open, y).0 - p.lines.after.min(0.0));
+        high <= last.h * 1.02 + 2.0 && made.iter().zip(frames).all(|(m, f)| m.iter().all(|p| longest(fonts, p) <= f.w - p.lines.left - p.lines.right))
     };
     let mut k = 1.0f32;
     while !fits(&made) && k > 0.5 {
@@ -387,11 +390,17 @@ fn longest(fonts: &Fonts, p: &Para) -> f32 {
     most
 }
 
-/// How high a paragraph is in a width; and where it is to be cut (the run
-/// and the place in it) when it is higher than there is room.
-fn fill(fonts: &Fonts, p: &Para, width: f32, room: f32) -> (f32, Option<(usize, usize)>) {
-    let width = (width - p.lines.left - p.lines.right).max(5.0);
+/// How high a paragraph is that starts at `top` in a frame; and where it is
+/// to be cut (the run and the place in it) when there is no room for all.
+fn fill(fonts: &Fonts, p: &Para, frame: &Frame, top: f32) -> (f32, Option<(usize, usize)>) {
+    let room = frame.h - top;
     let mut y = -p.lines.before.min(0.0);
+    // The width of a line, and how far it moves down to have it.
+    let line_at = |y: f32, h: f32| {
+        let (x0, x1, down) = if frame.holes.is_empty() { (0.0, frame.w, 0.0) } else { around(&frame.holes, frame.w, top + y, h) };
+        ((x1 - x0 - p.lines.left - p.lines.right).max(5.0), down)
+    };
+    let mut width = None;
     let (mut x, mut high) = (p.lines.first, 0f32);
     let (mut line, mut word) = ((0, 0), (0, 0));
     let mut wide = 0f32;
@@ -401,9 +410,15 @@ fn fill(fonts: &Fonts, p: &Para, width: f32, room: f32) -> (f32, Option<(usize, 
         high = high.max(tall);
         for (at, c) in t.char_indices() {
             let w = if c == '\t' { p.lines.tab - (x + wide).max(0.0) % p.lines.tab } else { fonts.glyph(&face, c, true).map_or(0.5, |g| g.2) * r.size };
-            let over = c != ' ' && x + wide + w > width && x > 0.01;
+            let most = *width.get_or_insert_with(|| {
+                let (w, down) = line_at(y, tall);
+                y += down;
+                w
+            });
+            let over = c != ' ' && x + wide + w > most && x > 0.01;
             if c == '\n' || over {
                 y += high;
+                width = None;
                 if y > room {
                     return (y, Some(line));
                 }
@@ -430,6 +445,14 @@ fn write(s: &mut String, paras: &[Para]) {
 // ---------------------------------------------------------------------------
 // Pages
 
+/// A frame that text goes through: its size, and what the text goes around.
+#[derive(Clone, Default)]
+struct Frame {
+    w: f32,
+    h: f32,
+    holes: Vec<Rect>,
+}
+
 /// What `Contents` says of a shape.
 #[derive(Default)]
 struct Item {
@@ -438,6 +461,8 @@ struct Item {
     /// Width and height for text.
     size: (f32, f32),
     table: Option<Table>,
+    /// What its text goes around.
+    around: Vec<u32>,
 }
 
 #[derive(Clone, Default)]
@@ -493,7 +518,7 @@ fn new_book(d: &[u8]) -> Option<Book> {
     let refs = |b: &[Block]| find(b, 2).map_or(Vec::new(), |b| b.inner().iter().map(|b| b.num()).collect::<Vec<u32>>());
     let mut items = HashMap::new();
     for (id, (kind, b)) in &chunks {
-        let mut item = Item { text: num(b, 0x27).map(|t| (t, num(b, 0x28).unwrap_or(0))), size: (points(num(b, 0xAA).unwrap_or(0)), points(num(b, 0xAB).unwrap_or(0))), table: None };
+        let mut item = Item { text: num(b, 0x27).map(|t| (t, num(b, 0x28).unwrap_or(0))), size: (points(num(b, 0xAA).unwrap_or(0)), points(num(b, 0xAB).unwrap_or(0))), table: None, around: find(b, 0x47).map_or(Vec::new(), |b| b.inner().iter().map(|b| b.num()).collect()) };
         if *kind == 0x10 {
             let sides: Vec<(u32, u32)> = find(b, 0x6D).map_or(Vec::new(), |b| b.inner().iter().map(|b| b.inner()).map(|b| (num(&b, 1).unwrap_or(0), num(&b, 2).unwrap_or(0))).collect());
             let mut t = Table::sides(num(b, 0x66).unwrap_or(0).min(10_000) as usize, num(b, 0x67).unwrap_or(0).min(10_000) as usize, &sides);
@@ -565,17 +590,41 @@ struct Reader<'a> {
     book: Book,
     quill: Option<Quill<'a>>,
     fonts: Fonts,
-    /// Sizes of the frames that each text goes through.
-    frames: HashMap<u32, Vec<(f32, f32)>>,
+    /// The frames that each text goes through.
+    frames: HashMap<u32, Vec<Frame>>,
+    /// Where shapes are on their pages, by their numbers.
+    places: HashMap<u32, Rect>,
     /// The parts of the texts in them, by the page for those of one frame,
     /// which may have its number.
     dealt: HashMap<(u32, usize), Vec<Vec<Para>>>,
 }
 
 impl Reader<'_> {
+    /// Finds the frames of the texts, and what they go around.
+    fn frames(&mut self, shapes: &[(&Shape, [f32; 4])]) {
+        // Only texts that start at the top of upright boxes do that here.
+        let boxes: HashMap<u32, [f32; 4]> = shapes.iter().filter(|(x, _)| x.turn() == 0.0 && matches!(x.props.get(0x87), None | Some(0 | 3))).filter_map(|(x, at)| Some((number(x.data)?, *at))).collect();
+        let mut all: HashMap<u32, Vec<(u32, Frame)>> = HashMap::new();
+        for (id, i) in &self.book.items {
+            let Some((text, part)) = i.text else { continue };
+            let holes = boxes.get(id).map_or(Vec::new(), |at| {
+                let (x, y) = (at[0] + INSET, at[1] + INSET);
+                i.around.iter().filter_map(|o| self.places.get(o)).map(|r| Rect::new(r.x0 - x, r.y0 - y, r.x1 - x, r.y1 - y)).filter(|r| r.x0 < i.size.0 && r.x1 > 0.0 && r.y0 < i.size.1 && r.y1 > 0.0).collect()
+            });
+            all.entry(text).or_default().push((part, Frame { w: i.size.0 - 2.0 * INSET, h: i.size.1 - 2.0 * INSET, holes }));
+        }
+        self.frames = all
+            .into_iter()
+            .map(|(k, mut v)| {
+                v.sort_by_key(|f| f.0);
+                (k, v.into_iter().map(|f| f.1).collect())
+            })
+            .collect();
+    }
+
     fn story(&mut self, id: u32, part: usize, page: usize) -> Vec<Para> {
         let Some((q, &(from, to, _))) = self.quill.as_ref().and_then(|q| Some((q, q.texts.get(&id)?))) else { return Vec::new() };
-        let Some(frames) = self.frames.get(&id).filter(|f| f.iter().all(|f| f.0 > 5.0 && f.1 > 5.0)) else { return q.paragraphs(from, to, page) };
+        let Some(frames) = self.frames.get(&id).filter(|f| f.iter().all(|f| f.w > 5.0 && f.h > 5.0)) else { return q.paragraphs(from, to, page) };
         let fonts = &self.fonts;
         let key = (id, if frames.len() > 1 { 0 } else { page });
         self.dealt.entry(key).or_insert_with(|| fit(fonts, q.paragraphs(from, to, page), frames)).get(part).cloned().unwrap_or_default()
@@ -646,20 +695,7 @@ pub fn read(c: &Cfb) -> Result<Package> {
     let new = d.get(2) == Some(&0x2C);
     let (book, old) = if new { (new_book(&d).ok_or_else(bad)?, HashMap::new()) } else { old_book(&d, !words.is_empty()).ok_or_else(bad)? };
     let quill = Quill::read(&words, &book.scheme);
-    let mut frames: HashMap<u32, Vec<(u32, (f32, f32))>> = HashMap::new();
-    for i in book.items.values() {
-        if let Some((t, part)) = i.text {
-            frames.entry(t).or_default().push((part, (i.size.0 - 5.76, i.size.1 - 5.76)));
-        }
-    }
-    let frames = frames
-        .into_iter()
-        .map(|(k, mut v)| {
-            v.sort_by_key(|f| f.0);
-            (k, v.into_iter().map(|f| f.1).collect())
-        })
-        .collect();
-    let mut r = Reader { book, quill, fonts: Fonts::new(), frames, dealt: HashMap::new() };
+    let mut r = Reader { book, quill, fonts: Fonts::new(), frames: HashMap::new(), places: HashMap::new(), dealt: HashMap::new() };
     let size = r.book.size;
     let mut deck = Deck::new(size.0, size.1);
     (deck.title, deck.author) = (title, author);
@@ -768,6 +804,28 @@ fn shapes(r: &mut Reader, stm: &[u8], delay: &[u8], deck: &mut Deck) {
     let paint = |v: u32| color(v, &scheme);
     let picture = |n: usize| n.checked_sub(1).and_then(|n| pictures.get(n)).cloned().flatten();
     let look = Look { color: &paint, picture: &picture };
+    let (w, h) = r.book.size;
+    let place = |x: &Shape| {
+        let a = blocks(x.anchor.and_then(|a| a.get(4..)).unwrap_or(&[]));
+        std::array::from_fn(|i| points(num(&a, i as u8 + 1).unwrap_or(0)) + if i % 2 == 0 { w } else { h } / 2.0)
+    };
+    // Those in groups are measured from them.
+    fn all<'s, 'a>(x: &'s Shape<'a>, at: [f32; 4], out: &mut Vec<(&'s Shape<'a>, [f32; 4])>) {
+        out.push((x, at));
+        if let Some((g, items)) = &x.group {
+            items.iter().for_each(|i| if let Some(c) = i.child_anchor { all(i, escher::inside(*g, at, c), out) });
+        }
+    }
+    let mut every = Vec::new();
+    drawings.iter().flatten().filter(|x| x.anchor.is_some()).for_each(|x| all(x, place(x), &mut every));
+    for (x, [l, t, right, b]) in &every {
+        if let Some(n) = number(x.data) {
+            // With its distance to the text.
+            let far = |i: u16| x.props.int(i).or(usual.int(i)).unwrap_or(0).clamp(0, 2_000_000) as f32 / EMU;
+            r.places.insert(n, Rect::new(l - far(0x384), t - far(0x385), right + far(0x386), b + far(0x387)));
+        }
+    }
+    r.frames(&every);
     fn complete<'a>(x: &mut Shape<'a>, usual: &Props<'a>) {
         let plain = x.picture().is_some() && x.props.get(0x1FF).is_none();
         x.props.inherit(usual);
@@ -796,8 +854,7 @@ fn shapes(r: &mut Reader, stm: &[u8], delay: &[u8], deck: &mut Deck) {
                     }
                 }
                 for x in list.iter().filter(|x| x.flags & 0x400 == 0 && here(x)) {
-                    let a = blocks(x.anchor.and_then(|a| a.get(4..)).unwrap_or(&[]));
-                    let at: [f32; 4] = std::array::from_fn(|i| points(num(&a, i as u8 + 1).unwrap_or(0)) + if i % 2 == 0 { size.0 } else { size.1 } / 2.0);
+                    let at: [f32; 4] = place(x);
                     let mut x = x.clone();
                     complete(&mut x, &usual);
                     if escher::art_text(&x).is_some() {
@@ -913,6 +970,14 @@ fn body(r: &mut Reader, x: &Shape, page: usize) -> Option<String> {
     let paras = r.story(text, part as usize, page);
     if paras.is_empty() {
         return None;
+    }
+    let holes = r.frames.get(&text).and_then(|f| f.get(part as usize)).map_or(&[][..], |f| &f.holes);
+    if let Some(b) = s.strip_suffix("/>").filter(|_| !holes.is_empty()).map(str::to_string) {
+        s = b + ">";
+        for h in holes {
+            let _ = write!(s, "<madeHole l=\"{}\" t=\"{}\" r=\"{}\" b=\"{}\"/>", h.x0, h.y0, h.x1, h.y1);
+        }
+        s.push_str("</bodyPr>");
     }
     write(&mut s, &paras);
     Some(s + "</txBody>")
@@ -1039,7 +1104,7 @@ mod tests {
         let t = b.items[&7].table.clone().unwrap();
         assert_eq!((t.cols.as_slice(), t.rows.as_slice(), t.cells.len()), (&[10.0, 20.0][..], &[5.0, 5.0][..], 3));
         (0..d.len()).for_each(|n| drop(new_book(&d[..n])));
-        let r = Reader { book: b, quill: None, fonts: Fonts::new(), frames: HashMap::new(), dealt: HashMap::new() };
+        let r = Reader { book: b, quill: None, fonts: Fonts::new(), frames: HashMap::new(), places: HashMap::new(), dealt: HashMap::new() };
         let x = r.table(&t, 3, [0.0, 0.0, 30.0, 10.0], 1);
         assert!(x.contains("<tc gridSpan=\"2\" rowSpan=\"1\">") && x.matches("hMerge").count() == 1 && x.matches("<tr ").count() == 2, "{x}");
     }
@@ -1119,7 +1184,7 @@ mod tests {
         assert!((seen[1].2 - 1.19).abs() < 1e-4 && seen[1].0 == 9.0);
         assert_eq!(seen[2], (12.0, true, 1.0, 36.0));
         // Exact distances are not those of the letters.
-        assert_eq!(fill(&Fonts::new(), &p[0], 500.0, f32::MAX).0, 24.0);
+        assert_eq!(fill(&Fonts::new(), &p[0], &Frame { w: 500.0, h: f32::MAX, holes: Vec::new() }, 0.0).0, 24.0);
     }
 
     #[test]
@@ -1156,7 +1221,7 @@ mod tests {
 
     #[test]
     fn art_on_an_arch() {
-        let r = Reader { book: new_book(&contents()).unwrap(), quill: None, fonts: Fonts::new(), frames: HashMap::new(), dealt: HashMap::new() };
+        let r = Reader { book: new_book(&contents()).unwrap(), quill: None, fonts: Fonts::new(), frames: HashMap::new(), places: HashMap::new(), dealt: HashMap::new() };
         let word: Vec<u8> = "HI H\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
         let options = [&num2(&[0x23, 0xF00B])[..], &(12 + word.len() as u32).to_le_bytes(), &0xC0C0u16.to_le_bytes(), &(word.len() as u32).to_le_bytes(), &0xC3u16.to_le_bytes(), &(20u32 << 16).to_le_bytes(), &word].concat();
         let mut x = escher::shape(&escher::Record { instance: 0, kind: 0xF004, body: &options });
@@ -1190,11 +1255,29 @@ mod tests {
         let run = Run { size: 10.0, ..Run::default() };
         let words = "word ".repeat(60);
         let p = Para { lines: Lines::default(), runs: vec![(run.clone(), words.clone()), (run, "end".into())] };
-        let parts = deal(&fonts, vec![p.clone(), p], &[(60.0, 40.0), (60.0, 40.0), (60.0, 1000.0)]);
+        let parts = deal(&fonts, vec![p.clone(), p], &[(60.0, 40.0), (60.0, 40.0), (60.0, 1000.0)].map(|(w, h)| Frame { w, h, holes: Vec::new() }));
         assert_eq!(parts.len(), 3);
         let all: String = parts.iter().flatten().flat_map(|p| &p.runs).map(|r| r.1.as_str()).collect();
         assert_eq!(all, format!("{words}end{words}end"));
         assert!(parts[0].iter().flat_map(|p| &p.runs).map(|r| r.1.len()).sum::<usize>() < 80);
+    }
+
+    #[test]
+    fn text_goes_around_things() {
+        // On the left at the top, on the right below, and in the middle.
+        let holes = [Rect::new(-5.0, 0.0, 40.0, 20.0), Rect::new(60.0, 20.0, 110.0, 40.0), Rect::new(20.0, 50.0, 85.0, 70.0)];
+        let at = |y: f32| around(&holes, 100.0, y, 10.0);
+        assert_eq!((at(5.0), at(25.0)), ((40.0, 100.0, 0.0), (0.0, 60.0, 0.0)));
+        // Too little room on both sides: below it. A little of one does not
+        // count.
+        assert_eq!((at(55.0), at(41.0), at(19.0)), ((0.0, 100.0, 15.0), (0.0, 100.0, 0.0), (0.0, 60.0, 0.0)));
+        // A frame that is half covered has room for half the text.
+        let fonts = Fonts::new();
+        let p = Para { lines: Lines::default(), runs: vec![(Run { size: 10.0, ..Run::default() }, "word ".repeat(60))] };
+        let frame = |holes: Vec<Rect>| Frame { w: 100.0, h: 100.0, holes };
+        let first = |holes| deal(&fonts, vec![p.clone()], &[frame(holes), frame(Vec::new())])[0][0].runs[0].1.len() as f32;
+        let part = first(vec![Rect::new(50.0, 0.0, 100.0, 100.0)]) / first(Vec::new());
+        assert!((0.3..0.6).contains(&part), "{part}");
     }
 
     #[test]
