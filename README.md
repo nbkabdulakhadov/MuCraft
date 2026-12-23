@@ -64,6 +64,17 @@ Milliseconds for the whole run at 150 dpi; lower is better.
 | … their text | | 3844 | 2129 | 604 |
 | … every page to PNG | | 180 205 | 76 123 | 6546 |
 
+The server against Gotenberg 8.37, both on the same four cores, 32 clients at once:
+
+| requests a second | Gotenberg | MuCraft, the build of its container |
+|---|---|---|
+| web page: an invoice | 22 | 1536 |
+| Word document of 2 pages | 8.8 | 611 |
+| Excel workbook | 11 | 4557 |
+| merging 10 PDF files | 234 | 619 |
+| nine different tasks mixed | 15.5 | 105 |
+| size of the image | 2.5 GB | 52 MB |
+
 All measurements, and how they were made: [docs/performance.md](docs/performance.md)
 
 ## License

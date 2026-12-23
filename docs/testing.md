@@ -11,6 +11,8 @@ tools/fuzz.py -t 60                                  # every fuzz target for a m
 tools/sdktest.py                                     # the tests of the Python and C# clients of Gotenberg against `mucraft serve`
 tools/tlstest.py                                     # the TLS client against OpenSSL's server (cargo build --release --example fetch)
 python3 tools/bench.py                                       # speed against mutool
+tools/stress.py huge                                 # very large files, against mutool; `files FOLDER...` draws all files of a folder
+tools/loadtest.py speed mucraft gotenberg=URL        # `mucraft serve` and Gotenberg under load; also burst, soak and big
 ```
 
 Each of them says in its first lines what it does and which options it has. The files are not in the repository, only where they are and their checksums (`tools/corpus/`).

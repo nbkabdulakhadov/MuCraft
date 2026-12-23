@@ -123,4 +123,90 @@ Each of the 19 files gets smaller than MuPDF makes it, both with `-s` and with `
 
 The text that comes out is closer to the reference of those benchmarks than MuPDF's on all 15 documents that have one.
 
+## Speed against Gotenberg
+
+`tools/loadtest.py` sends the same requests to `mucraft serve` and to Gotenberg 8.37.0, which prints web pages with Chromium and office documents with LibreOffice. Each server had the same four cores (the efficient ones of the processor above) and its default settings; the client ran on those cores too. The files are those that the Python, Go and C# clients of Gotenberg test with, and web pages made for the test. Every answer was checked to be a PDF file, and the first of each kind had as many pages from both.
+
+*Image* is the program that the container image holds (built with musl; it was run outside of the container), *program* the ordinary Linux build. The first columns are the middle time of a request in milliseconds with one client, the others the requests answered in a second with 32 clients:
+
+| task | Gotenberg, ms | MuCraft, image | MuCraft, program | Gotenberg, 1/s | MuCraft, image | MuCraft, program |
+|---|---|---|---|---|---|---|
+| web page: an invoice | 76 | 2.0 | 1.9 | 22 | 1536 | 1829 |
+| web page with header, footer and a font, 3 pages | 109 | 7.5 | 7.1 | 18 | 445 | 462 |
+| web page: a table of 2000 rows, 41 pages | 542 | 195 | 137 | 5.3 | 15 | 22 |
+| Markdown | 108 | 7.6 | 6.4 | 18 | 427 | 482 |
+| Word document, 2 pages | 89 | 5.5 | 5.0 | 8.8 | 611 | 672 |
+| OpenDocument text with pictures | 105 | 3.5 | 2.5 | 7.7 | 1003 | 1147 |
+| Excel workbook, 1 page | 69 | 0.7 | 0.6 | 11 | 4557 | 5119 |
+| merging 10 PDF files | 14 | 3.9 | 2.5 | 234 | 619 | 774 |
+| encrypting a PDF file | 19 | 8.1 | 7.3 | 205 | 481 | 523 |
+
+All nine tasks mixed, 32 clients without a pause:
+
+| | Gotenberg | MuCraft, image | MuCraft, program |
+|---|---|---|---|
+| time | 300 s | 200 s | 300 s |
+| requests answered | 4974 | 21 901 | 49 488 |
+| requests a second | 15.5 | 105 | 162 |
+| middle time, 99 of 100 | 1134 ms, 6.4 s | 18 ms, 1.4 s | 16 ms, 1.0 s |
+| failed | 0 | 0 | 0 |
+| most memory | 1.4 GB | 0.7 GB | 2.7 GB |
+| memory kept afterwards | 0.3 GB | 0.7 GB | 2.0 GB |
+
+500 requests at the same moment:
+
+| | Gotenberg | MuCraft, image | MuCraft, program |
+|---|---|---|---|
+| an invoice: all answered after | 22.8 s | 1.4 s | 1.3–1.6 s |
+| failed | 0 | 0 | 0–50, connection reset |
+| a Word document: all answered after | 30.2 s | 1.7 s | 2.4 s |
+| failed | 241, status 503 (time limit of 30 s) | 88, connection reset | 0 |
+
+Large tasks, one at a time, each on a new server for MuCraft (program):
+
+| task | Gotenberg | memory | MuCraft | memory |
+|---|---|---|---|---|
+| web page: a table of 20 000 rows, 401 pages | 6.8 s | 5.0 GB | 2.6 s | 1.0 GB |
+| web page: a table of 100 000 rows, 2001 pages | fails after 25 s | 19.7 GB | 28.8 s | 5.3 GB |
+| Word document of 1842 pages | 14.7 s | 0.4 GB | 0.45 s | 0.3 GB |
+| one Word document 100 times, merged | 13.7 s | 0.3 GB | 0.15 s | 0.02 GB |
+| merging 500 PDF files, 100 MB | 1.4 s | 0.4 GB | 0.27 s | 0.14 GB |
+
+The image is 52 MB, that of Gotenberg 2.5 GB. The first web page after the start took 4 ms, with Gotenberg 1.8 s.
+
+Where MuCraft is behind:
+
+- **Pages that load from other servers.** Chromium keeps what it has loaded for the next request, MuCraft loads it anew each time: a page with a font of Google and a picture of another site takes 0.9 s, with Gotenberg 0.3 s. The pages above were tested without such links.
+- **Many new connections at once.** 128 wait at most; of the 500 above some were turned away by the system for that reason. With room for 4096 all 500 invoices were answered, in 0.6 s.
+- **Memory of the ordinary build.** The allocator of glibc keeps what it once had. It is not lost: with `MALLOC_ARENA_MAX=4` it stays at 0.9 GB, at 100 requests a second.
+- **What pages look like.** Chromium and LibreOffice know more of CSS and of old documents than MuCraft; this section is about speed only.
+
+## Under stress, against MuPDF
+
+`tools/stress.py huge` makes very large files. On one of the efficient cores, and MuCraft also on four:
+
+| task | MuPDF | memory | MuCraft, 1 thread | memory | MuCraft, 4 cores |
+|---|---|---|---|---|---|
+| 100 000 pages: drawing the last page | 0.28 s | 132 MB | 0.14–0.36 s | 302 MB | 0.14–0.23 s |
+| 100 000 pages: text of all | 38 s | 152 MB | **40–43 s** | **712 MB** | 12.4 s |
+| 100 000 pages: drawing 1000 pages | 1.2 s | 132 MB | 0.7 s | 302 MB | 0.3 s |
+| 100 000 pages: optimizing | 6.2 s | 178 MB | 0.7 s | 404 MB | 0.5 s |
+| merging 1000 files of 10 pages | 3.6 s | 32 MB | 0.07 s | 70 MB | 0.06 s |
+| one page with a million paths | 119 s | 74 MB | 37 s | 73 MB | 38 s |
+| one page with 500 000 lines of text | 4.6 s | 733 MB | 0.7 s | 72 MB | 0.7 s |
+| a picture of 400 megapixels | 0.87 s | 24 MB | 0.76 s | **2042 MB** | 0.76 s |
+
+Bold marks where MuCraft is behind. It needs more memory for files of very many pages, and for a very large picture, which it decodes as a whole.
+
+`tools/stress.py files` draws the first three pages of each of the 10 115 files of the pixel comparison at 72 dpi, four files at a time, each with one thread:
+
+| | MuPDF | MuCraft |
+|---|---|---|
+| processor time for all files | 313 s, or 253 s without the one that was stopped | 160 s |
+| middle file | 14 ms | 8 ms |
+| 99 of 100 files are done within | 167 ms | 151 ms |
+| slowest file | stopped after 60 s | 2.9 s |
+| crashes | 0 | 0 |
+| most memory | 6.8 GB | 0.6 GB |
+
 A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run tens of thousands of iterations over PDF and all other formats with no panics left.
