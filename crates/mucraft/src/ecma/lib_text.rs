@@ -1003,7 +1003,8 @@ fn numbers(it: &mut Interp) {
         it.method(&c, n, 2, move |it, _, a| {
             let Value::BigInt(b) = arg(a, 1) else { return Err(it.type_error("Cannot convert the value to a BigInt")) };
             let bits = it.to_int(&arg(a, 0))?.max(0.0) as usize;
-            Ok(Value::BigInt(Rc::new(if signed { b.as_int_n(bits) } else { b.as_uint_n(bits) })))
+            let v = if signed { Some(b.as_int_n(bits)) } else { b.as_uint_n(bits) };
+            v.map(|v| Value::BigInt(Rc::new(v))).ok_or_else(|| it.error("RangeError", "Maximum BigInt size exceeded"))
         });
     }
     let own = |it: &mut Interp, v: &Value| match v {

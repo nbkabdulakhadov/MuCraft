@@ -903,7 +903,7 @@ impl Interp {
                 let r: Option<BigInt> = match op {
                     Add => Some(x.add(y)),
                     Sub => Some(x.sub(y)),
-                    Mul => Some(x.mul(y)),
+                    Mul => x.mul(y),
                     Div | Mod => match x.divrem(y) {
                         Some((q, r)) => Some(if op == Div { q } else { r }),
                         None => return Err(self.error("RangeError", "Division by zero")),

@@ -270,7 +270,8 @@ impl Interp {
                 }
                 let bits = bits.trunc().min((1u64 << 30) as f64) as usize;
                 let Value::BigInt(b) = it.to_bigint(&arg(&a, 1), false)? else { unreachable!() };
-                Ok(Value::BigInt(Rc::new(if signed { b.as_int_n(bits) } else { b.as_uint_n(bits) })))
+                let v = if signed { Some(b.as_int_n(bits)) } else { b.as_uint_n(bits) };
+                v.map(|v| Value::BigInt(Rc::new(v))).ok_or_else(|| it.make_error("RangeError", "maximum BigInt size exceeded"))
             }));
         }
 

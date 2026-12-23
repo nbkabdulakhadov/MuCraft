@@ -971,7 +971,7 @@ impl Elem {
             Elem::F32 => b[..4].copy_from_slice(&(n as f32).to_le_bytes()),
             Elem::F64 => b[..8].copy_from_slice(&n.to_le_bytes()),
             Elem::I64 | Elem::U64 => {
-                let v = if let Value::BigInt(v) = v { v.as_uint_n(64).to_string_radix(10).parse::<u64>().unwrap_or(0) } else { 0 };
+                let v = if let Value::BigInt(v) = v { v.as_uint_n(64).unwrap_or_default().to_string_radix(10).parse::<u64>().unwrap_or(0) } else { 0 };
                 b[..8].copy_from_slice(&v.to_le_bytes());
             }
         }

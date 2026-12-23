@@ -12,6 +12,9 @@ pub struct BigInt {
     mag: BigUint,
 }
 
+/// Numbers of more bits are refused, as Firefox does.
+const MOST_BITS: usize = 1 << 20;
+
 fn small(v: u64) -> BigUint {
     BigUint::from_u64(v)
 }
@@ -71,12 +74,20 @@ impl BigInt {
             return None;
         }
         let mut mag = BigUint::zero();
-        let r = small(radix as u64);
+        // As many digits at a time as are sure to fit in 32 bits.
+        let (mut value, mut scale) = (0u64, 1u64);
         for c in d.chars() {
-            let v = c.to_digit(radix)?;
-            mag = mag.mul(&r).add(&small(v as u64));
+            value = value * radix as u64 + c.to_digit(radix)? as u64;
+            scale *= radix as u64;
+            if scale * radix as u64 > u32::MAX as u64 {
+                mag = mag.mul(&small(scale)).add(&small(value));
+                (value, scale) = (0, 1);
+                if mag.bits() > MOST_BITS {
+                    return None;
+                }
+            }
         }
-        Some(BigInt::make(false, mag))
+        Some(BigInt::make(false, mag.mul(&small(scale)).add(&small(value))))
     }
 
     /// StringToBigInt: whitespace-trimmed decimal (with sign) or
@@ -158,8 +169,9 @@ impl BigInt {
         self.add(&o.neg())
     }
 
-    pub fn mul(&self, o: &BigInt) -> BigInt {
-        BigInt::make(self.neg != o.neg, self.mag.mul(&o.mag))
+    /// None where the size would be absurd.
+    pub fn mul(&self, o: &BigInt) -> Option<BigInt> {
+        (self.mag.bits() + o.mag.bits() <= MOST_BITS + 1).then(|| BigInt::make(self.neg != o.neg, self.mag.mul(&o.mag)))
     }
 
     /// Truncating division and remainder (the remainder has the dividend's
@@ -189,7 +201,7 @@ impl BigInt {
             return None;
         }
         let mut n = e.mag.limbs().first().copied().unwrap_or(0);
-        if (self.mag.bits() as u64) * n as u64 > 1 << 30 {
+        if (self.mag.bits() as u64 - 1) * n as u64 >= MOST_BITS as u64 {
             return None;
         }
         let neg = self.neg && n & 1 == 1;
@@ -290,7 +302,7 @@ impl BigInt {
             return if self.is_zero() { Some(BigInt::zero()) } else { None };
         }
         let k = n.mag.limbs().first().copied().unwrap_or(0) as usize;
-        if self.mag.bits() + k > 1 << 30 {
+        if self.mag.bits() + k > MOST_BITS {
             return None;
         }
         Some(BigInt::make(self.neg, self.mag.shl(k)))
@@ -315,8 +327,16 @@ impl BigInt {
         small(1).shl(bits)
     }
 
-    /// BigInt.asUintN: `self` modulo 2^bits.
-    pub fn as_uint_n(&self, bits: usize) -> BigInt {
+    /// BigInt.asUintN: `self` modulo 2^bits; None where that is of an absurd
+    /// size.
+    pub fn as_uint_n(&self, bits: usize) -> Option<BigInt> {
+        if !self.neg && self.mag.bits() <= bits {
+            return Some(self.clone());
+        }
+        (bits <= MOST_BITS || self.is_zero()).then(|| self.wrapped(bits))
+    }
+
+    fn wrapped(&self, bits: usize) -> BigInt {
         if bits == 0 {
             return BigInt::zero();
         }
@@ -334,7 +354,10 @@ impl BigInt {
         if bits == 0 {
             return BigInt::zero();
         }
-        let u = self.as_uint_n(bits);
+        if self.mag.bits() < bits {
+            return self.clone();
+        }
+        let u = self.wrapped(bits);
         if u.mag.bits() == bits {
             BigInt::make(false, u.mag).sub(&BigInt::make(false, Self::pow2(bits)))
         } else {
@@ -354,7 +377,7 @@ mod tests {
     #[test]
     fn arithmetic_and_text() {
         let x = b("123456789012345678901234567890");
-        assert_eq!(x.mul(&x).to_string_radix(10), "15241578753238836750495351562536198787501905199875019052100");
+        assert_eq!(x.mul(&x).unwrap().to_string_radix(10), "15241578753238836750495351562536198787501905199875019052100");
         assert_eq!(b("-7").divrem(&b("2")).map(|(q, r)| (q.to_string_radix(10), r.to_string_radix(10))), Some(("-3".into(), "-1".into())));
         assert_eq!(b("255").to_string_radix(16), "ff");
         assert_eq!(b("0x1f").to_string_radix(2), "11111");
@@ -364,7 +387,7 @@ mod tests {
         assert_eq!(b("-5").xor(&b("3")).to_string_radix(10), "-8");
         assert_eq!(b("-5").shr(&b("1")).to_string_radix(10), "-3");
         assert_eq!(b("5").not().to_string_radix(10), "-6");
-        assert_eq!(b("-1").as_uint_n(8).to_string_radix(10), "255");
+        assert_eq!(b("-1").as_uint_n(8).unwrap().to_string_radix(10), "255");
         assert_eq!(b("255").as_int_n(8).to_string_radix(10), "-1");
         assert_eq!(b("128").as_int_n(8).to_string_radix(10), "-128");
         assert_eq!(BigInt::from_f64(1e20).unwrap().to_string_radix(10), "100000000000000000000");
@@ -372,6 +395,10 @@ mod tests {
         assert_eq!(b("10").cmp_f64(10.5), Some(Ordering::Less));
         assert_eq!(b("-10").cmp_f64(-10.5), Some(Ordering::Greater));
         assert!(BigInt::parse("12x").is_none());
+        // Up to a size, and at once.
+        let e = b("12").pow(&b("1552")).unwrap();
+        assert!(b("2").pow(&e).is_none() && b("12").pow(&b("2408704")).is_none() && b("2").pow(&b("1048575")).is_some());
+        assert!(e.as_uint_n(usize::MAX).is_some() && e.neg().as_uint_n(usize::MAX).is_none() && e.neg().as_int_n(usize::MAX) == e.neg());
         assert_eq!(b("  -42 ").to_string_radix(10), "-42");
     }
 }

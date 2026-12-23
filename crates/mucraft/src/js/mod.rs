@@ -2023,7 +2023,7 @@ impl Interp {
         let r = match op {
             "+" => x.add(y),
             "-" => x.sub(y),
-            "*" => x.mul(y),
+            "*" => x.mul(y).ok_or_else(|| self.make_error("RangeError", "maximum BigInt size exceeded"))?,
             "/" | "%" => match x.divrem(y) {
                 Some((q, r)) => {
                     if op == "/" {
