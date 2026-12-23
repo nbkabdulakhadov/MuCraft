@@ -61,6 +61,24 @@ with mucraft.open("letter.docx") as doc:
     doc.save("draft.pdf")
 ```
 
+## From C# and other languages of .NET
+
+The package `MuCraft` is made of that library and `LibraryImport`, for .NET 8 and later, also with Native AOT. [Its own page](../bindings/csharp/README.md) says more.
+
+```csharp
+using MuCraft;
+
+using var doc = Document.Open("letter.docx");
+Console.WriteLine(doc.GetText());
+using (var page = doc[0])
+using (var picture = page.Render(dpi: 150))
+    picture.Save("page.png");
+doc.Apply(new("stamp-text") { ["text"] = "DRAFT", ["position"] = "center" });
+doc.Save("draft.pdf");
+```
+
+`tools/bindtest.sh` tries all three: each opens, draws, merges, signs and converts documents.
+
 ## Source layout
 
 ```
@@ -86,6 +104,6 @@ crates/mucraft/src/
   util/     code pages, JSON, files, the HTTP client
 crates/mucraft-cli/   the `mucraft` tool
 crates/mucraft-capi/  the library for C: `include/mucraft.h` and its functions
-bindings/ what uses that library: c (a test), python
+bindings/ what uses that library: c (a test), python, csharp
 tools/    mkpdf.py (feature test PDFs), corpus.py (gets the test files), pixeldiff.py (pages against MuPDF and PDFium), fuzz.py, bench.py (speed against mutool), bindtest.sh (the bindings)
 ```

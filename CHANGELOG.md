@@ -55,6 +55,7 @@ Nothing has been released yet: all of this will be version 0.1.0. Details of eac
 
 - A C library with `mucraft.h`: opening, drawing, text, search and conversion of documents, and all operations on PDF files, with progress and cancelling.
 - A Python package with the names of PyMuPDF, made of that library and `ctypes`.
+- A NuGet package for .NET 8 and later, with spans over the memory of the library.
 
 ### Not included
 

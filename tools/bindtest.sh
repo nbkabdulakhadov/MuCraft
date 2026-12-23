@@ -2,8 +2,9 @@
 # The smoke tests of the bindings: tools/bindtest.sh [c] [python] [csharp]
 #
 # Each opens, draws, merges, signs and converts documents with the library
-# that MUCRAFT_LIB names, or target/release has. The key that they sign with
-# is made here and gone afterwards.
+# that MUCRAFT_LIB names, or target/release has. With PACKAGES, a folder,
+# Python and C# use the wheel and the NuGet package that are in it instead.
+# The key that they sign with is made here and gone afterwards.
 set -e
 cd "$(dirname "$0")/.."
 case "$(uname -s)" in
@@ -12,8 +13,14 @@ case "$(uname -s)" in
     *) name=libmucraft.so ;;
 esac
 lib=${MUCRAFT_LIB:-$PWD/target/release/$name}
-[ -f "$lib" ] || { echo "no $lib: cargo build --release -p mucraft-capi"; exit 1; }
-export MUCRAFT_LIB="$lib"
+if [ -n "$PACKAGES" ]; then
+    unset MUCRAFT_LIB
+elif [ -f "$lib" ]; then
+    export MUCRAFT_LIB="$lib"
+else
+    echo "no $lib: cargo build --release -p mucraft-capi"
+    exit 1
+fi
 T=$(mktemp -d)
 trap 'rm -r "$T"' EXIT
 # Programs of Windows do not know the folders of its shell.
@@ -32,8 +39,26 @@ for what; do
             # The header is one for C++, too.
             ${CXX:-c++} -x c++ -fsyntax-only $flags bindings/c/smoke.c
             ;;
-        python) ${PYTHON:-python3} bindings/python/tests/smoke.py "$T/me.p12" secret ;;
-        csharp) dotnet run --project bindings/csharp/Smoke -c Release -- "$T/me.p12" secret ;;
+        python)
+            python=${PYTHON:-python3}
+            [ -z "$PACKAGES" ] || {
+                $python -m venv "$T/venv"
+                python=$(ls "$T"/venv/bin/python "$T"/venv/Scripts/python.exe 2>/dev/null || true)
+                "$python" -m pip install -q --disable-pip-version-check --no-index --find-links "$PACKAGES" mucraft
+            }
+            "$python" bindings/python/tests/smoke.py "$T/me.p12" secret
+            ;;
+        csharp)
+            # Without the servers that dotnet leaves behind.
+            export MSBUILDDISABLENODEREUSE=1 UseSharedCompilation=false DOTNET_CLI_TELEMETRY_OPTOUT=1
+            set -- run --project bindings/csharp/Smoke -c Release
+            [ -z "$PACKAGES" ] || {
+                # A cache of its own: the version stays the same while the package changes.
+                version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+                set -- "$@" "-p:MuCraftPackage=$version" "-p:RestoreAdditionalProjectSources=$PACKAGES" "-p:RestorePackagesPath=$T/nuget" "-p:RestoreFallbackFolders=${NUGET_PACKAGES:-$HOME/.nuget/packages}"
+            }
+            dotnet "$@" -- "$T/me.p12" secret
+            ;;
         *) echo "$what? c, python or csharp"; exit 1 ;;
     esac
 done

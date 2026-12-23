@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+    <LangVersion>12</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <PackageId>MuCraft</PackageId>
+    <!-- The version is that of Cargo.toml. -->
+    <Version>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)../../../Cargo.toml')), 'version = "([^"]+)"').Groups[1].Value)</Version>
+    <Authors>MuCraft contributors</Authors>
+    <Description>Reads, draws, converts, changes and signs PDF, Office and many other documents. One library without dependencies.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/nbkabdulakhadov/MuCraft</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/nbkabdulakhadov/MuCraft</RepositoryUrl>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>pdf;docx;xlsx;pptx;html;convert;render;sign;merge;text</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="../README.md" Pack="true" PackagePath="/" />
+    <None Include="../../../THIRD_PARTY.md" Pack="true" PackagePath="/" />
+    <!-- The libraries of all systems, as RID/native/FILE. -->
+    <None Include="../runtimes/**" Pack="true" PackagePath="runtimes" />
+  </ItemGroup>
+
+</Project>
