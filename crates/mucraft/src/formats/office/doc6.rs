@@ -1,7 +1,7 @@
 //! Word 6 and Word 95 documents: their formatting is rewritten with the
 //! property codes of Word 97, and [`super::doc`] does the rest.
 
-use super::doc::{fkp, Font, Parts, Piece, Span, Style};
+use super::doc::{fkp, Font, Parts, Piece, Span, Style, HEADERS};
 use super::escher::{u16_at, u32_at};
 use crate::error::{Error, Result};
 
@@ -106,7 +106,8 @@ fn known(op: u8) -> Option<(Size, u16)> {
         147 => (Fixed(1), 0x300E),
         148 | 149 => (Fixed(2), 0),
         150 => (Fixed(1), 0x3011),
-        151..=153 => (Fixed(1), 0),
+        151 | 152 => (Fixed(1), 0),
+        153 => (Fixed(1), HEADERS),
         154 | 155 => (Fixed(2), 0),
         156 => (Fixed(2), 0xB017),
         157 => (Fixed(2), 0xB018),
@@ -260,6 +261,7 @@ pub fn parts(main: Vec<u8>) -> Result<Parts> {
         main.get(a..a.saturating_add(n).min(main.len())).unwrap_or(&[])
     };
     p.facing = at(31).first().is_some_and(|b| b & 1 != 0);
+    p.add_spaces = true;
     // Fast-saved files have their text in pieces.
     let clx = at(33);
     let mut pieces: Vec<Piece> = Vec::new();

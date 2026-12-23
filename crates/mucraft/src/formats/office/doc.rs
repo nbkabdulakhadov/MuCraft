@@ -1260,8 +1260,10 @@ impl Doc {
         w.even_odd = self.d.facing;
         w.add_spaces = self.d.add_spaces;
         let sections = std::mem::take(&mut self.d.sections);
-        // Headers: six for separators, then six for each section.
+        // Headers: six for separators, then six for each section; before
+        // Word 97 only those that a section has.
         let heads = self.d.plc(11, 0).0;
+        let mut head = if self.d.old { self.d.place(31).get(1).map_or(0, |b| b.count_ones() as usize) } else { 6 };
         let base = self.d.counts[0] + self.d.counts[1];
         let mut set = ([None; 3], [None; 3]);
         let mut from = 0;
@@ -1271,8 +1273,13 @@ impl Doc {
             let (to, g) = sections.get(i).cloned().unwrap_or((end, Vec::new()));
             let to = if i + 1 == n { end } else { to.min(end) };
             let mut s = section(&g);
-            for (first, footer, slot) in [(6, false, 1), (7, false, 2), (8, true, 1), (9, true, 2), (10, false, 0), (11, true, 0)] {
-                let at = first + 6 * i;
+            let has = if self.d.old { sprms(&g).filter(|p| p.0 == HEADERS).last().map_or(0, |p| p.1[0]) } else { 0x3F };
+            for (bit, footer, slot) in [(0, false, 1), (1, false, 2), (2, true, 1), (3, true, 2), (4, false, 0), (5, true, 0)] {
+                if has >> bit & 1 == 0 {
+                    continue;
+                }
+                let at = head;
+                head += 1;
                 if let (Some(&a), Some(&b)) = (heads.get(at), heads.get(at + 1)) {
                     if b > a {
                         w.open();
@@ -1346,7 +1353,8 @@ impl Doc {
             }
             self.runs(w, &text[i..e], from + i as u32, &style, &mut fields, shapes, kind);
             let mut para = p.p.clone();
-            para.frame = p.frame.clone();
+            // In a table it is the table that has the place.
+            para.frame = p.frame.clone().filter(|_| level == 0);
             w.para(&para, &end_chars.c);
             if mark == 7 || p.inner_cell {
                 tables.cell(w);
@@ -1648,7 +1656,7 @@ fn form_field(d: &[u8]) -> Option<String> {
     let bits = u16_at(d, 4);
     let mut p = 10;
     // Texts have a zero at their end, those of lists have none.
-    let mut text = |p: &mut usize, end: usize| {
+    let text = |p: &mut usize, end: usize| {
         let n = u16_at(d, *p) as usize;
         let t: Vec<u16> = d.get(*p + 2..).unwrap_or(&[]).chunks_exact(2).take(n).map(|b| u16_at(b, 0)).collect();
         *p += 2 + 2 * n + end;
@@ -1705,6 +1713,9 @@ fn tabs(list: &mut Vec<TabStop>, v: &[u8], close: bool) {
     }
     list.sort_by(|a, b| a.at.total_cmp(&b.at));
 }
+
+/// Which headers a section has before Word 97, a number of our own.
+pub const HEADERS: u16 = 0x30FF;
 
 fn section(g: &[u8]) -> Section {
     let mut s = Section { margin: [72.0, 90.0, 72.0, 90.0], ..Section::default() };

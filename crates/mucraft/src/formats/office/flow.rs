@@ -305,6 +305,7 @@ pub struct Filler<'a> {
     notes_h: f32,
     pager: Option<Pager<'a>>,
     add_spaces: bool,
+    over: bool,
 }
 
 /// What the layout of a document has in common.
@@ -313,6 +314,8 @@ pub struct Rules<'a> {
     pub notes: &'a [Flow],
     /// Spaces after and before paragraphs add up.
     pub add_spaces: bool,
+    /// Text goes over objects, not around them.
+    pub over: bool,
 }
 
 /// Room for the line above the notes.
@@ -356,6 +359,7 @@ impl<'a> Filler<'a> {
             notes_h: 0.0,
             pager: None,
             add_spaces: rules.add_spaces,
+            over: rules.over,
         }
     }
 
@@ -637,13 +641,27 @@ impl<'a> Filler<'a> {
                 gap = self.gap(p);
             }
         }
+        // An object that would push its own text to the next page goes there
+        // with it.
+        let (left, right) = (self.x0 + sides.0, self.x1 - sides.1);
+        let line = p.lines.first().map_or(0.0, |l| l.height - l.spare);
+        let own = |a: &Anchor, top: f32| {
+            let (x, y) = self.area.place(a, top);
+            a.wrap == Wrap::TopBottom && a.down.0 == Rel::Paragraph && x < right && x + a.w > left && y + a.h + line > self.bottom - self.notes_h + 0.05
+        };
+        if self.bottom.is_finite() && !self.empty && p.anchors.iter().any(|a| own(a, self.y + gap)) {
+            self.next_column(false);
+            gap = self.gap(p);
+        }
         self.y += gap;
         let mut para_top = self.y;
         // Objects that text wraps around take their place first.
         for a in p.anchors.iter().filter(|a| a.wrap != Wrap::None) {
             let (x, y) = self.area.place(a, para_top);
             let [t, r, b, l] = a.dist;
-            self.holes.push(Hole { r: Rect::new(x - l, y - t, x + a.w + r, y + a.h + b), full: a.wrap == Wrap::TopBottom });
+            if !self.over {
+                self.holes.push(Hole { r: Rect::new(x - l, y - t, x + a.w + r, y + a.h + b), full: a.wrap == Wrap::TopBottom });
+            }
             self.floats.push((a.clone(), para_top));
         }
         self.y += edge(top_edge);
@@ -783,7 +801,9 @@ impl<'a> Filler<'a> {
             let top = self.y;
             let (x, y) = self.area.place(a, top);
             let [dt, dr, db, dl] = a.dist;
-            self.holes.push(Hole { r: Rect::new(x - dl, y - dt, x + a.w + dr, y + a.h + db), full: false });
+            if !self.over {
+                self.holes.push(Hole { r: Rect::new(x - dl, y - dt, x + a.w + dr, y + a.h + db), full: false });
+            }
             self.floats.push((a.clone(), top));
             return;
         }

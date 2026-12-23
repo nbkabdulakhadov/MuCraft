@@ -519,6 +519,11 @@ impl Word {
         para_props(&mut self.story.body, p);
         self.story.body.push_str("<rPr>");
         char_props(&mut self.story.body, end);
+        if let Some((gone, by)) = &end.change {
+            self.story.body.push_str(if *gone { "<del author=\"" } else { "<ins author=\"" });
+            escape(&mut self.story.body, by);
+            self.story.body.push_str("\"/>");
+        }
         self.story.body.push_str("</rPr>");
         self.story.last = Some(self.story.body.len());
         self.story.body.push_str("</pPr>");

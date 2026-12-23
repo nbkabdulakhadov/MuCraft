@@ -1559,4 +1559,10 @@ mod tests {
         assert!(t.trim_end().ends_with("1 the note"), "{t}");
         assert!(d.text(1).starts_with("Page 2\nnext"), "{}", d.text(1));
     }
+
+    #[test]
+    fn deleted_paragraphs() {
+        let d = open(r"{\rtf1\pard one\par{\deleted gone\par}two\par}");
+        assert_eq!(d.text(0).trim_end(), "one\ntwo");
+    }
 }

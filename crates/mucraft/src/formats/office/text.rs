@@ -164,6 +164,18 @@ pub struct LineStyle {
     pub gap_above: bool,
 }
 
+impl LineStyle {
+    /// The tab stop after `x`; the end of a hanging indent is one, too.
+    fn stop(&self, x: f32) -> Option<Tab> {
+        let stop = self.tabs.iter().filter(|t| t.align != TabAlign::Bar && t.at > x + 0.01).min_by(|a, b| a.at.total_cmp(&b.at)).copied();
+        let hang = (self.first < 0.0 && self.left > x + 0.01).then_some(Tab { at: self.left, align: TabAlign::Left, leader: None });
+        match (stop, hang) {
+            (Some(t), Some(h)) => Some(if h.at < t.at { h } else { t }),
+            (t, h) => t.or(h),
+        }
+    }
+}
+
 impl Default for LineStyle {
     fn default() -> Self {
         LineStyle { align: Align::Left, left: 0.0, right: 0.0, first: 0.0, line: Spacing::Times(1.0), tabs: Vec::new(), tab: 36.0, rtl: false, nowrap: false, gap_above: false }
@@ -660,14 +672,9 @@ impl Shaped {
     /// Width of the tab at cell `k`, which starts at `x`; `None` when there
     /// is no stop before the right edge.
     fn tab_width(&self, ls: &LineStyle, k: usize, x: f32, right: f32, full: f32) -> Option<f32> {
-        let stop = ls.tabs.iter().filter(|t| t.align != TabAlign::Bar && t.at > x + 0.01).min_by(|a, b| a.at.total_cmp(&b.at)).copied();
-        // The end of a hanging indent is a stop, too.
-        let hang = (ls.first < 0.0 && ls.left > x + 0.01).then_some(ls.left);
-        let (at, align) = match (stop, hang) {
-            (Some(t), Some(h)) if h < t.at => (h, TabAlign::Left),
-            (Some(t), _) => (t.at, t.align),
-            (None, Some(h)) => (h, TabAlign::Left),
-            _ => {
+        let (at, align) = match ls.stop(x) {
+            Some(t) => (t.at, t.align),
+            None => {
                 let d = ls.tab.max(1.0);
                 let after = ls.tabs.iter().map(|t| t.at).fold(0.0, f32::max).max(x);
                 let mut at = ((after / d + 1e-3).floor() + 1.0) * d;
@@ -909,8 +916,7 @@ impl Shaped {
     /// A tab: its leader characters and, when underlined, its line.
     fn leader(&self, ls: &LineStyle, c: &Cell, x: f32, w: f32, line: &mut Line) {
         let style = &self.styles[c.style as usize];
-        let at = x + w - line.x0;
-        let leader = ls.tabs.iter().filter(|t| t.leader.is_some()).find(|t| t.at >= x - 0.5 && (t.at - at).abs() < 400.0 && t.at + 0.5 >= at).and_then(|t| t.leader);
+        let leader = ls.stop(x - line.x0).and_then(|t| t.leader);
         let mut frag = Frag { x, width: w, face: style.face.clone(), style: style.clone(), size: style.size, glyphs: Vec::new(), text: "\t".into() };
         if let Some((l, (g, a))) = leader.and_then(|l| Some((l, style.face.glyph(l)?))) {
             let a = (a * style.size).max(0.5);

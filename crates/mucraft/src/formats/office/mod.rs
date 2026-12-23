@@ -459,6 +459,30 @@ mod tests {
         let alone = square.replace("wrapSquare", "wrapTopAndBottom");
         let d = docx(&format!("<w:p><w:pPr><w:ind w:left='2000'/></w:pPr>{alone}<w:r><w:t>text</w:t></w:r></w:p>{}{PAGE}", p("more")), &[]);
         assert!(find(&d, 0, "text").1 < 45.0 && find(&d, 0, "more").1 > 55.0);
+        // One that has no room above the page's end takes its text along.
+        let tall = alone.replace("cy='254000'", "cy='1016000'");
+        let d = docx(&format!("{}<w:p>{tall}<w:r><w:t>text</w:t></w:r></w:p>{PAGE}", p("first").repeat(5)), &[]);
+        assert_eq!(d.pages.len(), 2);
+        assert!(find(&d, 1, "text").1 > find(&d, 1, "inside").1 + 60.0);
+    }
+
+    #[test]
+    fn leaders_are_those_of_the_stop() {
+        let tabs = "<w:pPr><w:tabs><w:tab w:val='left' w:pos='600'/><w:tab w:val='left' w:pos='1400' w:leader='dot'/></w:tabs></w:pPr>";
+        let d = docx(&format!("<w:p>{tabs}<w:r><w:t>a</w:t><w:tab/><w:t>b</w:t><w:tab/><w:t>c</w:t></w:r></w:p>{PAGE}"), &[]);
+        fn dots(items: &[Draw], out: &mut Vec<bool>) {
+            for d in items {
+                match d {
+                    Draw::Text { frag, .. } if frag.text == "\t" => out.push(!frag.glyphs.is_empty()),
+                    Draw::Group { items, .. } => dots(items, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        dots(&d.pages[0].items, &mut out);
+        assert_eq!(out.iter().filter(|d| **d).count(), 1, "{out:?}");
+        assert!(find(&d, 0, "c").0 - find(&d, 0, "b").0 == 40.0);
     }
 
     /// Opens a presentation with one slide, its layout and its master.

@@ -58,13 +58,6 @@ pub(super) struct Part<'a> {
     note: Option<&'a str>,
 }
 
-impl Part<'_> {
-    /// How text goes around an object: in headers and footers, over it.
-    fn wrap(&self, asked: Wrap) -> Wrap {
-        if self.page.is_some() { Wrap::None } else { asked }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct PageNumbers<'a> {
     page: &'a str,
@@ -699,7 +692,7 @@ impl<'a> Doc<'a> {
     }
 
     pub(super) fn rules(&self) -> Rules<'static> {
-        Rules { notes: &[], add_spaces: self.add_spaces }
+        Rules { add_spaces: self.add_spaces, ..Rules::default() }
     }
 
     /// The DrawingML fill within an element.
@@ -817,7 +810,8 @@ impl<'a> Doc<'a> {
     fn flow(&self, e: &El<'a>, width: f32, part: &Part<'_>, base: &Base<'a>) -> Flow {
         let mut blocks: Vec<Block> = flatten(&e.content()).into_iter().flat_map(|b| self.block(b, width, part, base)).collect();
         attach_frames(&mut blocks);
-        flow::fill(&blocks, width, self.rules())
+        // In headers and footers text goes over objects.
+        flow::fill(&blocks, width, Rules { over: part.page.is_some(), ..self.rules() })
     }
 
     pub(super) fn block(&self, e: El<'a>, width: f32, part: &Part<'_>, base: &Base<'a>) -> Vec<Block> {
@@ -1394,7 +1388,7 @@ impl<'a> Doc<'a> {
             draws: Arc::new(draws),
             across,
             down,
-            wrap: part.wrap(wrap.unwrap_or(Wrap::None)),
+            wrap: wrap.unwrap_or(Wrap::None),
             dist: ["distT", "distR", "distB", "distL"].map(|n| emu(o, n)),
             behind: o.flag("behindDoc") == Some(true),
             z: o.num("relativeHeight").unwrap_or(0),
@@ -1584,11 +1578,11 @@ impl<'a> Doc<'a> {
                 draws: Arc::new(draws),
                 across: (rel("mso-position-horizontal-relative", Rel::Column), align("mso-position-horizontal", x)),
                 down: (rel("mso-position-vertical-relative", Rel::Paragraph), align("mso-position-vertical", y)),
-                wrap: part.wrap(match wrap {
+                wrap: match wrap {
                     Some("square" | "tight" | "through") => Wrap::Square,
                     Some("topAndBottom") => Wrap::TopBottom,
                     _ => Wrap::None,
-                }),
+                },
                 dist: [0.0, 9.0, 0.0, 9.0],
                 behind: z < 0,
                 z,
