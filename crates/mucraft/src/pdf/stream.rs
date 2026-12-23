@@ -43,9 +43,20 @@ fn filter_list(d: &Dict, res: &dyn Fn(&Object) -> Object) -> Vec<(Vec<u8>, Optio
         Object::Array(a) => a.iter().filter_map(|x| res(x).as_name().map(|n| n.to_vec())).collect(),
         _ => vec![],
     };
+    // Numbers of the parameters may be objects, too.
+    let own = |d: &Dict| {
+        let mut own = d.clone();
+        for (k, v) in d.iter().filter(|(_, v)| matches!(v, Object::Ref(_))) {
+            let v = res(v);
+            if matches!(v, Object::Int(_) | Object::Real(_) | Object::Bool(_)) {
+                own.set(k.as_bytes(), v);
+            }
+        }
+        own
+    };
     let params: Vec<Option<Dict>> = match &p {
-        Object::Dict(dd) => vec![Some((**dd).clone())],
-        Object::Array(a) => a.iter().map(|x| res(x).as_dict().cloned()).collect(),
+        Object::Dict(d) => vec![Some(own(d))],
+        Object::Array(a) => a.iter().map(|x| res(x).as_dict().map(own)).collect(),
         _ => vec![],
     };
     names.into_iter().enumerate().map(|(i, n)| (n, params.get(i).cloned().flatten())).collect()
@@ -203,4 +214,29 @@ pub fn decode_with_dict(doc: &Document, d: &Dict, raw: Vec<u8>, stop_at_image: b
         data = apply_one(name, params, data, &globals)?;
     }
     Ok((data, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pdf::object::ObjRef;
+
+    #[test]
+    fn parameters_that_are_objects() {
+        let mut p = Dict::default();
+        p.set(b"Columns", Object::Ref(ObjRef { num: 7, gen: 0 }));
+        p.set(b"JBIG2Globals", Object::Ref(ObjRef { num: 8, gen: 0 }));
+        let mut d = Dict::default();
+        d.set(b"Filter", Object::Name(crate::pdf::object::Name::new(b"CCITTFaxDecode")));
+        d.set(b"DecodeParms", Object::from(p));
+        let list = filter_list(&d, &|o| match o {
+            Object::Ref(r) if r.num == 7 => Object::Int(4416),
+            Object::Ref(_) => Object::Null,
+            o => o.clone(),
+        });
+        let p = list[0].1.as_ref().unwrap();
+        assert_eq!(p.get_int(b"Columns"), Some(4416));
+        // What is not a number stays a reference.
+        assert!(matches!(p.get(b"JBIG2Globals"), Some(Object::Ref(_))));
+    }
 }
