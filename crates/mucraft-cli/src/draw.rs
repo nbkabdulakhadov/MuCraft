@@ -190,24 +190,34 @@ pub fn render_pages(pages: &[usize], threads: usize, render: &(dyn Fn(usize, Vec
 }
 
 /// Writes what `text` says of pages, between a head and a tail, to the
-/// output file or the standard output. Pages are read on all cores.
+/// output file or the standard output. Pages are read on all cores, and what
+/// is ready goes out as soon as all before it has.
 fn write_texts(pages: &[usize], a: &Args, head: &str, text: &(dyn Fn(usize) -> Option<String> + Sync), tail: &str) {
     let total = if a.threads > 0 { a.threads } else { std::thread::available_parallelism().map_or(1, |n| n.get()) };
     let workers = total.min(pages.len().div_ceil(2).max(1));
     // A few pages at a time, so that threads seldom meet.
     let step = (pages.len() / (workers * 16)).clamp(1, 32);
-    let parts: Vec<std::sync::OnceLock<String>> = pages.chunks(step).map(|_| Default::default()).collect();
+    let file = a.out.as_deref().filter(|o| *o != "-");
+    // The file that is read is not written before the end.
+    let real = |f: &str| std::fs::canonicalize(f).ok();
+    let waits = file.is_some_and(|o| real(o).is_some_and(|o| Some(o) == real(&a.file)));
+    let out = Mutex::new(Texts { file, head, out: None, next: 0, ready: Default::default() });
+    let fine = |r: std::io::Result<()>| {
+        if let Err(e) = r {
+            eprintln!("error: writing the text: {e}");
+            exit(1)
+        }
+    };
     let next = std::sync::atomic::AtomicUsize::new(0);
     let work = || loop {
         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(cell) = parts.get(i) else { break };
-        let mut out = String::new();
-        for &p in pages[i * step..].iter().take(step) {
-            if let Some(t) = text(p) {
-                out.push_str(&t);
-            }
+        let Some(pages) = pages.chunks(step).nth(i) else { break };
+        let t: String = pages.iter().filter_map(|&p| text(p)).collect();
+        let mut out = out.lock().unwrap();
+        out.ready.insert(i, t);
+        if !waits {
+            fine(out.write());
         }
-        let _ = cell.set(out);
     };
     std::thread::scope(|s| {
         for _ in 1..workers {
@@ -215,16 +225,39 @@ fn write_texts(pages: &[usize], a: &Args, head: &str, text: &(dyn Fn(usize) -> O
         }
         work();
     });
-    let parts: Vec<&[u8]> = [head.as_bytes()].into_iter().chain(parts.iter().filter_map(|p| p.get()).map(|p| p.as_bytes())).chain([tail.as_bytes()]).collect();
-    let r = match a.out.as_ref().filter(|o| *o != "-") {
-        Some(o) => mucraft::util::file::write(std::path::Path::new(o), &parts),
-        None => {
-            let mut o = std::io::stdout().lock();
-            parts.iter().try_for_each(|p| o.write_all(p)).and_then(|_| o.flush())
+    let mut out = out.into_inner().unwrap();
+    fine(out.write().and_then(|_| {
+        let Some(o) = &mut out.out else { return Ok(()) };
+        o.write_all(tail.as_bytes())?;
+        o.flush()
+    }));
+}
+
+struct Texts<'a> {
+    /// None: the standard output.
+    file: Option<&'a str>,
+    head: &'a str,
+    out: Option<Box<dyn Write + Send>>,
+    /// The part that comes next, and those that are ready.
+    next: usize,
+    ready: std::collections::BTreeMap<usize, String>,
+}
+
+impl Texts<'_> {
+    /// Writes the parts whose turn it is.
+    fn write(&mut self) -> std::io::Result<()> {
+        if self.out.is_none() {
+            let mut o: Box<dyn Write + Send> = match self.file {
+                Some(f) => Box::new(std::fs::File::create(f)?),
+                None => Box::new(std::io::stdout()),
+            };
+            o.write_all(self.head.as_bytes())?;
+            self.out = Some(o);
         }
-    };
-    if let Err(e) = r {
-        eprintln!("error: writing the text: {e}");
-        exit(1)
+        while let (Some(o), Some(t)) = (&mut self.out, self.ready.remove(&self.next)) {
+            o.write_all(t.as_bytes())?;
+            self.next += 1;
+        }
+        Ok(())
     }
 }

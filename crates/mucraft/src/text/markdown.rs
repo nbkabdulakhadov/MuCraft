@@ -375,7 +375,7 @@ impl Maker<'_> {
         let blank = c.text.trim().is_empty();
         match runs.last_mut() {
             Some(l) if blank || (l.bold, l.italic, l.mono, l.link) == (look.bold, look.italic, look.mono, link) => l.text.push_str(&c.text),
-            _ => runs.push(Run { text: c.text.clone(), bold: look.bold, italic: look.italic, mono: look.mono, link }),
+            _ => runs.push(Run { text: c.text.to_string(), bold: look.bold, italic: look.italic, mono: look.mono, link }),
         }
     }
 

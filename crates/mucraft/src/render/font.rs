@@ -17,8 +17,9 @@ use crate::geom::Matrix;
 use crate::pdf::document::Document;
 use crate::pdf::object::{Dict, Object};
 use crate::raster::path::Path;
+use crate::util::letters::Letters;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 // ---------------------------------------------------------------------------
 // Font programs
@@ -258,7 +259,7 @@ pub struct PdfFont {
     /// For the characters that a substitute lacks.
     fallback: Option<Arc<FontProgram>>,
     /// It as a font of its own.
-    spare: std::sync::OnceLock<Arc<PdfFont>>,
+    spare: OnceLock<Arc<PdfFont>>,
     pub embedded: bool,
     /// Glyph units -> em.
     pub matrix: Matrix,
@@ -267,6 +268,8 @@ pub struct PdfFont {
     code_to_gid: Vec<u32>,
     widths: Vec<f32>,
     names: Vec<Option<String>>,
+    /// What the codes of one byte stand for, as far as it was asked for.
+    said: OnceLock<Box<[OnceLock<Option<Letters>>]>>,
     cid: Option<CidInfo>,
     to_unicode: Option<Arc<CMap>>,
     pub type3: Option<Type3Font>,
@@ -342,6 +345,7 @@ impl PdfFont {
             outlines: Mutex::default(),
             hscale: Vec::new(),
             clusters: Mutex::default(),
+            said: OnceLock::new(),
         }
     }
 
@@ -603,6 +607,7 @@ impl PdfFont {
             outlines: Mutex::new(Default::default()),
             hscale,
             clusters: Mutex::default(),
+            said: OnceLock::new(),
         })
     }
 
@@ -660,6 +665,7 @@ impl PdfFont {
             outlines: Mutex::new(Default::default()),
             hscale: vec![1.0; 256],
             clusters: Mutex::default(),
+            said: OnceLock::new(),
         })
     }
 
@@ -804,6 +810,7 @@ impl PdfFont {
             outlines: Mutex::new(Default::default()),
             hscale: Vec::new(),
             clusters: Mutex::default(),
+            said: OnceLock::new(),
         })
     }
 
@@ -964,7 +971,15 @@ impl PdfFont {
     }
 
     /// Unicode text for a character code.
-    pub fn unicode(&self, code: u32, len: usize) -> Option<String> {
+    pub fn unicode(&self, code: u32, len: usize) -> Option<Letters> {
+        if self.cid.is_some() || code > 255 || len != 1 {
+            return self.find_unicode(code, len);
+        }
+        let all = self.said.get_or_init(|| (0..256).map(|_| OnceLock::new()).collect());
+        all[code as usize].get_or_init(|| self.find_unicode(code, len)).clone()
+    }
+
+    fn find_unicode(&self, code: u32, len: usize) -> Option<Letters> {
         if let Some(tu) = &self.to_unicode {
             if let Some(s) = tu.code_to_unicode(code, len) {
                 return Some(s);
@@ -975,15 +990,15 @@ impl PdfFont {
                 if let Some(n) = self.names.get(code as usize).and_then(|n| n.as_deref()) {
                     if self.name.to_ascii_lowercase().contains("dingbats") {
                         if let Some(c) = glyphlist::zapf_name_to_unicode(n) {
-                            return Some(c.to_string());
+                            return Some(c.into());
                         }
                     }
                     if let Some(u) = glyphlist::name_to_unicode(n) {
-                        return Some(u);
+                        return Some(u.as_str().into());
                     }
                 }
                 if (32..127).contains(&code) {
-                    return char::from_u32(code).map(|c| c.to_string());
+                    return char::from_u32(code).map(Letters::from);
                 }
                 None
             }
@@ -991,7 +1006,7 @@ impl PdfFont {
                 // Unicode-based CMaps (UniXXX-UCS2/UTF16) map codes to Unicode directly.
                 let n = c.cmap.name();
                 if n.contains("UCS2") || n.contains("UTF16") {
-                    return char::from_u32(code).map(|c| c.to_string());
+                    return char::from_u32(code).map(Letters::from);
                 }
                 let cid = c.cmap.code_to_cid(code, len)?;
                 if let (Some(o), None) = (&c.order, &c.cid_unicode) {
@@ -1000,13 +1015,13 @@ impl PdfFont {
                     // tells.
                     let gid = c.cid_to_gid.as_ref().map_or(cid, |m| m.get(cid as usize).map_or(0, |g| *g as u32));
                     let known = if c.is_unicode && c.cid_to_gid.is_some() { None } else { o.character(gid) };
-                    return known.or_else(|| char::from_u32(code).filter(|_| c.is_unicode)).map(|c| c.to_string());
+                    return known.or_else(|| char::from_u32(code).filter(|_| c.is_unicode)).map(Letters::from);
                 }
                 // The collection's CID to Unicode table.
                 let t = c.cid_unicode.as_ref()?;
                 let ch = t.get(cid as usize).copied().filter(|&u| u != 0).and_then(char::from_u32)?;
                 // Vertical variants read as the ordinary characters.
-                Some(fontsub::horizontal_form(ch).unwrap_or(ch).to_string())
+                Some(fontsub::horizontal_form(ch).unwrap_or(ch).into())
             }
         }
     }

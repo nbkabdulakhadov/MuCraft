@@ -15,10 +15,12 @@ use crate::raster::stroke::StrokeState;
 use crate::render::device::{Device, PaintState, TextRun};
 use crate::render::image::Image;
 use crate::render::shading::Shading;
+use crate::util::letters::Letters;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct TextChar {
-    pub text: String,
+    pub text: Letters,
     /// Origin (baseline start) in device space.
     pub x: f32,
     pub y: f32,
@@ -27,7 +29,7 @@ pub struct TextChar {
     pub y1: f32,
     /// Font size in device units.
     pub size: f32,
-    pub font: String,
+    pub font: Arc<str>,
 }
 
 impl TextChar {
@@ -73,15 +75,17 @@ impl TextDevice {
         if self.no_artifacts && self.artifacts > 0 {
             return;
         }
+        let font = match self.chars.last() {
+            Some(c) if *c.font == *run.font.name => c.font.clone(),
+            _ => run.font.name.as_str().into(),
+        };
+        self.chars.reserve(run.glyphs.len());
         for g in &run.glyphs {
-            let text = match run.font.unicode(g.code, g.len as usize) {
-                Some(t) => t,
-                None => continue,
-            };
+            let Some(text) = run.font.unicode(g.code, g.len as usize) else { continue };
             let (x, y) = g.trm.transform_xy(0.0, 0.0);
             let (x1, y1) = if run.wmode == 1 { g.trm.transform_xy(0.0, -g.adv) } else { g.trm.transform_xy(g.adv, 0.0) };
             let size = (g.trm.c * g.trm.c + g.trm.d * g.trm.d).sqrt();
-            self.chars.push(TextChar { text, x, y, x1, y1, size, font: run.font.name.clone() });
+            self.chars.push(TextChar { text, x, y, x1, y1, size, font: font.clone() });
         }
     }
 }

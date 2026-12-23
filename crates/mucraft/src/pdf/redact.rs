@@ -1523,7 +1523,7 @@ mod tests {
     /// The x of the first char of `word` (device space).
     fn x_of(doc: &Document, word: &str) -> f32 {
         let chars = crate::text::extract_chars(&doc.page(0).unwrap());
-        let s: String = chars.iter().map(|c| c.text.as_str()).collect();
+        let s: String = chars.iter().map(|c| &*c.text).collect();
         let i = s.find(word).unwrap();
         chars[s[..i].chars().count()].x
     }

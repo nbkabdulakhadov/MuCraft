@@ -11,6 +11,7 @@
 //! damage (missing `end...` keywords, wrong entry counts, odd-length or
 //! spaced hex strings, comments, mismatched source lengths) is tolerated.
 
+use crate::util::letters::Letters;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -738,7 +739,7 @@ impl CMap {
     /// bfrange mappings. When the CMap has no mappings of that length at
     /// all, mappings of other lengths are tried (ToUnicode CMaps often use a
     /// code length different from the font's).
-    pub fn code_to_unicode(&self, code: u32, len: usize) -> Option<String> {
+    pub fn code_to_unicode(&self, code: u32, len: usize) -> Option<Letters> {
         let exact = len.checked_sub(1).filter(|&i| i < 4);
         let hit = match exact {
             Some(i) if !self.uni[i].is_empty() => find(&self.uni[i], code),
@@ -746,8 +747,13 @@ impl CMap {
                 .filter(|&i| code <= max_code(i + 1))
                 .find_map(|i| find(&self.uni[i], code)),
         }?;
+        if let [u] = hit.val[..] {
+            if let Some(c) = u16::try_from(u as u32 + (code - hit.lo)).ok().and_then(|u| char::from_u32(u as u32)) {
+                return Some(c.into());
+            }
+        }
         let units = add_to_units(&hit.val, code - hit.lo);
-        Some(char::decode_utf16(units.iter().copied()).map(|r| r.unwrap_or('\u{FFFD}')).collect())
+        Some(char::decode_utf16(units.iter().copied()).map(|r| r.unwrap_or('\u{FFFD}')).collect::<String>().as_str().into())
     }
 }
 

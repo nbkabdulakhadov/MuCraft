@@ -234,7 +234,7 @@ impl Device for Ink {
             (self.from, self.to) = (self.from.min(x), self.to.max(x1));
             let said = run.font.unicode(g.code, g.len as usize);
             if g.gid == 0 && said.as_ref().is_some_and(|s| !s.trim().is_empty()) {
-                self.missing = said;
+                self.missing = said.map(|s| s.to_string());
             }
             if let Some(b) = run.font.outline(g.gid).map(|p| p.transformed_bounds(&g.trm)).filter(|b| b.height() > 0.0) {
                 (self.low, self.high) = (self.low.min(b.y0 - self.line), self.high.max(b.y1 - self.line));

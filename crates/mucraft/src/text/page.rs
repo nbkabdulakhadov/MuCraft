@@ -15,6 +15,7 @@ use crate::render::image::Image;
 use crate::render::shading::Shading;
 use crate::util::FxHashMap;
 use std::fmt::Write;
+use std::sync::Arc;
 
 /// How characters look.
 #[derive(Debug, Clone, PartialEq)]
@@ -189,7 +190,7 @@ impl Reader {
                 }
             };
             self.more.push((n as u32, (g.trm.c, g.trm.d), vertical));
-            self.chars.push(TextChar { text, x, y, x1, y1, size, font: String::new() });
+            self.chars.push(TextChar { text, x, y, x1, y1, size, font: Arc::default() });
         }
     }
 
@@ -208,7 +209,7 @@ impl Reader {
             let at = |(x, y): (f32, f32), k: f32| (x + up.0 * k, y + up.1 * k);
             let (a, b) = if space { ((c.x1, c.y1), (c.x1, c.y1)) } else { ((c.x, c.y), (c.x1, c.y1)) };
             let quad = [at(a, 0.8), at(b, 0.8), at(a, -0.2), at(b, -0.2)];
-            let text = if space { " ".to_string() } else { c.text.clone() };
+            let text = if space { " ".to_string() } else { c.text.to_string() };
             l.spans.last_mut()?.letters.push(Letter { text, x: a.0, y: a.1, quad });
         }
         l.bbox = Rect::around(l.spans.iter().flat_map(|s| &s.letters).flat_map(|l| l.quad));

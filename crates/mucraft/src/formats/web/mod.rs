@@ -1152,7 +1152,7 @@ mod tests {
         let mut texts = Vec::new();
         walk(&d.pages[0].items, &mut |i, m| {
             if let Item::Text { run, .. } = i {
-                let s: String = run.glyphs.iter().filter_map(|g| run.font.unicode(g.code, g.len as usize)).collect();
+                let s: String = run.glyphs.iter().filter_map(|g| run.font.unicode(g.code, g.len as usize)).map(|t| t.to_string()).collect();
                 texts.push((s, run.glyphs[0].trm.concat(m).f, run.glyphs[0].trm.concat(m).e));
             }
         });
