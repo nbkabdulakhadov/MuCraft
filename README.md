@@ -68,11 +68,11 @@ The server against Gotenberg 8.37, both on the same four cores, 32 clients at on
 
 | requests a second | Gotenberg | MuCraft, the build of its container |
 |---|---|---|
-| web page: an invoice | 22 | 1536 |
-| Word document of 2 pages | 8.8 | 611 |
-| Excel workbook | 11 | 4557 |
-| merging 10 PDF files | 234 | 619 |
-| nine different tasks mixed | 15.5 | 105 |
+| web page: an invoice | 22 | 1921 |
+| Word document of 2 pages | 8.8 | 642 |
+| Excel workbook | 11 | 4857 |
+| merging 10 PDF files | 234 | 696 |
+| nine different tasks mixed | 15.5 | 176 |
 | size of the image | 2.5 GB | 52 MB |
 
 All measurements, and how they were made: [docs/performance.md](docs/performance.md)
