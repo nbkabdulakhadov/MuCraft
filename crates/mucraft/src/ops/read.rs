@@ -1,6 +1,7 @@
 //! What files have in them, as JSON: the answers of the routes that read.
 
 use super::Json;
+use crate::formats::{AnyDocument, Heading};
 use crate::pdf::document::Document;
 use crate::pdf::object::{Dict, ObjRef, Object};
 use crate::pdf::{facts, files, forms};
@@ -35,6 +36,53 @@ pub fn metadata(d: &Document) -> Json {
         }
     }
     out
+}
+
+/// [`info`] of a document of any kind; those that are not PDF have only
+/// their pages and their format.
+pub fn info_of(d: &AnyDocument) -> Json {
+    let mut out = match d {
+        AnyDocument::Pdf(d) => info(d),
+        d => object(vec![("pages", d.page_count().into())]),
+    };
+    out.set("format", d.format().into());
+    out
+}
+
+/// [`metadata`] of a document of any kind.
+pub fn metadata_of(d: &AnyDocument) -> Json {
+    let i = match d {
+        AnyDocument::Pdf(d) => return metadata(d),
+        AnyDocument::Other(o) => o.info(),
+    };
+    object([("title", i.title), ("author", i.author), ("subject", i.subject), ("keywords", i.keywords)].into_iter().filter(|v| !v.1.is_empty()).map(|(k, v)| (k, v.into())).collect())
+}
+
+/// [`bookmarks`] of a document of any kind: of others than PDF its
+/// headings.
+pub fn bookmarks_of(d: &AnyDocument) -> Json {
+    fn list(h: &[Heading], at: &mut usize, above: u8) -> Vec<Json> {
+        let mut out = Vec::new();
+        while let Some(n) = h.get(*at).filter(|n| n.level > above) {
+            *at += 1;
+            let mut v = object(vec![("title", n.title.clone().into()), ("pageNumber", (n.page + 1).into())]);
+            let below = list(h, at, n.level);
+            if !below.is_empty() {
+                v.set("children", Json::Arr(below));
+            }
+            out.push(v);
+        }
+        out
+    }
+    match d {
+        AnyDocument::Pdf(d) => bookmarks(d),
+        // Levels count from 1; any other is taken as the highest.
+        AnyDocument::Other(o) => {
+            let mut h = o.headings();
+            h.iter_mut().for_each(|h| h.level = h.level.max(1));
+            Json::Arr(list(&h, &mut 0, 0))
+        }
+    }
 }
 
 /// The numbers of the pages by their objects.

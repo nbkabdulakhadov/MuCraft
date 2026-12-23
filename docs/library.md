@@ -16,6 +16,37 @@ let text = mucraft::text::extract_text(&page);
 
 Rendering goes through the `render::device::Device` trait, the same idea as MuPDF's device model. You can implement it to get vector output or bounding boxes, or to do your own analysis.
 
+## From C and other languages
+
+`cargo build --release -p mucraft-capi` makes a shared and a static library (`target/release/libmucraft.so` and `libmucraft.a`, or what they are called elsewhere). All functions are in [`mucraft.h`](../crates/mucraft-capi/include/mucraft.h), which also says who frees what and how threads can be used.
+
+```c
+#include "mucraft.h"
+
+MuDoc *doc;
+MuPage *page;
+MuPixmap *pixmap;
+MuBuf png;
+MuRenderOptions options;
+
+if (mucraft_doc_open("letter.docx", NULL, &doc)) {
+    fprintf(stderr, "%s\n", mucraft_last_error());
+    return 1;
+}
+mucraft_render_options_init(&options);
+options.zoom = 150 / 72.0f;
+mucraft_page_open(doc, 0, &page);
+mucraft_page_render(page, &options, &pixmap);
+mucraft_pixmap_encode(pixmap, "png", 0, &png);
+/* … png.data, png.len … */
+mucraft_buf_free(&png);
+mucraft_pixmap_free(pixmap);
+mucraft_page_free(page);
+mucraft_doc_free(doc);
+```
+
+`mucraft_run` takes files through the operations of the command line, by the same names and options: `{"op": "merge"}`, or a list of several. [`bindings/c/smoke.c`](../bindings/c/smoke.c) uses most of the functions; `tools/bindtest.sh c` builds and runs it.
+
 ## Source layout
 
 ```
@@ -40,5 +71,7 @@ crates/mucraft/src/
   js/       the JavaScript interpreter for PDF forms and `mucraft run`
   util/     code pages, JSON, files, the HTTP client
 crates/mucraft-cli/   the `mucraft` tool
-tools/    mkpdf.py (feature test PDFs), corpus.py (gets the test files), pixeldiff.py (pages against MuPDF and PDFium), fuzz.py, bench.py (speed against mutool)
+crates/mucraft-capi/  the library for C: `include/mucraft.h` and its functions
+bindings/ what uses that library: c (a test)
+tools/    mkpdf.py (feature test PDFs), corpus.py (gets the test files), pixeldiff.py (pages against MuPDF and PDFium), fuzz.py, bench.py (speed against mutool), bindtest.sh (the bindings)
 ```

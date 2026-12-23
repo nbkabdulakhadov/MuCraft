@@ -7,6 +7,9 @@ use crate::error::{Error, Result};
 use crate::raster::pixmap::Pixmap;
 use std::borrow::Cow;
 
+/// How hard PNG is compressed when nobody says.
+pub const LEVEL: u8 = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Format {
     Png,

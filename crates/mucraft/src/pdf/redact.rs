@@ -224,70 +224,15 @@ pub fn redaction_areas(doc: &Document) -> Vec<Area> {
 
 /// Areas covering each occurrence of `needle` in the text of the pages.
 pub fn search_areas(doc: &Document, needle: &str, ignore_case: bool) -> Vec<Area> {
-    let fold = |c: char| if ignore_case { c.to_lowercase().next().unwrap_or(c) } else { c };
-    let needle: Vec<char> = needle.chars().map(fold).collect();
     let mut out = Vec::new();
-    if needle.is_empty() {
-        return out;
-    }
     for i in 0..doc.page_count() {
         let Ok(page) = doc.page(i) else { continue };
         let inv = page.base_transform().invert().unwrap_or(Matrix::IDENTITY);
-        let chars = crate::text::extract_chars(&page);
-        // The page text with a char index for each character (None for
-        // spaces inserted between separated glyphs).
-        let mut text: Vec<(char, Option<usize>)> = Vec::new();
-        for (ci, c) in chars.iter().enumerate() {
-            if let Some(p) = ci.checked_sub(1).map(|j| &chars[j]) {
-                let gap = ((c.x - p.x1).powi(2) + (c.y - p.y1).powi(2)).sqrt();
-                let new_line = (c.y - p.y).abs() > c.size * 0.5;
-                if (gap > c.size.max(1.0) * 0.15 || new_line) && !p.text.ends_with(' ') && !c.text.starts_with(' ') {
-                    text.push((' ', None));
-                }
+        for mut quads in crate::text::find(&crate::text::extract_chars(&page), needle, ignore_case) {
+            for p in quads.iter_mut().flat_map(|q| q.as_chunks_mut::<2>().0) {
+                (p[0], p[1]) = inv.transform_xy(p[0], p[1]);
             }
-            for ch in c.text.chars() {
-                text.push((fold(ch), Some(ci)));
-            }
-        }
-        let mut k = 0;
-        while k + needle.len() <= text.len() {
-            if (0..needle.len()).all(|j| text[k + j].0 == needle[j] || (needle[j] == ' ' && text[k + j].0.is_whitespace())) {
-                let mut idx: Vec<usize> = text[k..k + needle.len()].iter().filter_map(|t| t.1).collect();
-                idx.dedup();
-                // One quad per line of the occurrence.
-                let mut quads: Vec<[f32; 8]> = Vec::new();
-                let mut group: Vec<usize> = Vec::new();
-                let corners = |ci: usize| {
-                    let b = chars[ci].bbox();
-                    let (ulx, uly) = inv.transform_xy(b.x0, b.y0);
-                    let (urx, ury) = inv.transform_xy(b.x1, b.y0);
-                    let (llx, lly) = inv.transform_xy(b.x0, b.y1);
-                    let (lrx, lry) = inv.transform_xy(b.x1, b.y1);
-                    [ulx, uly, urx, ury, llx, lly, lrx, lry]
-                };
-                let flush = |group: &mut Vec<usize>, quads: &mut Vec<[f32; 8]>| {
-                    if let (Some(&a), Some(&b)) = (group.first(), group.last()) {
-                        let (qa, qb) = (corners(a), corners(b));
-                        quads.push([qa[0], qa[1], qb[2], qb[3], qa[4], qa[5], qb[6], qb[7]]);
-                    }
-                    group.clear();
-                };
-                for &ci in &idx {
-                    if let Some(&first) = group.first() {
-                        let (c0, c) = (&chars[first], &chars[ci]);
-                        let prev = &chars[*group.last().unwrap()];
-                        if (c.y - c0.y).abs() > c0.size * 0.5 || c.x < prev.x - c0.size * 0.1 {
-                            flush(&mut group, &mut quads);
-                        }
-                    }
-                    group.push(ci);
-                }
-                flush(&mut group, &mut quads);
-                out.push(Area { page: i, quads, ..Default::default() });
-                k += needle.len();
-            } else {
-                k += 1;
-            }
+            out.push(Area { page: i, quads, ..Default::default() });
         }
     }
     out

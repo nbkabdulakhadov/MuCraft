@@ -4,6 +4,9 @@
 pub mod markdown;
 pub mod page;
 
+use crate::codec::par_map;
+use crate::error::{Error, Result};
+use crate::formats::AnyDocument;
 use crate::geom::{Matrix, Rect};
 use crate::pdf::page::Page;
 use crate::raster::path::Path;
@@ -236,6 +239,86 @@ pub fn extract_chars(page: &Page) -> Vec<TextChar> {
     dev.chars
 }
 
+/// Where a text is among characters: for each time that it is found, the
+/// corners of its parts, one for each line (upper left, upper right, lower
+/// left, lower right). A space in it also stands for the end of a line.
+pub fn find(chars: &[TextChar], needle: &str, ignore_case: bool) -> Vec<Vec<[f32; 8]>> {
+    let fold = |c: char| if ignore_case { c.to_lowercase().next().unwrap_or(c) } else { c };
+    let needle: Vec<char> = needle.chars().map(fold).collect();
+    let mut out = Vec::new();
+    if needle.is_empty() {
+        return out;
+    }
+    // The text with the number of the character that each letter is of (None
+    // for spaces that are only seen).
+    let mut text: Vec<(char, Option<usize>)> = Vec::new();
+    for (ci, c) in chars.iter().enumerate() {
+        if let Some(p) = ci.checked_sub(1).map(|j| &chars[j]) {
+            let gap = ((c.x - p.x1).powi(2) + (c.y - p.y1).powi(2)).sqrt();
+            let new_line = (c.y - p.y).abs() > c.size * 0.5;
+            if (gap > c.size.max(1.0) * 0.15 || new_line) && !p.text.ends_with(' ') && !c.text.starts_with(' ') {
+                text.push((' ', None));
+            }
+        }
+        text.extend(c.text.chars().map(|ch| (fold(ch), Some(ci))));
+    }
+    let corners = |ci: usize| {
+        let b = chars[ci].bbox();
+        [b.x0, b.y0, b.x1, b.y0, b.x0, b.y1, b.x1, b.y1]
+    };
+    let mut k = 0;
+    while k + needle.len() <= text.len() {
+        let here = &text[k..k + needle.len()];
+        if !here.iter().zip(&needle).all(|(t, n)| t.0 == *n || (*n == ' ' && t.0.is_whitespace())) {
+            k += 1;
+            continue;
+        }
+        let mut found: Vec<usize> = here.iter().filter_map(|t| t.1).collect();
+        found.dedup();
+        // Whether the next one is on the line that this one began.
+        let goes_on = |from: usize, here: usize, next: usize| (chars[next].y - chars[from].y).abs() <= chars[from].size * 0.5 && chars[next].x >= chars[here].x - chars[from].size * 0.1;
+        let mut quads: Vec<[f32; 8]> = Vec::new();
+        let mut first = None;
+        for (i, &ci) in found.iter().enumerate() {
+            let from = *first.get_or_insert(ci);
+            if found.get(i + 1).is_none_or(|&next| !goes_on(from, ci, next)) {
+                let (a, b) = (corners(from), corners(ci));
+                quads.push([a[0], a[1], b[2], b[3], a[4], a[5], b[6], b[7]]);
+                first = None;
+            }
+        }
+        out.push(quads);
+        k += needle.len();
+    }
+    out
+}
+
+/// Pages (from 0) of a document as `text`, `markdown`, `html`, `xhtml`,
+/// `xml` (every character with its place) or `json` (lines and spans).
+/// Pages of plain text have a form feed between them. `name` is what the
+/// document is called in it.
+pub fn export(doc: &AnyDocument, name: &str, pages: &[usize], format: &str) -> Result<String> {
+    use page::Form;
+    if let Some(&p) = pages.iter().find(|p| **p >= doc.page_count()) {
+        return Err(Error::PageRange(p));
+    }
+    let form = match format {
+        "text" | "txt" => return Ok(par_map(pages, |p| doc.text(*p)).join("\u{c}")),
+        "markdown" | "md" => return Ok(markdown::markdown(doc, pages, 0)),
+        "html" => Form::Html,
+        "xhtml" => Form::Xhtml,
+        "xml" | "stext" => Form::Xml,
+        "json" => Form::Json,
+        _ => return Err(Error::Other(format!("there is no form of text \"{format}\": text, markdown, html, xhtml, xml and json are known"))),
+    };
+    let parts = par_map(pages, |&p| page::read(doc, p, form.images()).map(|t| form.page(&t, p + 1, Some(&p) == pages.first())));
+    let mut out = form.head(name);
+    for p in parts {
+        out += &p?;
+    }
+    Ok(out + form.tail())
+}
+
 /// Plain text of a page.
 pub fn extract_text(page: &Page) -> String {
     arrange_text(&extract_chars(page))
@@ -273,5 +356,20 @@ mod tests {
         assert_eq!(super::extract_text(&doc.page(0).unwrap()).split_whitespace().collect::<Vec<_>>(), ["Title", "outline", "aa"]);
         let t = super::page::read(&crate::AnyDocument::Pdf(doc), 0, false).unwrap();
         assert!(super::page::Form::Xhtml.page(&t, 1, true).contains("<p>Title\noutline\n"));
+    }
+
+    #[test]
+    fn found_over_lines_and_exported() {
+        let doc = crate::AnyDocument::from_bytes(b"One word\nand another Word\n\x0cmore".to_vec(), "txt").unwrap();
+        let found = doc.search(0, "WORD", true).unwrap();
+        assert_eq!((found.len(), doc.search(0, "word", false).unwrap().len(), doc.search(0, "", true).unwrap().len()), (2, 1, 0));
+        // The end of a line is a space, and each line has its own corners.
+        let over = doc.search(0, "word and", false).unwrap();
+        assert_eq!((over.len(), over[0].len()), (1, 2));
+        assert!(over[0][0][1] < over[0][1][1] && over[0][0][0] > over[0][1][0]);
+        assert!(doc.search(9, "word", false).is_err());
+        let export = |f: &str| super::export(&doc, "a.txt", &[0], f).unwrap();
+        assert!(export("text").contains("another Word") && export("json").starts_with("{\"file\":\"a.txt\"") && export("xml").ends_with("</document>\n"));
+        assert!(super::export(&doc, "", &[0], "docx").is_err() && super::export(&doc, "", &[7], "text").is_err());
     }
 }

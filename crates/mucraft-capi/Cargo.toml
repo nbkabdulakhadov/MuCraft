@@ -1,0 +1,16 @@
+[package]
+name = "mucraft-capi"
+description = "MuCraft as a shared and a static library for C and all languages that can call it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "mucraft"
+crate-type = ["cdylib", "staticlib"]
+doc = false
+doctest = false
+
+[dependencies]
+engine = { package = "mucraft", path = "../mucraft" }

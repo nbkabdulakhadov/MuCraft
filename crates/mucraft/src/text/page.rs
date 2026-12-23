@@ -91,6 +91,14 @@ pub struct TextPage {
     pub blocks: Vec<Block>,
 }
 
+/// The characters of a page of any document, without the names of their
+/// fonts.
+pub fn chars(doc: &AnyDocument, page: usize) -> Result<Vec<TextChar>> {
+    let mut dev = Reader::default();
+    doc.run_page(page, &mut dev)?;
+    Ok(dev.chars)
+}
+
 /// Reads a page. Images are left out unless they are asked for.
 pub fn read(doc: &AnyDocument, page: usize, images: bool) -> Result<TextPage> {
     let (width, height) = doc.page_size(page);

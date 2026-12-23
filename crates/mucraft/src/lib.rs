@@ -38,3 +38,4 @@ pub use pdf::document::Document;
 pub use pdf::page::Page;
 pub use raster::pixmap::Pixmap;
 pub use render::RenderOptions;
+pub use util::Watch;

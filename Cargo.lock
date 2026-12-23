@@ -7,6 +7,13 @@ name = "mucraft"
 version = "0.1.0"
 
 [[package]]
+name = "mucraft-capi"
+version = "0.1.0"
+dependencies = [
+ "mucraft",
+]
+
+[[package]]
 name = "mucraft-cli"
 version = "0.1.0"
 dependencies = [

@@ -19,6 +19,7 @@ use crate::pdf::pages::{gather, Leaf};
 use crate::pdf::{flatten, label};
 use crate::pdf::writer::WriteOptions;
 use crate::util::json::Json;
+use crate::util::{Watch, STOPPED};
 use std::sync::Arc;
 
 pub type Res<T> = Result<T, String>;
@@ -376,6 +377,32 @@ pub fn run(stages: &[Stage], files: &[File]) -> Res<Vec<File>> {
 /// The same with a password for files that are encrypted: they stay so when
 /// something is added to them.
 pub fn run_with(stages: &[Stage], files: &[File], password: &str) -> Res<Vec<File>> {
+    run_watched(stages, files, password, &|_, _| true)
+}
+
+/// Lets a password open files that are written anew: they are decrypted
+/// first. Those that are only added to stay encrypted.
+pub fn unlock(stages: &mut Vec<Stage>, files: &[File], password: &str) {
+    let Some(first) = stages.first_mut() else { return };
+    if first.op == "decrypt" {
+        if !password.is_empty() && first.options.get("password").is_none() {
+            first.options.set("password", Json::from(password));
+        }
+        return;
+    }
+    let locked = files.iter().any(|f| f.data.windows(8).any(|w| w == b"/Encrypt"));
+    if locked && stages.iter().any(|s| find(&s.op).is_some_and(|o| o.effect == Effect::Rewrites)) {
+        let mut d = Stage::new("decrypt").with("password", password);
+        if let Some(v) = stages.iter().find_map(|s| s.options.get("dropSignatures").cloned()) {
+            d.options.set("dropSignatures", v);
+        }
+        stages.insert(0, d);
+    }
+}
+
+/// [`run_with`]; `watch` is told how many steps are done: files made PDF,
+/// and stages.
+pub fn run_watched(stages: &[Stage], files: &[File], password: &str, watch: Watch) -> Res<Vec<File>> {
     check(stages)?;
     let mut word = password.to_string();
     let mut used: Vec<&str> = Vec::new();
@@ -388,7 +415,14 @@ pub fn run_with(stages: &[Stage], files: &[File], password: &str) -> Res<Vec<Fil
         }
     }
     let mut now: Vec<File> = files.iter().filter(|f| !used.contains(&f.name.as_str())).cloned().collect();
+    let other = now.iter().filter(|f| !is_pdf(&f.data)).count();
+    let (mut done, steps) = (0, other + stages.len());
+    let mut step = || {
+        done += 1;
+        if watch(done - 1, steps) { Ok(()) } else { Err(STOPPED.to_string()) }
+    };
     for f in now.iter_mut().filter(|f| !is_pdf(&f.data)) {
+        step()?;
         // As PDF from here on, under the name that this has.
         let doc = label::document(f.data.clone(), &f.name)?;
         let folder = f.name.rfind(['/', '\\']).map_or("", |i| &f.name[..=i]);
@@ -412,6 +446,7 @@ pub fn run_with(stages: &[Stage], files: &[File], password: &str) -> Res<Vec<Fil
     }
     let opened = stages.iter().any(|s| matches!(s.op.as_str(), "decrypt" | "encrypt"));
     for (i, s) in stages.iter().enumerate() {
+        step()?;
         let Some(op) = find(&s.op) else { continue };
         let task = |f: &File| -> Res<File> {
             // What cannot survive is to be given up openly.
@@ -460,6 +495,7 @@ pub fn run_with(stages: &[Stage], files: &[File], password: &str) -> Res<Vec<Fil
             now = out;
         }
     }
+    watch(steps, steps);
     Ok(now)
 }
 
@@ -514,5 +550,35 @@ pub mod tests {
         let out = run(&list, &[File::new("a.pdf", sample(2, ""))]).unwrap();
         assert_eq!(shape(&out[0]), [1, 0]);
         assert_eq!(Document::from_shared(out[0].data.clone()).unwrap().page(0).unwrap().rotation(), 90);
+    }
+
+    #[test]
+    fn work_that_is_watched() {
+        let list = [Stage::new("rotate").with("angle", 90), Stage::new("select").with("pages", "1")];
+        let files = [File::new("a.pdf", sample(2, "")), File::new("b.md", "text".as_bytes())];
+        let heard = std::sync::Mutex::new(Vec::new());
+        let made = run_watched(&list, &files, "", &|done, all| {
+            heard.lock().unwrap().push((done, all));
+            true
+        });
+        assert_eq!((made.unwrap().len(), heard.into_inner().unwrap()), (2, vec![(0, 3), (1, 3), (2, 3), (3, 3)]));
+        assert_eq!(run_watched(&list, &files, "", &|done, _| done < 2).unwrap_err(), STOPPED);
+    }
+
+    #[test]
+    fn a_password_opens_what_is_written_anew() {
+        let locked = one(Stage::new("encrypt").with("userPassword", "word"), &sample(2, ""));
+        let mut list = vec![Stage::new("select").with("pages", "2")];
+        assert!(run_with(&list, &[locked.clone()], "word").is_err());
+        unlock(&mut list, &[locked.clone()], "word");
+        assert_eq!((list.len(), shape(&run_with(&list, &[locked.clone()], "word").unwrap()[0])), (2, vec![1]));
+        // What is only added to needs no decryption, nor what is open.
+        let mut list = vec![Stage::new("set-metadata").with("metadata", "{}")];
+        let stays = find("set-metadata").unwrap().effect != Effect::Rewrites;
+        unlock(&mut list, &[locked], "word");
+        assert_eq!(list.len() == 1, stays);
+        let mut list = vec![Stage::new("select").with("pages", "2")];
+        unlock(&mut list, &[File::new("a.pdf", sample(2, ""))], "word");
+        assert_eq!(list.len(), 1);
     }
 }

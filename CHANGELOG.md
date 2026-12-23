@@ -51,6 +51,10 @@ Nothing has been released yet: all of this will be version 0.1.0. Details of eac
 - `show`, `pages`, `info`, `extract`, `js` and `bench`.
 - Tests against 3348 real PDF files with MuPDF and PDFium, a golden test of 300 documents, and fuzz targets.
 
+**For other languages**
+
+- A C library with `mucraft.h`: opening, drawing, text, search and conversion of documents, and all operations on PDF files, with progress and cancelling.
+
 ### Not included
 
 - PDF/A, PDF/UA and tagged output, OCR, PDF to Word, Excel or PowerPoint.

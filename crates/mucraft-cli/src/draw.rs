@@ -12,8 +12,7 @@ use std::process::exit;
 use std::sync::Mutex;
 use std::time::Instant;
 
-/// How hard PNG is compressed unless `-z` says.
-pub const LEVEL: u8 = 3;
+pub use mucraft::output::raster::LEVEL;
 
 pub fn cmd_draw(a: &Args) {
     let fmt = a.format.clone().unwrap_or_else(|| {

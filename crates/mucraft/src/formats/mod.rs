@@ -453,6 +453,12 @@ impl AnyDocument {
         Ok(())
     }
 
+    /// Where a text is on a page, in points with y down: see
+    /// [`find`](crate::text::find).
+    pub fn search(&self, i: usize, needle: &str, ignore_case: bool) -> Result<Vec<Vec<[f32; 8]>>> {
+        Ok(crate::text::find(&crate::text::page::chars(self, i)?, needle, ignore_case))
+    }
+
     pub fn text(&self, i: usize) -> String {
         match self {
             AnyDocument::Pdf(d) => d.page(i).map(|p| crate::text::extract_text(&p)).unwrap_or_default(),

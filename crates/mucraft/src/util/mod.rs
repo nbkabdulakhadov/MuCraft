@@ -28,6 +28,13 @@ macro_rules! wide {
 }
 pub(crate) use wide;
 
+/// Is told how much of how much is done, from any thread; long work stops
+/// when it answers false.
+pub type Watch<'a> = &'a (dyn Fn(usize, usize) -> bool + Sync);
+
+/// What work that was stopped by its [`Watch`] ends with.
+pub const STOPPED: &str = "stopped before the end";
+
 use std::hash::{BuildHasherDefault, Hasher};
 
 /// Fast non-cryptographic hasher for small integer keys (FxHash-style).

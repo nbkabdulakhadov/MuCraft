@@ -176,7 +176,7 @@ Tayyor: Chart.js, D3 va bitta React SPA namunasi Chromium natijasiga mos chiqadi
 
 Qaror (2026-12-16): hozircha faqat C# va Python. Tashqi crate ishlatilmaydi — ikkalasi ham C ABI orqali ulanadi.
 
-- ☐ C ABI va `mucraft.h` (topshiriqdagi 7 ta qoida bilan)
+- ☑ C ABI va `mucraft.h` (topshiriqdagi 7 ta qoida bilan)
 - ☐ C#: `LibraryImport`, NuGet paketi
 - ☐ Python: `ctypes`, PyPI wheel; API PyMuPDF'nikiga yaqin
 - ☐ Umumiy smoke test: ochish, render, merge, sign, convert

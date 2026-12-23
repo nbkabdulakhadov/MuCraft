@@ -19,26 +19,40 @@ use crate::geom::{Matrix, Rect};
 use crate::pdf::object::{Dict, ObjRef, Object};
 use crate::pdf::writer::{self, write_dict, write_obj, WriteOptions};
 use crate::render::font::{FontProgram, PdfFont};
+use crate::util::{Watch, STOPPED};
 use device::{glyph_width, Content, PageContent, PdfDevice, State};
 use image::{array, ImageObject, ImageStore};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 /// Writes the given pages of a document as a PDF file. Pages of a PDF are
 /// copied as they are.
 pub fn write_pdf(doc: &AnyDocument, pages: &[usize], out: &mut dyn Write) -> Result<()> {
+    write_pdf_watched(doc, pages, out, &|_, _| true)
+}
+
+/// The same; `watch` is told how many pages are done.
+pub fn write_pdf_watched(doc: &AnyDocument, pages: &[usize], out: &mut dyn Write, watch: Watch) -> Result<()> {
+    let stopped = || Error::Other(STOPPED.into());
+    if !watch(0, pages.len()) {
+        return Err(stopped());
+    }
     match doc {
         AnyDocument::Pdf(d) => {
             let v = writer::clean(d, Some(pages), WriteOptions { compress: true, object_streams: true, ..Default::default() })?;
+            if !watch(pages.len(), pages.len()) {
+                return Err(stopped());
+            }
             Ok(out.write_all(&v)?)
         }
         AnyDocument::Other(d) => {
             if let Some(&p) = pages.iter().find(|&&p| p >= d.page_count()) {
                 return Err(Error::PageRange(p));
             }
-            write_pages(d.as_ref(), pages, out)
+            write_pages(d.as_ref(), pages, out, watch)
         }
     }
 }
@@ -246,7 +260,7 @@ fn blend_name(b: crate::raster::pixmap::BlendMode) -> Object {
     Object::name(format!("{b:?}").as_bytes())
 }
 
-fn write_pages(doc: &dyn PagedDocument, pages: &[usize], out: &mut dyn Write) -> Result<()> {
+fn write_pages(doc: &dyn PagedDocument, pages: &[usize], out: &mut dyn Write, watch: Watch) -> Result<()> {
     let store = ImageStore::default();
     let file = File { out, at: 0, xref: vec![(0, 0, 65535)], objects: Vec::new() };
     let mut b = Builder { file, fonts: Vec::new(), current: HashMap::new(), images: HashMap::new(), held: Vec::new() };
@@ -257,13 +271,22 @@ fn write_pages(doc: &dyn PagedDocument, pages: &[usize], out: &mut dyn Write) ->
     let target: HashMap<usize, (u32, f32)> = pages.iter().zip(&numbers).map(|(&p, &n)| (p, (n, doc.page_size(p).1))).collect();
     let dest = |p: usize, y: f32| target.get(&p).map(|&(n, h)| array([reference(n), Object::name(b"XYZ"), Object::Null, real(h - y), Object::Null]));
     let work: Vec<(usize, u32)> = pages.iter().copied().zip(numbers.iter().copied()).collect();
+    let (done, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
     for part in work.chunks(128) {
         let drawn: Vec<PageContent> = par_map(part, |&(p, _)| {
             let (w, h) = doc.page_size(p);
             let mut dev = PdfDevice::new(&store, w, h);
-            doc.run_page(p, &mut dev, &Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, h));
+            if !stop.load(Relaxed) {
+                doc.run_page(p, &mut dev, &Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, h));
+                if !watch(done.fetch_add(1, Relaxed) + 1, work.len()) {
+                    stop.store(true, Relaxed);
+                }
+            }
             dev.finish()
         });
+        if stop.load(Relaxed) {
+            return Err(Error::Other(STOPPED.into()));
+        }
         // Contents and shadings, compressed together afterwards.
         let mut streams: Vec<(u32, Dict, Vec<u8>)> = Vec::new();
         for (&(p, number), mut page) in part.iter().zip(drawn) {
