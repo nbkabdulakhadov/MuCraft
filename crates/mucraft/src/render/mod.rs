@@ -225,6 +225,23 @@ mod tests {
         format!("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency {group} >> /Resources << /ExtGState << /M << /BM /Multiply >> /H << /ca 0.5 >> >> >> /Length {} >>\nstream\n{body}\nendstream", body.len())
     }
 
+    /// Glyphs and patterns that draw themselves, and forms that each draw the
+    /// next a hundred times, come to an end.
+    #[test]
+    fn what_draws_itself_ends() {
+        let o = RenderOptions::default();
+        let stream = |d: &str, body: &str| format!("<< {d} /Length {} >>\nstream\n{body}\nendstream", body.len());
+        let glyph = "1000 0 d0 1 0 0 rg 0 0 500 500 re f BT /T 500 Tf (AAAA) Tj ET";
+        let font = "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /FirstChar 65 /LastChar 65 /Widths [1000] /Encoding << /Differences [65 /A] >> /CharProcs << /A 6 0 R >> /Resources << /Font << /T 5 0 R >> >> >>";
+        let d = pdf("<< /Font << /T 5 0 R >> >>", "BT /T 80 Tf 10 10 Td (A) Tj ET", &[font.into(), stream("", glyph)]);
+        assert_eq!((px(&d, o, 20, 80), px(&d, o, 80, 20)), ([255, 0, 0], [255; 3]));
+        let cell = stream("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << /Pattern << /P 5 0 R >> >>", "0 0 1 rg 0 0 10 10 re f /Pattern cs /P scn 0 0 10 10 re f");
+        let d = pdf("<< /Pattern << /P 5 0 R >> >>", "/Pattern cs /P scn 0 0 100 100 re f", &[cell]);
+        assert_eq!(px(&d, o, 50, 50), [0, 0, 255]);
+        let forms: Vec<String> = (5..15).map(|i| stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F {} 0 R >> >>", i + 1), &"/F Do ".repeat(100))).collect();
+        pdf("<< /XObject << /F 5 0 R >> >>", "/F Do", &forms).page(0).map(|p| render_page(&p, &o).unwrap()).unwrap();
+    }
+
     #[test]
     fn non_isolated_and_knockout_groups() {
         let o = RenderOptions::default();

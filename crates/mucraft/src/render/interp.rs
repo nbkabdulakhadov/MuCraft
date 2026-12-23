@@ -243,13 +243,21 @@ pub struct Interp<'a> {
     base_ctm: Matrix,
     forced_color: bool,
     oc: Arc<OcConfig>,
+    /// The forms, patterns and glyphs that are being drawn: none of them is
+    /// drawn within itself.
     forms: Vec<ObjRef>,
+    /// Operators run in forms, patterns and glyphs; ten times as much for
+    /// each in what is within another.
+    steps: u32,
     in_text: bool,
     /// The device simulates overprint: paints carry their inks.
     sim: bool,
 }
 
 const MAX_DEPTH: u32 = 32;
+/// Forms that each draw the next many times come to more than anyone waits
+/// for; pages of real files stay far below.
+const MOST_STEPS: u32 = 50_000_000;
 
 #[inline]
 fn num(ops: &[Object], i: usize) -> f32 {
@@ -302,6 +310,7 @@ impl<'a> Interp<'a> {
             forced_color: false,
             oc,
             forms: Vec::new(),
+            steps: 0,
             in_text: false,
             sim,
         }
@@ -368,6 +377,12 @@ impl<'a> Interp<'a> {
                             ops.clear();
                         }
                         _ => {
+                            if self.depth > 0 {
+                                self.steps += if self.depth > 1 { 10 } else { 1 };
+                                if self.steps > MOST_STEPS {
+                                    return;
+                                }
+                            }
                             self.op(k, &ops, res);
                             ops.clear();
                         }
@@ -601,13 +616,14 @@ impl<'a> Interp<'a> {
             }
             _ => {
                 let Some(s) = po.as_stream().cloned() else { return };
-                self.tiling(&s, pctm, stroke, area);
+                self.tiling(&s, pat.as_ref(), pctm, stroke, area);
             }
         }
     }
 
-    fn tiling(&mut self, s: &Arc<Stream>, pctm: Matrix, stroke: bool, area: Rect) {
-        if self.depth >= MAX_DEPTH {
+    fn tiling(&mut self, s: &Arc<Stream>, id: Option<ObjRef>, pctm: Matrix, stroke: bool, area: Rect) {
+        // What patterns are made of is no text of the page.
+        if self.depth >= MAX_DEPTH || !self.dev.wants_graphics() || id.is_some_and(|r| self.forms.contains(&r)) {
             return;
         }
         let d = &s.dict;
@@ -620,15 +636,25 @@ impl<'a> Interp<'a> {
         let paint_type = self.doc.dict_get_int(d, b"PaintType").unwrap_or(1);
         let res = self.doc.dict_get(d, b"Resources").as_dict_arc();
         let Ok(content) = self.doc.decode_stream(s) else { return };
-        let Some(inv) = pctm.invert() else { return };
         let area = area.intersect(&self.dev.clip_bounds());
-        if area.is_empty() {
+        if area.is_empty() || pctm.invert().is_none() {
             return;
         }
         let (xs, ys) = (xs.abs(), ys.abs());
         let color = if stroke { self.gs.stroke_rgb } else { self.gs.fill_rgb };
         let uncolored = paint_type == 2;
-        if self.small_cells(&bbox, xs, ys, &pctm, area, uncolored.then_some(color.unwrap_or([0, 0, 0])), stroke, &content, res.as_ref()) {
+        self.forms.extend(id);
+        self.cells(&bbox, (xs, ys), pctm, area, uncolored.then_some(color.unwrap_or([0, 0, 0])), stroke, &content, res.as_ref());
+        if id.is_some() {
+            self.forms.pop();
+        }
+    }
+
+    /// Paints the cells of a pattern over `area`.
+    #[allow(clippy::too_many_arguments)]
+    fn cells(&mut self, bbox: &Rect, (xs, ys): (f32, f32), pctm: Matrix, area: Rect, color: Option<[u8; 3]>, stroke: bool, content: &[u8], res: Option<&Arc<Dict>>) {
+        let Some(inv) = pctm.invert() else { return };
+        if self.small_cells(bbox, xs, ys, &pctm, area, color, stroke, content, res) {
             return;
         }
         let r = inv.transform_rect(&area);
@@ -664,12 +690,12 @@ impl<'a> Interp<'a> {
                 self.gs.fill_pat = None;
                 self.gs.stroke_pat = None;
                 let prev_forced = self.forced_color;
-                self.cell_color(uncolored.then_some(color.unwrap_or([0, 0, 0])));
+                self.cell_color(color);
                 let mut clip = Path::new();
                 clip.rect(bbox.x0, bbox.y0, bbox.width(), bbox.height());
                 self.dev.clip_path(&clip, false, &m);
                 self.gs.clip_depth += 1;
-                self.run(&content, res.as_ref());
+                self.run(content, res);
                 self.forced_color = prev_forced;
                 self.restore();
             }
@@ -715,8 +741,10 @@ impl<'a> Interp<'a> {
         let mut cell = Interp::new(self.doc, &mut dev, to_cell, self.oc.clone());
         cell.depth = self.depth + 1;
         cell.forms.clone_from(&self.forms);
+        cell.steps = self.steps;
         cell.cell_color(color);
         cell.run(content, res);
+        self.steps = cell.steps;
         let pix = dev.finish();
         let alpha = if stroke { self.gs.stroke_alpha } else { self.gs.fill_alpha };
         self.dev.fill_cells(&pix, &from_cell.concat(pctm), area, alpha, self.gs.blend);
@@ -1443,7 +1471,8 @@ impl<'a> Interp<'a> {
             glyphs.push(GlyphPos { code, gid: code, len: 1, trm, adv: w });
             if self.hidden == 0 && self.gs.mode != 3 && self.gs.mode != 7 && self.depth < MAX_DEPTH {
                 if let Some(Some(name)) = t3.names.get(code as usize) {
-                    if let Some(proc) = t3.char_procs.get(name.as_bytes()).map(|p| self.doc.resolve(p)) {
+                    let id = t3.char_procs.get(name.as_bytes()).and_then(|p| p.as_ref());
+                    if let Some(proc) = t3.char_procs.get(name.as_bytes()).filter(|_| id.is_none_or(|r| !self.forms.contains(&r))).map(|p| self.doc.resolve(p)) {
                         if let Some(ps) = proc.as_stream() {
                             if let Ok(content) = self.doc.decode_stream(ps) {
                                 let gres = t3.resources.clone().or_else(|| res.cloned());
@@ -1454,7 +1483,11 @@ impl<'a> Interp<'a> {
                                 let prev_forced = self.forced_color;
                                 let saved_text = (self.tm, self.tlm);
                                 self.depth += 1;
+                                self.forms.extend(id);
                                 self.run(&content, gres.as_ref());
+                                if id.is_some() {
+                                    self.forms.pop();
+                                }
                                 self.depth -= 1;
                                 self.tm = saved_text.0;
                                 self.tlm = saved_text.1;
