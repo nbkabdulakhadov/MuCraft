@@ -189,7 +189,7 @@ Qaror (2026-12-16): hozircha faqat C# va Python. Tashqi crate ishlatilmaydi — 
 - ☑ 10 000+ faylda pixel-diff (`tools/corpus.py fetch large`; 10 115 fayl, 21 186 sahifa, 113 tasi farq qiladi — ro'yxati `known.tsv`'da)
 - ☐ Har parser uchun 10 mln fuzz iteratsiyasi (OSS-Fuzz arizasi rejadan chiqdi, 2026-12-23)
 - ☑ Tezlik jadvali MuPDF'ning oxirgi versiyasi bilan: render, matn, merge, optimize — bitta oqimda ham hech birida sekin emas (`docs/performance.md`)
-- ☐ Office sahifa soni MS Office reference'lari bilan (Word'ning faylga o'zi yozgan soni bilan: 271 hujjatdan 186 tasi aynan, 230 tasi 1 sahifa yoki 5 % ichida; PowerPoint: 162 tadan 160 tasi aynan, qolgan 2 tasida yashirin slayd chiqmaydi; Excel faylga sahifa sonini yozmaydi: 3 ta fayl Excel'ning o'zida ko'rildi, uchalasi aynan)
+- ☑ Office sahifa soni MS Office reference'lari bilan (shu natija bilan qabul qilindi, 2026-12-23. Word'ning faylga o'zi yozgan soni bilan: 271 hujjatdan 186 tasi aynan, 230 tasi 1 sahifa yoki 5 % ichida; PowerPoint: 162 tadan 160 tasi aynan, qolgan 2 tasida yashirin slayd chiqmaydi; Excel faylga sahifa sonini yozmaydi: 3 ta fayl Excel'ning o'zida ko'rildi, uchalasi aynan)
 - ☑ Gotenberg SDK test to'plamlari to'liq (`tools/sdktest.py`)
 
 SDK testlari: gotenberg-client (Python) 1867 testdan 1853 tasi, GotenbergSharpApiClient (C#) 1098 tadan 1093 tasi o'zgarishsiz o'tadi. Qolgan 19 tasidan 17 tasi rejadan chiqarilgan PDF/A va PDF/UA'ni so'raydi, 2 tasi fayldagi rasmning muallifini hujjatniki deb kutadi. chromiumly va gotenberg-php testlari serverga murojaat qilmaydi; gotenberg-go-client Gotenberg 8 uchun, shuning uchun hisobga kirmaydi.
