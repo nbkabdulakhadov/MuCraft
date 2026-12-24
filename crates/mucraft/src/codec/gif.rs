@@ -138,6 +138,8 @@ pub fn decode(d: &[u8]) -> Option<Gif> {
         Some(t.chunks(3).map(|c| [c[0], c[1], c[2]]).collect())
     };
     let global = if flags & 0x80 != 0 { Some(read_table(&mut p, flags)?) } else { None };
+    // A code of twelve bits stands for 4096 pixels at most.
+    let most = MAX_PIXELS.min((1 << 24) + d.len() as u64 * 4096);
     // Images too large for the screen grow it.
     let mut frames = Vec::new();
     let (mut transparent, mut disposal, mut delay) = (None::<usize>, 0u8, 0u16);
@@ -169,13 +171,13 @@ pub fn decode(d: &[u8]) -> Option<Gif> {
                 let min_size = *d.get(p)?;
                 p += 1;
                 let data = sub_blocks(d, &mut p);
-                if (fw as u64) * (fh as u64) > MAX_PIXELS {
+                if (fw as u64) * (fh as u64) > most {
                     return None;
                 }
                 if canvas.is_empty() {
                     w = w.max(x + fw);
                     h = h.max(y + fh);
-                    if (w as u64) * (h as u64) > MAX_PIXELS {
+                    if (w as u64) * (h as u64) > most {
                         return None;
                     }
                     canvas = vec![0u8; (w * h * 4) as usize];
@@ -337,5 +339,7 @@ mod tests {
         assert_eq!(px(&g.frames[0], 0, 0), vec![255, 0, 0, 255]);
         assert_eq!(px(&g.frames[0], 0, 2), vec![0, 255, 0, 255]);
         assert_eq!(px(&g.frames[0], 0, 1), vec![0, 0, 255, 255]);
+        // Nobody has 144 million pixels in these few bytes.
+        assert!(decode(&gif(&[(0, 0, 12_000, 12_000, vec![1], None, 0, false)])).is_none());
     }
 }

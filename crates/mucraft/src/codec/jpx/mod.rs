@@ -619,7 +619,9 @@ fn ceil_div(a: i64, b: i64) -> i64 {
     (a + b - 1).div_euclid(b)
 }
 
-fn build_tile_comp(h: &Header, ci: usize, tx0: u32, ty0: u32, tx1: u32, ty1: u32) -> TileComp {
+/// The parts of one component of a tile. `spare` is how many precincts and
+/// code blocks there may still be, which is less for a file of few bytes.
+fn build_tile_comp(h: &Header, ci: usize, tx0: u32, ty0: u32, tx1: u32, ty1: u32, spare: &mut usize) -> Option<TileComp> {
     let c = &h.comps[ci];
     let cod = &h.params.cod[ci];
     let qcd = &h.params.qcd[ci];
@@ -680,6 +682,8 @@ fn build_tile_comp(h: &Header, ci: usize, tx0: u32, ty0: u32, tx1: u32, ty1: u32
         // Code-blocks per precinct.
         let xcb = cod.xcb.min(if r == 0 { ppx } else { ppx.saturating_sub(1) });
         let ycb = cod.ycb.min(if r == 0 { ppy } else { ppy.saturating_sub(1) });
+        let blocks = (((rx1 - rx0).max(0) as usize >> xcb) + 1) * (((ry1 - ry0).max(0) as usize >> ycb) + 1);
+        *spare = spare.checked_sub(pw.checked_mul(ph)?.checked_mul(4)?.checked_add(blocks)?)?;
         let mut precincts = Vec::with_capacity(pw * ph);
         for py in 0..ph {
             for px in 0..pw {
@@ -734,7 +738,7 @@ fn build_tile_comp(h: &Header, ci: usize, tx0: u32, ty0: u32, tx1: u32, ty1: u32
         }
         res.push(Resolution { x0: rx0, y0: ry0, x1: rx1, y1: ry1, bands, precincts, pw, ppx, ppy });
     }
-    TileComp { res }
+    Some(TileComp { res })
 }
 
 /// Reads one packet (header + body). `hdr` is the source of header bits
@@ -1296,7 +1300,10 @@ pub fn decode(data: &[u8], opts: &JpxOptions) -> Result<JpxImage, JpxError> {
         }
         let mut hh = Header { params: params.clone(), comps: h.comps.clone(), ppm: Vec::new(), ..h };
         hh.params = params.clone();
-        let mut tcs: Vec<TileComp> = (0..nc).map(|ci| build_tile_comp(&hh, ci, tx0, ty0, tx1, ty1)).collect();
+        let mut spare = (1 << 20) + tile_data[t].len() * 64;
+        let Some(mut tcs) = (0..nc).map(|ci| build_tile_comp(&hh, ci, tx0, ty0, tx1, ty1, &mut spare)).collect::<Option<Vec<TileComp>>>() else {
+            continue;
+        };
         // Packets.
         let data = &tile_data[t];
         let mut pos = 0usize;
