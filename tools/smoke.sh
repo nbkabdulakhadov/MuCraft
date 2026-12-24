@@ -17,4 +17,5 @@ flags="-Wall -Wextra -Werror -pedantic -Icrates/mucraft-capi/include"
 ${CC:-cc} -std=c99 $flags bindings/c/smoke.c "$lib" -o "$T/smoke"
 LD_LIBRARY_PATH=$(dirname "$lib") DYLD_LIBRARY_PATH=$(dirname "$lib") "$T/smoke" "$T/me.p12" secret
 # The header is one for C++, too.
-${CXX:-c++} -x c++ -fsyntax-only $flags bindings/c/smoke.c
+echo '#include "mucraft.h"' >"$T/header.cpp"
+${CXX:-c++} -fsyntax-only $flags "$T/header.cpp"

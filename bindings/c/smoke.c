@@ -138,7 +138,7 @@ int main(int argc, char **argv) {
     CHECK((cert = (char *)malloc((size_t)len)) != NULL && fread(cert, 1, (size_t)len, f) == (size_t)len);
     fclose(f);
     CHECK((stages = (char *)malloc(200 + strlen(argv[2]))) != NULL);
-    sprintf(stages, "{\"op\": \"sign\", \"certificate\": \"me.p12\", \"certificatePassword\": \"%s\"}", argv[2]);
+    snprintf(stages, sizeof stages, "{\"op\": \"sign\", \"certificate\": \"me.p12\", \"certificatePassword\": \"%s\"}", argv[2]);
     in[1].name = "me.p12"; in[1].data = (const uint8_t *)cert; in[1].len = (size_t)len;
     OK(mucraft_run(stages, in, 2, NULL, NULL, NULL, &made));
     OK(mucraft_files_get(made, 0, &out));
