@@ -56,6 +56,15 @@ Without a setting, everybody who reaches the port. With one of these, a request 
 
 The server speaks HTTP only; put something that speaks HTTPS in front of it when others can listen.
 
+## Headers and footers
+
+`header.html` and `footer.html` go into the margins of each page, with the elements of the classes `pageNumber`, `totalPages`, `title`, `date` and `url` filled. As in browsers, both are parts of one page around the text: rules for `body` count for both, they are in `#header` and `#footer`, and text without a size of its own is one pixel high, so give one:
+
+```html
+<html><head><style>body { font: 10px sans-serif; margin: 0 1cm }</style></head>
+<body><p><span class="pageNumber"></span> / <span class="totalPages"></span></p></body></html>
+```
+
 ## Scripts of pages
 
 Pages run their JavaScript before they are printed: until they are loaded and nothing has been asked for during two seconds, but no longer than five seconds after they were loaded (`skipNetworkIdleEvent=false`: twenty). Time that nobody uses is skipped, so `waitDelay=10s` takes no ten seconds. Then `waitForWindowStatus`, `waitForExpression`, `waitForSelector` and `waitDelay` are waited for, in this order; what does not come answers 503, as soon as it is certain. `failOnConsoleExceptions` and `failOnConsoleMessageTypes` answer 409 with what the scripts said.

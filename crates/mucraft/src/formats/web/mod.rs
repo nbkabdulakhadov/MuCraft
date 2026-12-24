@@ -85,6 +85,8 @@ pub struct Options<'a> {
     pub flow: &'a Flow,
     /// What scripts drew, by the numbers of the elements.
     pub drawings: Option<&'a HashMap<u32, Arc<dyn PagedDocument>>>,
+    /// What is wider than the page does not make it smaller.
+    pub rigid: bool,
 }
 
 impl Options<'_> {
@@ -299,7 +301,7 @@ pub fn open_html(data: &[u8], dir: Option<std::path::PathBuf>, flow: &Flow) -> c
     let quirks = quirks_of(&super::html::decode(&data[..data.len().min(4096)]));
     let load = move |p: &str| -> Option<Vec<u8>> { std::fs::read(dir.as_ref()?.join(p)).ok() };
     if !script::has_scripts(&html) {
-        return Ok(WebDocument::open(&html, "index.html", &load, &Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks, flow, drawings: None }));
+        return Ok(WebDocument::open(&html, "index.html", &load, &Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks, flow, drawings: None, rigid: false }));
     }
     let fetch = |a: &script::Ask| load(&a.url).map(|body| script::Reply { status: 200, headers: Vec::new(), body, url: a.url.clone() });
     Ok(open_live(data, "index.html", &load, &fetch, flow, &script::Rules::default(), &|_| {}).0)
@@ -315,7 +317,7 @@ pub fn open_live(data: &[u8], path: &str, load: Load, fetch: script::Fetch, flow
     first(&html);
     let shared = Arc::default();
     let idle = !script::has_scripts(&html) && rules.selector.is_none() && rules.expression.is_none() && rules.status.is_none();
-    let o = Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks, flow, drawings: None };
+    let o = Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks, flow, drawings: None, rigid: false };
     match (!idle).then(|| script::run(&text, path, load, fetch, quirks, flow, rules, &shared)).flatten() {
         Some(m) => (WebDocument::open_with(&m.html, path, load, &Options { drawings: Some(&m.drawings), ..o }, &shared), m.outcome),
         None => (WebDocument::open_with(&html, path, load, &o, &shared), script::Outcome::default()),
@@ -330,35 +332,33 @@ fn today() -> String {
     format!("{}/{}/{:02}, {h}:{:02} {}", p.month + 1, p.day, p.year % 100, p.min, if p.hour < 12 { "AM" } else { "PM" })
 }
 
-/// What goes into the margin at the top or at the bottom of a page.
-#[allow(clippy::too_many_arguments)]
-fn strip(template: &Element, bottom: bool, values: &[(&str, String)], size: (f32, f32), media: &Media, shared: &Arc<fonts::Shared>) -> Vec<Item> {
+/// What goes into the margins at the top and at the bottom of a page: both
+/// templates are parts of one page of its size, as in browsers, whose styles
+/// are those of either.
+fn strips(templates: &[Option<Element>; 2], values: &[(&str, String)], size: (f32, f32), media: &Media, shared: &Arc<fonts::Shared>) -> Vec<Item> {
     use super::xml::Node as Part;
-    fn styles(e: &Element, out: &mut Vec<Part>) {
-        match e.tag() {
-            "style" => out.push(Part::Element(e.clone())),
-            _ => e.elements().for_each(|c| styles(c, out)),
-        }
-    }
     fn filled(e: &Element, values: &[(&str, String)]) -> Element {
         let class = e.attr("class").unwrap_or("");
         let value = class.split_ascii_whitespace().find_map(|c| values.iter().find(|v| v.0 == c));
         let children = match value {
             Some((_, v)) => vec![Part::Text(v.clone())],
-            None => e.children.iter().filter(|c| !matches!(c, Part::Element(e) if matches!(e.tag(), "style" | "script" | "link"))).map(|c| if let Part::Element(e) = c { Part::Element(filled(e, values)) } else { c.clone() }).collect(),
+            None => e.children.iter().filter(|c| !matches!(c, Part::Element(e) if matches!(e.tag(), "script" | "link" | "title"))).map(|c| if let Part::Element(e) = c { Part::Element(filled(e, values)) } else { c.clone() }).collect(),
         };
         Element { name: e.name.clone(), attrs: e.attrs.clone(), children }
     }
-    let make = |name: &str, style: &str, children: Vec<Part>| Element { name: name.into(), attrs: vec![("style".into(), style.into())], children };
-    let mut head = Vec::new();
-    styles(template, &mut head);
-    let body = filled(template.find("body").unwrap_or(template), values);
-    let place = if bottom { "bottom: 0; padding-bottom: 0.4cm; align-items: flex-end" } else { "top: 0; padding-top: 0.4cm; align-items: flex-start" };
-    let strip = make("div", &format!("position: absolute; left: 0; width: 100%; box-sizing: border-box; display: flex; {place}"), body.children);
-    let html = make("html", "font-size: 10px; margin: 0", vec![Part::Element(make("head", "", head)), Part::Element(make("body", "margin: 0", vec![Part::Element(strip)]))]);
-    // As high as the page, of which the strip has the top or the bottom.
-    let flow = Flow { size: Some(size), margin: [Some(0.0); 4], screen: !media.print, features: media.features.to_vec(), ..Flow::default() };
-    let o = Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks: 0, flow: &flow, drawings: None };
+    let make = |name: &str, id: &str, children: Vec<Part>| Part::Element(Element { name: name.into(), attrs: vec![("id".into(), id.into())], children });
+    let strip = |t: &Option<Element>, id: &str| {
+        // The tags of the document, its head and its body are not there.
+        let parts = t.iter().flat_map(|t| [t.find("head"), Some(t.find("body").unwrap_or(t))]).flatten();
+        make("div", id, parts.flat_map(|e| filled(e, values).children).collect())
+    };
+    let high = size.1 / PT;
+    let css = format!("html {{ font: 1px sans-serif }} body {{ margin: 0; height: {high}px; display: flex; flex-direction: column; justify-content: space-between }} #header, #footer {{ display: flex }} #header {{ padding-top: 20px }} #footer {{ padding-bottom: 20px }}");
+    let body = vec![strip(&templates[0], "header"), strip(&templates[1], "footer")];
+    let head = vec![Part::Element(Element { name: "style".into(), attrs: Vec::new(), children: vec![Part::Text(css)] })];
+    let Part::Element(html) = make("html", "", vec![make("head", "", head), make("body", "", body)]) else { return Vec::new() };
+    let flow = Flow { size: Some(size), margin: [Some(0.0); 4], screen: !media.print, features: media.features.to_vec(), one_page: Some(0.0), ..Flow::default() };
+    let o = Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks: 0, flow: &flow, drawings: None, rigid: true };
     lay_out(&html, "header.html", &|_| None, &o, shared, None).into_iter().next().map(|p| p.items).unwrap_or_default()
 }
 
@@ -538,7 +538,7 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
     }
     let (mut flow, mut fixed) = e.run(&root);
     let reached = reach(&flow, 0.0, 0.0, 0).x1.min(size.0 * 1.5);
-    if o.print && reached > size.0 + 1.0 && !named && wider <= 0.0 {
+    if o.print && !o.rigid && reached > size.0 + 1.0 && !named && wider <= 0.0 {
         scale = size.0 / reached;
         width = reached;
         e = engine((width, size.1 / scale), (view.0 / scale, view.1 / scale), None);
@@ -627,15 +627,13 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
         p.items.push(Item::Back);
         p.size = (w * PT, h * PT);
     }
-    let strips: Vec<(Element, bool)> = [(&o.flow.header, false), (&o.flow.footer, true)].into_iter().filter(|s| !s.0.trim().is_empty()).map(|(t, b)| (super::html::parse_html(t), b)).collect();
-    if !strips.is_empty() {
+    let templates = [&o.flow.header, &o.flow.footer].map(|t| Some(t.trim()).filter(|t| !t.is_empty()).map(super::html::parse_html));
+    if templates.iter().any(|t| t.is_some()) {
         let title = html.find("title").map(|t| t.text().split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
         let (count, date) = (pages_out.len(), today());
         for (n, p) in pages_out.iter_mut().enumerate() {
             let values = [("date", date.clone()), ("title", title.clone()), ("url", o.flow.url.clone()), ("pageNumber", (n + 1).to_string()), ("totalPages", count.to_string())];
-            for (t, bottom) in &strips {
-                p.items.extend(strip(t, *bottom, &values, p.size, &media, shared));
-            }
+            p.items.extend(strips(&templates, &values, p.size, &media, shared));
         }
     }
     pages_out
@@ -1300,6 +1298,30 @@ mod tests {
         let at = |s: &str| texts.iter().find(|t| t.0.contains(s)).unwrap_or_else(|| panic!("{s}: {texts:?}"));
         assert!(at("The").1 < 40.0 && at("end").1 > 190.0 && at("end").2 > 250.0, "{texts:?}");
         assert!(texts.iter().any(|t| t.0.starts_with('1')));
+    }
+
+    #[test]
+    fn margins_of_pages_as_in_browsers() {
+        let base = Flow { size: Some((612.0, 792.0)), margin: [Some(108.0); 4], no_outline: true, ..Flow::default() };
+        // Where text is, in pixels, and its size.
+        let texts = |header: &str, footer: &str| {
+            let d = open_live(b"<p>1", "", &|_| None, &|_| None, &Flow { header: header.into(), footer: footer.into(), ..base.clone() }, &script::Rules::default(), &|_| {}).0;
+            let mut v = Vec::new();
+            walk(&d.pages[0].items, &mut |i, m| {
+                if let Item::Text { run, .. } = i {
+                    let t = run.glyphs[0].trm.concat(m);
+                    v.push(((t.e / PT).round() as i32, (t.f / PT).round() as i32, (t.a.abs().max(t.d.abs()) / PT).round() as i32));
+                }
+            });
+            v.split_off(1)
+        };
+        // The rules for `body` are for that of a page around both, whose
+        // text is one pixel high.
+        let css = |c: &str| format!("<html><head><style>{c}</style></head><body><p>a</p></body></html>");
+        assert_eq!(texts(&css("body { font-size: 8rem; margin: 4rem auto }"), ""), [(0, 39, 8)]);
+        assert_eq!(texts(&css("body { font-size: 10px; margin: 0 20px }"), "<p>b"), [(20, 39, 10), (20, 1024, 10)]);
+        assert_eq!(texts(&css("html { font-size: 20px } p { margin: 0 }"), ""), [(0, 38, 20)]);
+        assert_eq!(texts("<body style='font-size: 50px'>a</body>", "<style>#footer { padding: 0 }</style><b style='font-size: 10px'>b</b>"), [(0, 21, 1), (0, 1054, 10)]);
     }
 
     #[test]
