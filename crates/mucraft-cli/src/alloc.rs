@@ -6,19 +6,28 @@
 //!
 //! On Linux [`pool`] stands before it: that of musl is slow and has one lock
 //! for all threads, that of glibc keeps a heap for each thread, and those of
-//! a server under load grow to gigabytes.
+//! a server under load grow to gigabytes. What a large document needed goes
+//! back to the kernel when it is closed.
 
 use std::alloc::{GlobalAlloc, Layout};
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use pool::Pool as Base;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
 use std::alloc::System as Base;
 
 pub struct Alloc;
 
+/// The smallest buffer that huge pages are for.
+#[cfg(target_os = "linux")]
 const BIG: usize = 4 << 20;
+/// The smallest one that [`advise`] looks after.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const FROM: usize = pool::LARGE + 1;
+#[cfg(all(target_os = "linux", not(target_pointer_width = "64")))]
+const FROM: usize = BIG;
 
+/// Advises huge pages for a buffer that is not one of the pool.
 #[cfg(target_os = "linux")]
 fn advise(p: *mut u8, size: usize) {
     use std::ffi::{c_int, c_void};
@@ -30,7 +39,7 @@ fn advise(p: *mut u8, size: usize) {
     // Only whole huge pages inside the buffer.
     let start = (p as usize).next_multiple_of(HUGE);
     let end = (p as usize + size) / HUGE * HUGE;
-    if !p.is_null() && start < end {
+    if size >= FROM && !p.is_null() && start < end {
         // SAFETY: the range is inside an allocation; the advice changes
         // how it is backed, not its contents. Failure does not matter.
         unsafe { madvise(start as *mut c_void, end - start, MADV_HUGEPAGE) };
@@ -44,17 +53,13 @@ fn advise(_: *mut u8, _: usize) {}
 unsafe impl GlobalAlloc for Alloc {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let p = Base.alloc(l);
-        if l.size() >= BIG {
-            advise(p, l.size());
-        }
+        advise(p, l.size());
         p
     }
 
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         let p = Base.alloc_zeroed(l);
-        if l.size() >= BIG {
-            advise(p, l.size());
-        }
+        advise(p, l.size());
         p
     }
 
@@ -71,19 +76,29 @@ unsafe impl GlobalAlloc for Alloc {
 /// lists in shards that threads share as little as possible, large ones a list
 /// for all. The size of a block says where it comes from, so nothing is
 /// written beside it.
-#[cfg(any(target_os = "linux", test))]
+///
+/// Small blocks are cut from spans, one class in each. A span that has all its
+/// blocks back can be cut for another class; when there are many such, the
+/// kernel gets their memory. Large blocks are mappings of their own.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod pool {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::{Cell, UnsafeCell};
+    use std::ffi::{c_int, c_void};
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 
     /// The largest block of the shards.
     const SMALL: usize = 32 << 10;
     /// The largest one that is kept.
-    const LARGE: usize = 32 << 20;
-    /// Large blocks are kept up to so many bytes together.
+    pub const LARGE: usize = 32 << 20;
+    /// So many bytes of large blocks are kept, and as many of empty spans; or
+    /// more, up to half of what is in use, for that soon needs them again.
     const KEPT: usize = 64 << 20;
+    /// What small blocks are cut from, and what the kernel is asked for: the
+    /// first span of a region has the [`Span`]s of the others.
+    const SPAN: usize = 128 << 10;
+    const REGION: usize = 4 << 20;
     const SHARDS: usize = 64;
     const ALIGN: usize = 16;
 
@@ -122,12 +137,95 @@ mod pool {
     const SMALLS: usize = class(SMALL) + 1;
     const CLASSES: usize = class(LARGE) + 1;
 
-    /// A block that nobody uses: the next one in its list and, of the first in
-    /// a batch, the next batch.
+    /// A block that nobody uses: the next one in its list.
     struct Free {
         next: *mut Free,
-        batch: *mut Free,
     }
+
+    /// What is known of a span.
+    struct Span {
+        /// Its neighbours among the spans of its class that have free blocks;
+        /// an empty one only has the next one.
+        next: *mut Span,
+        prev: *mut Span,
+        free: *mut Free,
+        /// How many blocks were cut from it, from its start on.
+        cut: usize,
+        /// How many of these are somewhere else: in shards, or in use.
+        out: usize,
+    }
+
+    impl Span {
+        /// The span that a small block is in.
+        ///
+        /// # Safety
+        /// `p` was cut from a span.
+        unsafe fn of(p: *mut Free) -> *mut Span {
+            let at = p as usize % REGION;
+            p.cast::<u8>().sub(at).cast::<Span>().add(at / SPAN)
+        }
+
+        /// Where the memory of a span starts.
+        ///
+        /// # Safety
+        /// `s` is one of the spans at the start of a region.
+        unsafe fn start(s: *mut Span) -> *mut u8 {
+            let at = s as usize % REGION;
+            s.cast::<u8>().sub(at).add(at / size_of::<Span>() * SPAN)
+        }
+    }
+
+    /// The spans of a class that have free blocks.
+    struct Spans(*mut Span);
+
+    impl Spans {
+        /// # Safety
+        /// `s` is in no list.
+        unsafe fn link(&mut self, s: *mut Span) {
+            (*s).prev = null_mut();
+            (*s).next = self.0;
+            if !self.0.is_null() {
+                (*self.0).prev = s;
+            }
+            self.0 = s;
+        }
+
+        /// # Safety
+        /// `s` is in this list.
+        unsafe fn unlink(&mut self, s: *mut Span) {
+            let (prev, next) = ((*s).prev, (*s).next);
+            if prev.is_null() {
+                self.0 = next;
+            } else {
+                (*prev).next = next;
+            }
+            if !next.is_null() {
+                (*next).prev = prev;
+            }
+        }
+    }
+
+    /// Spans that no block is out of: those that still have their memory, how
+    /// many these are, and those that gave it to the kernel; and how many
+    /// others there are.
+    struct Empty {
+        kept: *mut Span,
+        count: usize,
+        bare: *mut Span,
+        used: usize,
+    }
+
+    const NO_SPANS: Empty = Empty { kept: null_mut(), count: 0, bare: null_mut(), used: 0 };
+
+    /// Large blocks that are kept, how many bytes these are, and how many are
+    /// in use.
+    struct Big {
+        lists: [List; CLASSES],
+        kept: usize,
+        used: usize,
+    }
+
+    const NO_BLOCKS: Big = Big { lists: [NONE; CLASSES], kept: 0, used: 0 };
 
     #[derive(Clone, Copy)]
     struct List {
@@ -200,44 +298,225 @@ mod pool {
 
     type Shard = [List; SMALLS];
     static OWN: [Lock<Shard>; SHARDS] = [const { Lock::new([NONE; SMALLS]) }; SHARDS];
-    /// Batches of small blocks that some shard had too many of.
-    static SPARE: [Lock<*mut Free>; SMALLS] = [const { Lock::new(null_mut()) }; SMALLS];
-    /// Large blocks, and how many bytes they are.
-    static BIG: Lock<([List; CLASSES], usize)> = Lock::new(([NONE; CLASSES], 0));
+    static SPANS: [Lock<Spans>; SMALLS] = [const { Lock::new(Spans(null_mut())) }; SMALLS];
+    static EMPTY: Lock<Empty> = Lock::new(NO_SPANS);
+    static BIG: Lock<Big> = Lock::new(NO_BLOCKS);
 
+    /// How many threads have a shard.
+    static THREADS: [AtomicUsize; SHARDS] = [const { AtomicUsize::new(0) }; SHARDS];
+
+    /// The shard of this thread: one that no other has, if there is any. What
+    /// is in it is used by the next thread when this one ends.
     fn shard() -> &'static Lock<Shard> {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        thread_local!(static MINE: Cell<usize> = const { Cell::new(usize::MAX) });
-        MINE.with(|m| {
-            if m.get() == usize::MAX {
-                m.set(NEXT.fetch_add(1, Relaxed) % SHARDS);
+        struct Leave(usize);
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                rest(self.0);
+                THREADS[self.0].fetch_sub(1, Relaxed);
             }
-            &OWN[m.get()]
-        })
+        }
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static MINE: Cell<usize> = const { Cell::new(usize::MAX) };
+            static END: Cell<Option<Leave>> = const { Cell::new(None) };
+        }
+        let mut n = MINE.get();
+        if n == usize::MAX {
+            n = THREADS.iter().position(|t| t.compare_exchange(0, 1, Relaxed, Relaxed).is_ok()).unwrap_or_else(|| {
+                let n = NEXT.fetch_add(1, Relaxed) % SHARDS;
+                THREADS[n].fetch_add(1, Relaxed);
+                n
+            });
+            // This comes first, for the other may allocate.
+            MINE.set(n);
+            if END.try_with(|e| e.set(Some(Leave(n)))).is_err() {
+                THREADS[n].fetch_sub(1, Relaxed);
+            }
+        }
+        &OWN[n]
     }
 
-    /// Gives a list a batch: a spare one, or a new one.
+    extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
+        fn mremap(addr: *mut c_void, len: usize, new: usize, flags: c_int, ...) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> c_int;
+        fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+    }
+    const MADV_DONTNEED: c_int = 4;
+    const MADV_HUGEPAGE: c_int = 14;
+    const MREMAP_MAYMOVE: c_int = 1;
+
+    /// What mmap and mremap answer, with null when there is no memory.
+    fn mapped(p: *mut c_void) -> *mut u8 {
+        if p as isize == -1 { null_mut() } else { p.cast() }
+    }
+
+    /// Memory of the kernel, all zeros.
+    fn map(len: usize) -> *mut u8 {
+        const READ_WRITE: c_int = 1 | 2;
+        const PRIVATE_ANONYMOUS: c_int = 2 | 0x20;
+        // SAFETY: a new mapping, wherever there is room.
+        mapped(unsafe { mmap(null_mut(), len, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0) })
+    }
+
+    /// Memory for a large block of a class.
+    fn large(class: usize) -> *mut u8 {
+        let p = map(room(class));
+        if room(class) >= super::BIG && !p.is_null() {
+            // SAFETY: this changes how the mapping is backed, and nothing when
+            // it fails. It is for all of it: mremap only takes what is one.
+            unsafe { madvise(p.cast(), room(class), MADV_HUGEPAGE) };
+        }
+        p
+    }
+
+    /// Asks the kernel for a region; its spans are the bare ones now.
+    ///
+    /// # Safety
+    /// There are none.
+    unsafe fn region(e: &mut Empty) {
+        let p = map(2 * REGION);
+        if p.is_null() {
+            return;
+        }
+        let before = p.align_offset(REGION);
+        let spans = p.add(before).cast::<Span>();
+        if before > 0 {
+            munmap(p.cast(), before);
+        }
+        munmap(p.add(before + REGION).cast(), REGION - before);
+        for i in (1..REGION / SPAN).rev() {
+            let s = spans.add(i);
+            (*s).next = e.bare;
+            e.bare = s;
+        }
+    }
+
+    /// Fills a list with a batch of blocks.
     ///
     /// # Safety
     /// `list` is the empty one of that class.
     unsafe fn refill(list: &mut List, class: usize) {
-        let n = batch(class);
-        list.head = SPARE[class].with(|s| {
-            let b = *s;
-            if !b.is_null() {
-                *s = (*b).batch;
+        on_fork();
+        let (n, size) = (batch(class), room(class));
+        let mut last: *mut *mut Free = &mut list.head;
+        SPANS[class].with(|spans| {
+            while list.count < n {
+                if spans.0.is_null() {
+                    let s = EMPTY.with(|e| {
+                        e.used += 1;
+                        if !e.kept.is_null() {
+                            let s = e.kept;
+                            e.kept = (*s).next;
+                            e.count -= 1;
+                            return s;
+                        }
+                        if e.bare.is_null() {
+                            region(e);
+                        }
+                        let s = e.bare;
+                        if !s.is_null() {
+                            e.bare = (*s).next;
+                        }
+                        s
+                    });
+                    if s.is_null() {
+                        break;
+                    }
+                    ((*s).free, (*s).cut, (*s).out) = (null_mut(), 0, 0);
+                    spans.link(s);
+                }
+                let s = spans.0;
+                let start = Span::start(s);
+                while list.count < n {
+                    let p = if !(*s).free.is_null() {
+                        let p = (*s).free;
+                        (*s).free = (*p).next;
+                        p
+                    } else if (*s).cut < SPAN / size {
+                        (*s).cut += 1;
+                        start.add(((*s).cut - 1) * size).cast()
+                    } else {
+                        break;
+                    };
+                    (*s).out += 1;
+                    *last = p;
+                    last = &raw mut (*p).next;
+                    list.count += 1;
+                }
+                if (*s).free.is_null() && (*s).cut == SPAN / size {
+                    spans.unlink(s);
+                }
             }
-            b
         });
-        if !list.head.is_null() {
-            list.count = n;
+        *last = null_mut();
+    }
+
+    /// Gives blocks back to their spans.
+    ///
+    /// # Safety
+    /// `p` is a list of blocks of that class.
+    unsafe fn give(mut p: *mut Free, class: usize) {
+        let all = SPAN / room(class);
+        let mut empty: *mut Span = null_mut();
+        SPANS[class].with(|spans| {
+            while !p.is_null() {
+                let next = (*p).next;
+                let s = Span::of(p);
+                if (*s).free.is_null() && (*s).cut == all {
+                    spans.link(s);
+                }
+                (*p).next = (*s).free;
+                (*s).free = p;
+                (*s).out -= 1;
+                if (*s).out == 0 {
+                    spans.unlink(s);
+                    (*s).next = empty;
+                    empty = s;
+                }
+                p = next;
+            }
+        });
+        while !empty.is_null() {
+            let s = empty;
+            empty = (*s).next;
+            let mut over = EMPTY.with(|e| {
+                (*s).next = e.kept;
+                e.kept = s;
+                e.count += 1;
+                e.used = e.used.saturating_sub(1);
+                let mut over = null_mut();
+                while e.count > (KEPT / SPAN).max(e.used / 2) {
+                    let s = e.kept;
+                    e.kept = (*s).next;
+                    e.count -= 1;
+                    (*s).next = over;
+                    over = s;
+                }
+                over
+            });
+            while !over.is_null() {
+                let s = over;
+                over = (*s).next;
+                madvise(Span::start(s).cast(), SPAN, MADV_DONTNEED);
+                EMPTY.with(|e| {
+                    (*s).next = e.bare;
+                    e.bare = s;
+                });
+            }
+        }
+    }
+
+    /// Gives back what is in a shard when a large document has just been
+    /// closed: each block that is kept here keeps a span.
+    fn rest(shard: usize) {
+        if EMPTY.with(|e| e.count) < KEPT / SPAN {
             return;
         }
-        on_fork();
-        let size = room(class);
-        let p = System.alloc(Layout::from_size_align_unchecked(n * size, ALIGN));
-        if !p.is_null() {
-            (0..n).rev().for_each(|i| list.push(p.add(i * size)));
+        for class in 0..SMALLS {
+            let list = OWN[shard].with(|s| std::mem::replace(&mut s[class], NONE));
+            // SAFETY: these blocks are in no other list now.
+            unsafe { give(list.head, class) };
         }
     }
 
@@ -245,12 +524,13 @@ mod pool {
     fn on_fork() {
         type Handler = Option<unsafe extern "C" fn()>;
         extern "C" {
-            fn pthread_atfork(before: Handler, parent: Handler, child: Handler) -> std::ffi::c_int;
+            fn pthread_atfork(before: Handler, parent: Handler, child: Handler) -> c_int;
         }
         unsafe extern "C" fn child() {
             OWN.iter().for_each(|l| l.reset([NONE; SMALLS]));
-            SPARE.iter().for_each(|l| l.reset(null_mut()));
-            BIG.reset(([NONE; CLASSES], 0));
+            SPANS.iter().for_each(|l| l.reset(Spans(null_mut())));
+            EMPTY.reset(NO_SPANS);
+            BIG.reset(NO_BLOCKS);
         }
         static DONE: AtomicBool = AtomicBool::new(false);
         if !DONE.swap(true, Relaxed) {
@@ -259,21 +539,42 @@ mod pool {
         }
     }
 
-    /// The layout that a large block has at the system.
-    fn whole(class: usize) -> Layout {
-        // SAFETY: the alignment is a power of two and the size small.
-        unsafe { Layout::from_size_align_unchecked(room(class), ALIGN) }
-    }
-
-    /// A large block that was kept, or null.
+    /// A large block that was kept, or null. Either way there is one more in
+    /// use.
     unsafe fn kept(class: usize) -> *mut u8 {
-        BIG.with(|(lists, total)| {
-            let p = lists[class].pop();
+        BIG.with(|b| {
+            b.used += room(class);
+            let p = b.lists[class].pop();
             if !p.is_null() {
-                *total -= room(class);
+                b.kept -= room(class);
             }
             p
         })
+    }
+
+    /// Keeps a large block, and gives the kernel what is too much then.
+    ///
+    /// # Safety
+    /// Nobody uses it, and it is of that class.
+    unsafe fn keep(p: *mut u8, class: usize) {
+        let over = |b: &mut Big| {
+            if b.kept <= KEPT.max(b.used / 2) {
+                return None;
+            }
+            let c = (SMALLS..CLASSES).rev().find(|c| b.lists[*c].count > 0)?;
+            b.kept -= room(c);
+            Some((b.lists[c].pop(), c))
+        };
+        let mut next = BIG.with(|b| {
+            b.used = b.used.saturating_sub(room(class));
+            b.lists[class].push(p);
+            b.kept += room(class);
+            over(b)
+        });
+        while let Some((p, c)) = next {
+            munmap(p.cast(), room(c));
+            next = BIG.with(over);
+        }
     }
 
     pub struct Pool;
@@ -285,8 +586,8 @@ mod pool {
     }
 
     // SAFETY: a block of a class has at least the bytes that were asked for
-    // and is a multiple of 16 bytes from the start of memory of the system
-    // that is aligned to as many. It is in one list, or with one owner.
+    // and is a multiple of 16 bytes from the start of a span, or a mapping. It
+    // is in one list, or with one owner.
     unsafe impl GlobalAlloc for Pool {
         unsafe fn alloc(&self, l: Layout) -> *mut u8 {
             if !Pool::has(&l, l.size()) {
@@ -302,7 +603,7 @@ mod pool {
                 });
             }
             match kept(c) {
-                p if p.is_null() => System.alloc(whole(c)),
+                p if p.is_null() => large(c),
                 p => p,
             }
         }
@@ -316,7 +617,7 @@ mod pool {
             if !p.is_null() {
                 p.write_bytes(0, l.size());
             } else if c >= SMALLS {
-                return System.alloc_zeroed(whole(c));
+                return large(c);
             }
             p
         }
@@ -327,35 +628,26 @@ mod pool {
             }
             let c = class(l.size());
             if c >= SMALLS {
-                let keeps = BIG.with(|(lists, total)| {
-                    let keeps = *total + room(c) <= KEPT;
-                    if keeps {
-                        lists[c].push(p);
-                        *total += room(c);
-                    }
-                    keeps
-                });
-                if !keeps {
-                    System.dealloc(p, whole(c));
-                }
+                keep(p, c);
                 return;
             }
-            shard().with(|s| {
+            let many = shard().with(|s| {
                 let (list, n) = (&mut s[c], batch(c));
                 list.push(p);
-                if list.count >= 2 * n {
-                    // One batch stays.
-                    let first = list.head;
-                    let last = (1..n).fold(first, |p, _| (*p).next);
-                    list.head = (*last).next;
-                    list.count -= n;
-                    (*last).next = null_mut();
-                    SPARE[c].with(|s| {
-                        (*first).batch = *s;
-                        *s = first;
-                    });
+                if list.count < 2 * n {
+                    return null_mut();
                 }
-            })
+                // One batch stays.
+                let first = list.head;
+                let last = (1..n).fold(first, |p, _| (*p).next);
+                list.head = (*last).next;
+                list.count -= n;
+                (*last).next = null_mut();
+                first
+            });
+            if !many.is_null() {
+                give(many, c);
+            }
         }
 
         unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
@@ -368,11 +660,19 @@ mod pool {
                         return p;
                     }
                     if a >= SMALLS && b >= SMALLS {
-                        // One that was kept is there already; the system may
+                        // One that was kept is there already; the kernel does
                         // not have to copy.
-                        let to = kept(b);
+                        let mut to = kept(b);
                         if to.is_null() {
-                            return System.realloc(p, whole(a), room(b));
+                            to = mapped(mremap(p.cast(), room(a), room(b), MREMAP_MAYMOVE));
+                            if !to.is_null() {
+                                BIG.with(|b| b.used = b.used.saturating_sub(room(a)));
+                                return to;
+                            }
+                            to = large(b);
+                            if to.is_null() {
+                                return to;
+                            }
                         }
                         to.copy_from_nonoverlapping(p, l.size().min(size));
                         self.dealloc(p, l);
@@ -404,6 +704,40 @@ mod pool {
                 assert!(size < 64 || room(c) <= size + size / 4 + 1, "{size}");
             }
             assert_eq!((class(SMALL) + 1, room(SMALLS - 1), room(CLASSES - 1)), (SMALLS, SMALL, LARGE));
+        }
+
+        /// Much memory goes back to the kernel, and can be had again.
+        #[test]
+        fn what_a_large_document_needed_is_given_back() {
+            const MANY: usize = 300 << 20;
+            let resident = || {
+                let all = std::fs::read_to_string("/proc/self/statm").unwrap();
+                all.split(' ').nth(1).unwrap().parse::<usize>().unwrap() * 4096
+            };
+            for size in [100, 3000, 60_000, 1_500_000] {
+                let l = Layout::from_size_align(size, 8).unwrap();
+                for _ in 0..2 {
+                    let before = resident();
+                    let all: Vec<*mut u8> = (0..MANY / size)
+                        .map(|i| unsafe {
+                            let p = Pool.alloc_zeroed(l);
+                            assert!(!p.is_null() && *p == 0 && *p.add(size - 1) == 0);
+                            p.write_bytes(i as u8 | 1, size);
+                            p
+                        })
+                        .collect();
+                    let most = resident();
+                    assert!(most > before + MANY / 2, "{size}: {before} {most}");
+                    for (i, p) in all.iter().enumerate() {
+                        unsafe {
+                            assert!(**p == i as u8 | 1 && *p.add(size - 1) == i as u8 | 1);
+                            Pool.dealloc(*p, l);
+                        }
+                    }
+                    let left = resident();
+                    assert!(left < most - MANY / 2, "{size}: {before} {most} {left}");
+                }
+            }
         }
 
         /// Blocks of all sizes that go from thread to thread, grow and shrink,
