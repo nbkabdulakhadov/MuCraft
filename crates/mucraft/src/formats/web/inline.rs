@@ -6,6 +6,7 @@ use super::fonts::{Fonts, Set};
 use super::layout::{Engine, Floats, Frag, Kid, What};
 use super::style::*;
 use super::tree::{Kind, Node, MARK};
+use super::DEEP;
 use super::value::Size;
 use crate::font::shape::{is_ignored, is_mark, script_of, Tag};
 use crate::formats::office::bidi;
@@ -123,7 +124,7 @@ impl<'n> Collector<'n> {
                     self.push(Piece::Atom(n), OBJECT);
                     self.space = false;
                 }
-                Kind::Box if matches!(n.style.own.display, Display::Inline | Display::Ruby | Display::RubyText) && depth < 200 => {
+                Kind::Box if matches!(n.style.own.display, Display::Inline | Display::Ruby | Display::RubyText) && depth < DEEP => {
                     if n.style.own.display == Display::Ruby && n.kids.iter().any(|k| k.style.own.display == Display::RubyText) {
                         self.push(Piece::Atom(n), OBJECT);
                         self.space = false;
@@ -1009,12 +1010,13 @@ impl<'n> Engine<'n> {
             if !drawn && n.names.is_empty() {
                 continue;
             }
-            let inside: Vec<usize> = (0..order.len()).filter(|&k| (from..to).contains(&puts[order[k]].cell)).collect();
+            let up_to = |cell: usize| order.partition_point(|&p| puts[p].cell < cell);
+            let inside = up_to(from)..up_to(to);
             if inside.is_empty() {
                 continue;
             }
-            let a = inside.iter().map(|&k| places[k]).fold(f32::INFINITY, f32::min);
-            let b = inside.iter().map(|&k| places[k] + advs[k]).fold(f32::NEG_INFINITY, f32::max);
+            let a = inside.clone().map(|k| places[k]).fold(f32::INFINITY, f32::min);
+            let b = inside.map(|k| places[k] + advs[k]).fold(f32::NEG_INFINITY, f32::max);
             let set = self.fonts.set(&n.style.text.font);
             let (pad_top, pad_bottom) = (o.padding[0].of(0.0) + o.border[0], o.padding[2].of(0.0) + o.border[2]);
             let (a1, _) = self.height_of(&n.style);

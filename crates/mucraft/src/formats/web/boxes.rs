@@ -108,7 +108,7 @@ pub fn arrange(n: &mut Node) {
 }
 
 fn arrange_in(n: &mut Node, depth: u32) {
-    if depth > 400 {
+    if depth > super::DEEP {
         n.kids.clear();
         return;
     }

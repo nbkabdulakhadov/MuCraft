@@ -6,6 +6,7 @@ use super::inline::{Content, Run};
 use super::style::*;
 use super::tree::{Kind, Node, Pic};
 use super::value::{Len, Size};
+use super::DEEP;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -268,6 +269,8 @@ pub struct Engine<'n> {
     done: HashMap<Key, Rc<Frag>>,
     contents: HashMap<*const Node, Rc<Content<'n>>>,
     widths: HashMap<*const Node, (f32, f32)>,
+    /// See [`Engine::leading`]: for a box and the width around it.
+    leads: HashMap<(*const Node, u32), (Margin, bool)>,
     pub page: (f32, f32),
     /// What boxes are placed in that stand on the sheet itself.
     pub sheet: (f32, f32),
@@ -303,7 +306,7 @@ pub fn sum(a: &[f32; 4]) -> (f32, f32) {
 
 impl<'n> Engine<'n> {
     pub fn new(fonts: &'n Fonts<'n>, page: (f32, f32)) -> Engine<'n> {
-        Engine { fonts, nodes: Vec::new(), done: HashMap::new(), contents: HashMap::new(), widths: HashMap::new(), page, sheet: page, depth: 0, quirks: false, tables: HashMap::new(), leaves: None, leaf: "".into(), used: "".into(), paged: false, first: None }
+        Engine { fonts, nodes: Vec::new(), done: HashMap::new(), contents: HashMap::new(), widths: HashMap::new(), leads: HashMap::new(), page, sheet: page, depth: 0, quirks: false, tables: HashMap::new(), leaves: None, leaf: "".into(), used: "".into(), paged: false, first: None }
     }
 
     /// The whole page as one long box, and what is fixed to each sheet.
@@ -464,7 +467,7 @@ impl<'n> Engine<'n> {
         if let Some(w) = self.widths.get(&(n as *const Node)) {
             return *w;
         }
-        if self.depth > 120 {
+        if self.depth > DEEP {
             return (0.0, 0.0);
         }
         self.depth += 1;
@@ -632,7 +635,7 @@ impl<'n> Engine<'n> {
         if let Some(f) = self.done.get(&key) {
             return f.clone();
         }
-        if self.depth > 120 {
+        if self.depth > DEEP {
             return Rc::new(Frag::new(0.0, 0.0, n.style.clone(), What::Box));
         }
         self.depth += 1;
@@ -958,6 +961,21 @@ impl<'n> Engine<'n> {
     /// The margins that meet at the start of a box; whether nothing in it
     /// keeps them apart.
     fn leading(&mut self, n: &'n Node, w: f32, m: &mut Margin) -> bool {
+        let key = (n as *const Node, w.to_bits());
+        let (own, through) = match self.leads.get(&key) {
+            Some(l) => *l,
+            None => {
+                let mut own = Margin::default();
+                let through = self.leading_of(n, w, &mut own);
+                self.leads.insert(key, (own, through));
+                (own, through)
+            }
+        };
+        m.join(own);
+        through
+    }
+
+    fn leading_of(&mut self, n: &'n Node, w: f32, m: &mut Margin) -> bool {
         let own = self.margins(n, w);
         m.add(own[0]);
         let frame = self.frame(n, w);
@@ -969,7 +987,7 @@ impl<'n> Engine<'n> {
         if Self::is_text(n) {
             return self.content(n).is_empty() && frame[2] == 0.0 && !set(&o.height) && !set(&o.min_height);
         }
-        let inner = w - own[1] - own[3] - frame[1] - frame[3];
+        let inner = (w - own[1] - own[3] - frame[1] - frame[3]).max(0.0);
         for k in &n.kids {
             if k.is_out() || matches!(k.kind, Kind::Marker) {
                 continue;
@@ -1246,7 +1264,7 @@ impl<'n> Engine<'n> {
 
     /// A block in the flow around it.
     fn block_in(&mut self, n: &'n Node, s: Space, floats: &mut Floats, at: (f32, f32), top: f32, around: &Style) -> Rc<Frag> {
-        if self.depth > 250 {
+        if self.depth > DEEP {
             return Rc::new(Frag::new(0.0, 0.0, n.style.clone(), What::Box));
         }
         self.depth += 1;

@@ -254,9 +254,19 @@ pub struct Slot {
     pub item: Item,
     parent: usize,
     pub kids: Vec<usize>,
+    /// It is in [`Tree::under`].
+    under: bool,
 }
 
 const NONE: usize = usize::MAX;
+
+/// Elements that are nested deeper than this are beside each other, as in
+/// browsers.
+pub const DEEP: usize = 512;
+
+/// After so many elements that were opened again only the last ones are:
+/// a page with thousands of `<font>` without an end would have millions.
+const AGAIN: usize = 100_000;
 
 const SPECIAL: &[&str] = &[
     "address", "applet", "area", "article", "aside", "base", "basefont", "bgsound", "blockquote", "body", "br", "button", "caption", "center", "col", "colgroup", "dd", "details", "dir", "div", "dl", "dt", "embed", "fieldset",
@@ -276,7 +286,10 @@ const BREAKOUT: &[&str] = &[
 struct Tree<'a> {
     t: Tokens<'a>,
     n: Vec<Slot>,
+    /// The open elements, `DEEP` of them at most.
     open: Vec<usize>,
+    /// Open elements that have no place there: they come before the last.
+    under: Vec<usize>,
     /// Elements like `<b>` that go on after others have ended; `NONE` is a
     /// mark that those before are not looked at.
     active: Vec<usize>,
@@ -287,6 +300,8 @@ struct Tree<'a> {
     /// Text goes before the table that it is in.
     foster: bool,
     newline: bool,
+    /// So many elements were opened again.
+    again: usize,
     /// How it goes on after each of the templates that are open.
     outer: Vec<Mode>,
 }
@@ -330,11 +345,12 @@ pub fn within(s: &str, name: &str, foreign: bool) -> (Vec<Slot>, usize) {
 }
 
 fn start(s: &str, keep: bool) -> Tree<'_> {
-    let root = Slot { item: Item::Element { name: "html".into(), attrs: Vec::new(), foreign: false }, parent: NONE, kids: Vec::new() };
+    let root = Slot { item: Item::Element { name: "html".into(), attrs: Vec::new(), foreign: false }, parent: NONE, kids: Vec::new(), under: false };
     Tree {
         t: Tokens { s, p: 0, raw: None, plain: false, keep },
         n: vec![root],
         open: vec![0],
+        under: Vec::new(),
         active: Vec::new(),
         mode: Mode::BeforeHead,
         body: NONE,
@@ -342,6 +358,7 @@ fn start(s: &str, keep: bool) -> Tree<'_> {
         form: false,
         foster: false,
         newline: false,
+        again: 0,
         outer: Vec::new(),
     }
 }
@@ -368,12 +385,12 @@ impl<'a> Tree<'a> {
 
     /// Takes the tree apart into elements, without going deep.
     fn build(mut self, root: usize) -> Element {
-        fn one(n: &mut [Slot], i: usize, depth: u32) -> Node {
+        fn one(n: &mut [Slot], i: usize, depth: usize) -> Node {
             let kids = std::mem::take(&mut n[i].kids);
             match std::mem::replace(&mut n[i].item, Item::Text(String::new())) {
                 Item::Text(t) | Item::Comment(t) => Node::Text(t),
                 Item::Element { name, attrs, .. } => {
-                    let children = if depth < 512 { kids.into_iter().map(|k| one(n, k, depth + 1)).collect() } else { Vec::new() };
+                    let children = if depth <= DEEP { kids.into_iter().map(|k| one(n, k, depth + 1)).collect() } else { Vec::new() };
                     Node::Element(Element { name, attrs, children })
                 }
             }
@@ -389,6 +406,10 @@ impl<'a> Tree<'a> {
             Item::Element { name, .. } => name,
             _ => "",
         }
+    }
+
+    fn is_open(&self, i: usize) -> bool {
+        self.n[i].under || self.open.contains(&i)
     }
 
     fn current(&self) -> usize {
@@ -410,7 +431,7 @@ impl<'a> Tree<'a> {
                 let table = self.open[i];
                 let parent = self.n[table].parent;
                 if parent != NONE {
-                    return (parent, self.n[parent].kids.iter().position(|k| *k == table));
+                    return (parent, self.n[parent].kids.iter().rposition(|k| *k == table));
                 }
                 return (self.open[i.saturating_sub(1)], None);
             }
@@ -420,7 +441,7 @@ impl<'a> Tree<'a> {
 
     fn put(&mut self, item: Item, (parent, at): (usize, Option<usize>)) -> usize {
         let i = self.n.len();
-        self.n.push(Slot { item, parent, kids: Vec::new() });
+        self.n.push(Slot { item, parent, kids: Vec::new(), under: false });
         match at {
             Some(at) => self.n[parent].kids.insert(at, i),
             None => self.n[parent].kids.push(i),
@@ -433,6 +454,11 @@ impl<'a> Tree<'a> {
     }
 
     fn push_in(&mut self, name: &str, attrs: Vec<(String, String)>, foreign: bool) -> usize {
+        if self.open.len() >= DEEP {
+            let last = self.open.pop().unwrap();
+            self.n[last].under = true;
+            self.under.push(last);
+        }
         let place = self.place(self.current());
         let i = self.put(Item::Element { name: name.into(), attrs, foreign }, place);
         self.open.push(i);
@@ -508,10 +534,14 @@ impl<'a> Tree<'a> {
     /// Opens again what formats text, after what it was in has ended.
     fn reopen(&mut self) {
         let Some(last) = self.active.last() else { return };
-        if *last == NONE || self.open.contains(last) {
+        if *last == NONE || self.is_open(*last) {
             return;
         }
-        let from = self.active.iter().rposition(|i| *i == NONE || self.open.contains(i)).map_or(0, |i| i + 1);
+        let mut from = self.active.iter().rposition(|i| *i == NONE || self.is_open(*i)).map_or(0, |i| i + 1);
+        if self.again > AGAIN {
+            from = from.max(self.active.len().saturating_sub(4));
+        }
+        self.again += self.active.len() - from;
         for k in from..self.active.len() {
             let Item::Element { name, attrs, .. } = &self.n[self.active[k]].item else { continue };
             let (name, attrs) = (name.clone(), attrs.clone());
@@ -526,6 +556,9 @@ impl<'a> Tree<'a> {
         let all: Vec<usize> = (from..self.active.len()).filter(|&k| same(self, self.active[k])).collect();
         if all.len() >= 3 {
             self.active.remove(all[0]);
+        }
+        if self.active.len() >= DEEP {
+            self.active.remove(0);
         }
         let i = self.push(name, attrs);
         self.active.push(i);
@@ -623,7 +656,7 @@ impl<'a> Tree<'a> {
             Item::Text(t) => Item::Text(t.clone()),
             Item::Comment(t) => Item::Comment(t.clone()),
         };
-        self.n.push(Slot { item, parent, kids: Vec::new() });
+        self.n.push(Slot { item, parent, kids: Vec::new(), under: false });
         self.n.len() - 1
     }
 
@@ -631,7 +664,7 @@ impl<'a> Tree<'a> {
         let old = self.n[i].parent;
         let mut at = at;
         if old != NONE {
-            if let Some(k) = self.n[old].kids.iter().position(|c| *c == i) {
+            if let Some(k) = self.n[old].kids.iter().rposition(|c| *c == i) {
                 self.n[old].kids.remove(k);
                 if old == parent && at.is_some_and(|a| a > k) {
                     at = at.map(|a| a - 1);
@@ -668,6 +701,15 @@ impl<'a> Tree<'a> {
     }
 
     fn token(&mut self, t: Token) {
+        self.take(t);
+        while self.open.len() < DEEP {
+            let Some(i) = self.under.pop() else { break };
+            self.n[i].under = false;
+            self.open.push(i);
+        }
+    }
+
+    fn take(&mut self, t: Token) {
         let skip = std::mem::take(&mut self.newline);
         let t = match t {
             // The line break right after `<pre>` does not count.
@@ -1464,6 +1506,25 @@ mod tests {
         // As programs that make pages leave them; the time grows as their
         // number does.
         assert_eq!(shape(&"<!--!--><script></script>x".repeat(200_000)).matches('x').count(), 200_000);
+    }
+
+    #[test]
+    fn deeper_than_anyone_goes() {
+        let deep = |n: usize| format!("{}x{}y", "<div>".repeat(n), "</div>".repeat(n));
+        fn depth(e: &Element) -> usize {
+            1 + e.elements().map(depth).max().unwrap_or(0)
+        }
+        for n in [100, 600, 100_000] {
+            let s = deep(n);
+            let e = parse(&s);
+            assert!(depth(&e) <= DEEP + 1);
+            let t = e.text();
+            assert!(t.contains('x') && t.ends_with('y'), "{n}");
+        }
+        // Elements that go on after others have ended are not opened again
+        // for ever.
+        let s: String = (0..5000).map(|i| format!("<font color={i}>x<p>")).collect();
+        assert!(parts(&s).len() < 200_000);
     }
 
     #[test]

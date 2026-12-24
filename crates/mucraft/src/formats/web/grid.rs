@@ -181,17 +181,21 @@ impl<'n> Engine<'n> {
             spots[i] = Some(s);
         }
         let mut cursor = (0usize, 0usize);
+        // Where the search for a place of this size ended before: what is
+        // before that is taken for all that come later.
+        let mut ends: std::collections::HashMap<(usize, usize, Option<usize>, usize), (usize, usize)> = Default::default();
         for (i, (r, c)) in wanted.iter().enumerate() {
             if spots[i].is_some() {
                 continue;
             }
             let mut s = Spot { row: 0, col: 0, rows: r.1.min(1000), cols: c.1.min(1000) };
-            if o.dense {
-                cursor = (0, 0);
-            }
             let other = if by_col { r.0.map(|r| (r - r0) as usize) } else { c.0.map(|c| (c - c0) as usize) };
             let limit = if by_col { height } else { width };
             let size = if by_col { s.rows } else { s.cols };
+            let key = (s.rows, s.cols, other, limit);
+            if o.dense {
+                cursor = ends.get(&key).copied().unwrap_or((0, 0));
+            }
             // Along the line, then the next line.
             let (mut a, mut b) = cursor;
             if let Some(x) = other {
@@ -213,6 +217,7 @@ impl<'n> Engine<'n> {
             }
             mark(&mut taken, s);
             cursor = (a, b);
+            ends.insert(key, cursor);
             (width, height) = (width.max(s.col + s.cols), height.max(s.row + s.rows));
             spots[i] = Some(s);
         }

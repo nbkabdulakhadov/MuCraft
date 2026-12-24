@@ -418,7 +418,7 @@ impl Tree {
     /// places of its slots.
     fn inside(&self, i: Id, host: Id, (marks, depth): (bool, u32), out: &mut Vec<xml::Node>) {
         // As deep as pages can be when they are read.
-        if depth > 512 {
+        if depth as usize > crate::formats::htmltree::DEEP + 1 {
             return;
         }
         for k in self.kids(i) {

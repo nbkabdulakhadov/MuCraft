@@ -470,7 +470,7 @@ fn set_in(f: &Rc<Frag>, x: f32, mut y: f32, p: &Pages, depth: u32, fresh: bool, 
         }
     }
     let mut out = Placed { frag: f.clone(), x, y, h: f.h, kids: Vec::with_capacity(f.kids.len()), top: y, bottom: y + f.h, left: x, right: x + f.w, runs: Vec::new() };
-    if depth > 400 {
+    if depth > super::DEEP {
         return (out, 0.0);
     }
     // What is whole needs no more care.
@@ -669,7 +669,7 @@ fn has_breaks(f: &Frag, depth: u32, p: &Pages) -> bool {
 fn fill(out: &mut Placed) {
     fn deep(f: &Rc<Frag>, x: f32, y: f32, depth: u32) -> Placed {
         let mut p = Placed { frag: f.clone(), x, y, h: f.h, kids: Vec::new(), top: y, bottom: y + f.h, left: x, right: x + f.w, runs: Vec::new() };
-        if depth < 400 {
+        if depth < super::DEEP {
             p.kids = f.kids.iter().map(|k| deep(&k.frag, x + k.x, y + k.y, depth + 1)).collect();
         }
         extent(&mut p);

@@ -286,7 +286,7 @@ impl<'a> Painter<'a> {
 
     /// The same with those that are fixed to the page, at their levels.
     fn stack(&mut self, p: &Placed, force: bool, fixed: &[Placed]) {
-        if !self.seen(p) && !force || self.depth > 300 {
+        if !self.seen(p) && !force || self.depth > super::DEEP {
             return;
         }
         let s = &p.frag.style;
@@ -449,11 +449,16 @@ impl<'a> Painter<'a> {
             What::Columns(flow, cols) => {
                 let (range, shift) = (self.range, self.shift);
                 for c in cols {
+                    // What of it is on this page.
+                    let on = ((c.from + range.0 - p.y).max(c.from), (c.from + range.1 - p.y).min(c.to));
+                    if on.0 >= on.1 {
+                        continue;
+                    }
                     let mut r = Path::new();
                     r.rect(p.x + c.x - 1e4, p.y - shift, c.w + 2e4, c.to - c.from);
                     self.out.push(Item::Clip(r, false));
                     self.out.push(Item::Space(Matrix::translate(p.x + c.x, p.y - shift)));
-                    (self.range, self.shift) = ((c.from, c.to), c.from);
+                    (self.range, self.shift) = (on, c.from);
                     self.context(flow, true);
                     (self.range, self.shift) = (range, shift);
                     self.out.push(Item::Back);
@@ -1631,7 +1636,7 @@ fn alone(p: &Placed) -> bool {
 
 /// Finds the boxes with levels in a box.
 fn gather<'p>(p: &'p Placed, out: &mut Layers<'p>, cuts: &mut Vec<&'p Placed>, top: bool, depth: u32, range: (f32, f32)) {
-    if depth > 400 {
+    if depth > super::DEEP {
         return;
     }
     let cut = !top && boxed(p) && p.frag.style.own.hidden;

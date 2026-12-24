@@ -436,10 +436,14 @@ impl WebDocument {
     }
 }
 
+/// How deep boxes are nested at most: elements are as deep as
+/// [`super::htmltree::DEEP`], and some are boxes in boxes.
+const DEEP: u32 = 1600;
+
 /// The pages of one file, made with room for deeply nested elements.
 fn pages_of(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fonts::Shared>) -> Vec<Page> {
     std::thread::scope(|s| {
-        let made = std::thread::Builder::new().stack_size(128 << 20).spawn_scoped(s, || lay_out(html, path, load, o, shared, None));
+        let made = std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || lay_out(html, path, load, o, shared, None));
         match made {
             Ok(t) => t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
             Err(_) => Vec::new(),
@@ -744,7 +748,7 @@ fn reach(f: &layout::Frag, x: f32, y: f32, depth: u32) -> Rect {
     let o = &f.style.own;
     let is_box = matches!(f.what, layout::What::Box | layout::What::Picture(..));
     let mut r = Rect::new(x, y, if depth == 0 { x } else { x + f.w }, y + f.h);
-    if depth <= 200 && !(o.hidden && is_box) && !matches!(f.what, layout::What::Text(_)) {
+    if depth <= DEEP && !(o.hidden && is_box) && !matches!(f.what, layout::What::Text(_)) {
         for k in &f.kids {
             let k = reach(&k.frag, x + k.x, y + k.y, depth + 1);
             r = Rect::new(r.x0.min(k.x0), r.y0.min(k.y0), r.x1.max(k.x1), r.y1.max(k.y1));
@@ -771,7 +775,7 @@ fn last_end(p: &page::Placed) -> f32 {
 fn content_end(p: &page::Placed, depth: u32) -> f32 {
     let o = &p.frag.style.own;
     let mut end = p.y + p.h;
-    if depth < 200 && !o.hidden {
+    if depth < DEEP && !o.hidden {
         for k in &p.kids {
             end = end.max(content_end(k, depth + 1));
         }
@@ -793,8 +797,10 @@ fn page_text(p: &page::Placed, from: f32, to: f32) -> String {
                 }
                 return;
             }
-            layout::What::Columns(f, _) => {
-                walk(f, f32::MIN, f32::MAX, out);
+            layout::What::Columns(f, cols) => {
+                for c in cols {
+                    walk(f, (c.from + from - p.y).max(c.from), (c.from + to - p.y).min(c.to), out);
+                }
                 return;
             }
             _ => {}
@@ -1233,6 +1239,15 @@ mod tests {
         assert_eq!(wide("#f { position: fixed; left: 650px }", "<div id=f></div>"), 100);
         assert_eq!(wide("#f { position: absolute; left: 650px } div { position: relative; overflow: hidden }", "<div><div id=f></div></div>"), 100);
         assert_eq!(wide("body { overflow-x: hidden } #f { width: 750px }", "<div id=f></div>"), 80);
+    }
+
+    #[test]
+    fn deeply_nested_boxes_keep_their_text() {
+        for (from, to) in [("<div>", "</div>"), ("<span>", "</span>"), ("<table><tr><td>", "</table>"), ("<div style='display: flex'>", "</div>"), ("<div style='display: grid'>", "</div>"), ("<div style='float: left'>", "</div>"), ("<div style='display: inline-block'>", "</div>")] {
+            let d = page("td { padding: 0 } table { border-spacing: 0 }", &format!("{}in{}<p>after</p>", from.repeat(700), to.repeat(700)));
+            let l: Vec<String> = lines(&d).into_iter().map(|l| l.2).collect();
+            assert_eq!(l, ["in", "after"], "{from}");
+        }
     }
 
     #[test]

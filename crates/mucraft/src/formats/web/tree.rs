@@ -577,7 +577,7 @@ impl<'a> Maker<'a> {
     }
 
     fn element(&mut self, e: usize, parent: &Style, out: &mut Vec<Node>) {
-        if self.depth > 400 {
+        if self.depth > super::DEEP {
             return;
         }
         let Some(mut s) = self.style(e, None, parent, e == 0) else { return };
