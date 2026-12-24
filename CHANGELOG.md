@@ -42,7 +42,7 @@ Nothing has been released yet: all of this will be version 0.1.0. Details of eac
 
 **Server**
 
-- `mucraft serve`: the routes and fields of Gotenberg 9 for web pages, office documents and operations on PDF files, with webhooks, `downloadFrom`, results in S3 buckets, Basic and OpenID Connect sign-in, health and version routes.
+- `mucraft serve`: the routes and fields of Gotenberg 9 for web pages, office documents and operations on PDF files, with a warning for unknown form fields (`--api-strict-fields`: refused), webhooks, `downloadFrom`, results in S3 buckets, Basic and OpenID Connect sign-in, health and version routes.
 - Web pages by URL: a TLS 1.3 client, cookies, headers, rules for what may be loaded, conditions to wait for.
 
 **Scripts and tools**

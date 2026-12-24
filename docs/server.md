@@ -7,6 +7,8 @@ mucraft serve --api-port 8080 --api-timeout 2m --log-format text
 
 Routes, fields and answers are those of [Gotenberg](https://gotenberg.dev) 9, so its clients work with it; `/version` therefore answers `9.14.0`, while `/` and `/debug` tell the version of MuCraft. `tools/sdktest.py` runs the tests of clients against it. `mucraft serve --help` lists the settings; each one can be given in the environment too (`API_PORT` for `--api-port`).
 
+A form field that the route does not know does nothing, and the log has a warning that names it; so requests made for other versions of Gotenberg work. With `--api-strict-fields` the answer is 400, as that of Gotenberg 9. Fields of Gotenberg 8 that have another name now or became stages (`merge`, `pdfa`, `metadata`, `nativePageRanges`, …) are answered with 400 always, as the file would not be what was asked for.
+
 ```sh
 curl http://localhost:3000/forms/chromium/convert/html -F files=@index.html -F files=@style.css -o page.pdf
 curl http://localhost:3000/forms/chromium/convert/url -F url=https://example.com -F printBackground=true -o site.pdf
