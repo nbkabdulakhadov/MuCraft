@@ -13,6 +13,7 @@ use super::forms;
 use super::object::{Dict, Object};
 use crate::font::encodings::decode_pdf_text_string;
 use crate::js::{date, native, new_obj, Interp, Kind, Value};
+use crate::util::deep::apart;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1045,6 +1046,10 @@ fn printx(fmt: &str, src: &str) -> String {
 /// Runs keystroke (commit) and validation scripts for values typed by the
 /// user; returns the (possibly normalised) values, or the rejection message.
 pub fn validate(doc: &Document, values: HashMap<String, String>, changed: &[String]) -> Result<HashMap<String, String>, String> {
+    apart(|| validate_here(doc, values, changed))
+}
+
+fn validate_here(doc: &Document, values: HashMap<String, String>, changed: &[String]) -> Result<HashMap<String, String>, String> {
     let facts = DocFacts::of(doc);
     let fields = facts.fields.clone();
     let mut rt = FormScripts::new(facts, values);
@@ -1095,6 +1100,10 @@ fn run_document_level(doc: &Document, rt: &mut FormScripts, log: &mut Vec<String
 /// Recomputes calculated fields (in /CO order) for the given values and
 /// returns (new values, formatted display text per field, messages).
 pub fn calculate(doc: &Document, values: HashMap<String, String>) -> (HashMap<String, String>, HashMap<String, String>, Vec<String>) {
+    apart(|| calculate_here(doc, values))
+}
+
+fn calculate_here(doc: &Document, values: HashMap<String, String>) -> (HashMap<String, String>, HashMap<String, String>, Vec<String>) {
     let facts = DocFacts::of(doc);
     let fields = facts.fields.clone();
     let mut rt = FormScripts::new(facts, values);
@@ -1221,6 +1230,10 @@ pub fn run_document_scripts_save(doc: &Document, mode: super::writer::SaveMode) 
 
 /// The same with scripts (name and code) that the document does not have.
 pub fn run_scripts_save(doc: &Document, code: &[(String, String)], mode: super::writer::SaveMode) -> (Vec<String>, Option<crate::error::Result<Vec<u8>>>) {
+    apart(|| run_scripts_save_here(doc, code, mode))
+}
+
+fn run_scripts_save_here(doc: &Document, code: &[(String, String)], mode: super::writer::SaveMode) -> (Vec<String>, Option<crate::error::Result<Vec<u8>>>) {
     let facts = DocFacts::of(doc);
     let values: HashMap<String, String> = facts.fields.iter().map(|f| (f.name.clone(), f.value.clone())).collect();
     let mut rt = FormScripts::new(facts, values);
@@ -1251,6 +1264,10 @@ pub fn run_scripts_save(doc: &Document, code: &[(String, String)], mode: super::
 
 /// Runs document-level and open-action scripts; returns their output.
 pub fn run_document_scripts(doc: &Document) -> Vec<String> {
+    apart(|| run_document_scripts_here(doc))
+}
+
+fn run_document_scripts_here(doc: &Document) -> Vec<String> {
     let facts = DocFacts::of(doc);
     let values: HashMap<String, String> = facts.fields.iter().map(|f| (f.name.clone(), f.value.clone())).collect();
     let mut rt = FormScripts::new(facts, values);

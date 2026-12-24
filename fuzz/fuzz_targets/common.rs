@@ -2,14 +2,29 @@
 #![allow(dead_code)]
 use mucraft::{AnyDocument, RenderOptions};
 
-/// Draws, reads and converts the first pages of a document.
-pub fn look(doc: &AnyDocument) {
+/// Writes an input to the file that `$FUZZ_LAST` names before it is tried:
+/// libFuzzer leaves none when a stack overflows.
+pub fn keep(data: &[u8]) {
+    static LAST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if let Some(f) = LAST.get_or_init(|| std::env::var("FUZZ_LAST").ok()) {
+        let _ = std::fs::write(f, data);
+    }
+}
+
+/// Draws, reads or converts the first pages of a document: `data` says which,
+/// so that each input is quick and always does the same.
+pub fn look(doc: &AnyDocument, data: &[u8]) {
+    let which = mucraft::filter::checksum::crc32(data) % 3;
     for i in 0..doc.page_count().min(2) {
-        let (w, h) = doc.page_size(i);
-        let zoom = (300.0 / w.max(h).max(1.0)).min(1.0);
-        let _ = doc.render(i, &RenderOptions { zoom, ..Default::default() });
-        let _ = doc.text(i);
-        let _ = mucraft::output::write_pdf(doc, &[i], &mut std::io::sink());
+        match which {
+            0 => {
+                let (w, h) = doc.page_size(i);
+                let zoom = (200.0 / w.max(h).max(1.0)).min(1.0);
+                let _ = doc.render(i, &RenderOptions { zoom, ..Default::default() });
+            }
+            1 => drop(doc.text(i)),
+            _ => drop(mucraft::output::write_pdf(doc, &[i], &mut std::io::sink())),
+        }
     }
 }
 
@@ -23,7 +38,7 @@ pub fn setup() {
 pub fn open(data: &[u8], ext: &str) {
     setup();
     if let Ok(doc) = AnyDocument::from_bytes(data.to_vec(), ext) {
-        look(&doc);
+        look(&doc, data);
     }
 }
 

@@ -5,6 +5,7 @@
 mod common;
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
+    common::keep(data);
     let mark = b"\n\0PART ";
     let mut parts: Vec<(String, &[u8])> = Vec::new();
     let mut at = 0;

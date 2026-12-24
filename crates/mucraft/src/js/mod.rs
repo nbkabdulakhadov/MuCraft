@@ -25,6 +25,7 @@ pub mod tz;
 
 pub use stdlib::make_date;
 
+use crate::util::deep::{too_deep, Deep};
 use ast::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -723,6 +724,7 @@ impl Interp {
     /// Runs a script; returns the last expression value or the error text.
     /// Pending promise jobs and timers run afterwards.
     pub fn eval(&mut self, src: &str, this: Value) -> Result<Value, String> {
+        let _deep = Deep::begin();
         let prog = parse::parse_program(src)?;
         self.steps = 0;
         let scope = self.global.clone();
@@ -747,6 +749,11 @@ impl Interp {
             return Err(format!("uncaught exception: {}", v.to_str()));
         }
         Ok(last)
+    }
+
+    /// An error when calls and what is in them leave no room on the stack.
+    fn room(&mut self) -> Result<(), Value> {
+        if too_deep() { Err(self.make_error("RangeError", "maximum call stack size exceeded")) } else { Ok(()) }
     }
 
     /// Hoists function declarations and (with `var_names`) `var` names.
@@ -823,6 +830,7 @@ impl Interp {
 
     pub(crate) fn stmt(&mut self, s: &Stmt, scope: &Rc<Scope>, f: &Rc<Fctx>, label: Option<&Rc<str>>) -> Result<Flow, Value> {
         self.tick()?;
+        self.room()?;
         match s {
             Stmt::Empty | Stmt::Func(_) => Ok(Flow::Normal),
             Stmt::Class(c) => {
@@ -1620,6 +1628,7 @@ impl Interp {
 
     pub fn call(&mut self, f: &Value, this: Value, args: Vec<Value>) -> Result<Value, Value> {
         let Value::Obj(fo) = f else { return Err(self.type_error(&format!("{} is not a function", f.to_str()))) };
+        let _deep = Deep::begin();
         self.depth += 1;
         if self.depth > 200 {
             self.depth -= 1;
@@ -2276,6 +2285,7 @@ impl Interp {
 
     pub(crate) fn expr(&mut self, e: &Expr, scope: &Rc<Scope>, f: &Rc<Fctx>) -> Result<Value, Value> {
         self.tick()?;
+        self.room()?;
         Ok(match e {
             Expr::Num(n) => Value::Num(*n),
             Expr::BigInt(b) => Value::BigInt(b.clone()),
@@ -2775,6 +2785,19 @@ mod tests {
     fn run(src: &str) -> String {
         let mut it = Interp::new();
         it.eval(src, Value::Undef).map(|v| v.to_str()).unwrap_or_else(|e| format!("ERR {e}"))
+    }
+
+    #[test]
+    fn things_within_things_without_end() {
+        crate::util::deep::apart(|| {
+            for src in ["(".repeat(100_000), "!".repeat(100_000), "if(1){".repeat(100_000), "[".repeat(100_000), "x=>".repeat(100_000)] {
+                assert!(Interp::new().eval(&src, Value::Undef).is_err());
+            }
+            let calls = |open: &str, close: &str| format!("function f(){{{}f(){}}} var r = 'no'; try {{ f() }} catch (e) {{ r = e.name }} r", open.repeat(40), close.repeat(40));
+            for src in [calls("if(1){", "}"), calls("1+(", ")")] {
+                assert_eq!(Interp::new().eval(&src, Value::Undef).unwrap().to_str(), "RangeError");
+            }
+        });
     }
 
     #[test]

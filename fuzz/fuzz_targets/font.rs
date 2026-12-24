@@ -26,6 +26,7 @@ fn sfnt(d: Vec<u8>) {
 }
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
+    common::keep(data);
     let Some((what, data)) = common::split(data) else { return };
     match what % 6 {
         0 => sfnt(data.to_vec()),

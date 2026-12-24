@@ -3,6 +3,7 @@ mod common;
 use mucraft::filter::{self, ascii, brotli, inflate, lzw, optimal, predictor, runlength};
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
+    common::keep(data);
     let Some((what, data)) = common::split(data) else { return };
     match what % 10 {
         0 => drop(inflate::zlib_decode(data, 0)),

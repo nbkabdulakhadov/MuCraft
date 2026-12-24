@@ -417,6 +417,8 @@ impl Ps {
             return Ok(());
         }
         self.ready(false)?;
+        // A path may be painted again and again while it grows.
+        self.steps += p.len() as u64;
         let k = self.now();
         k.path(p);
         k.text(if even_odd { "f*\n" } else { "f\n" });
@@ -428,6 +430,7 @@ impl Ps {
             return Ok(());
         }
         self.ready(true)?;
+        self.steps += p.len() as u64;
         let m = self.gs.ctm;
         let a = &m.0;
         let s = m.size().abs().sqrt();

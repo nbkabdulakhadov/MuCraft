@@ -8,6 +8,7 @@
 use super::ast::*;
 use super::lex::{lex, Tok, PUNCTS};
 use super::PRIVATE;
+use crate::util::deep::{too_deep, Deep};
 use std::rc::Rc;
 
 pub type PResult<T> = Result<T, String>;
@@ -42,6 +43,7 @@ const RESERVED: &[&str] = &[
 ];
 
 pub fn parse_program(src: &str) -> PResult<Vec<Stmt>> {
+    let _deep = Deep::begin();
     let (t, nl) = lex(src)?;
     let mut p = Parser { t, nl, p: 0, ctx: Ctx::default(), saw_arguments: false, saw_suspend: false, no_in: false, for_label: None };
     let mut v = Vec::new();
@@ -183,7 +185,13 @@ impl Parser {
         Ok(Stmt::Var(kind, decls))
     }
 
+    /// An error where things are within things without end.
+    fn room(&self) -> PResult<()> {
+        if too_deep() { Err("too much recursion".into()) } else { Ok(()) }
+    }
+
     pub fn stmt(&mut self) -> PResult<Stmt> {
+        self.room()?;
         if self.is("{") {
             return Ok(Stmt::Block(Rc::new(self.block()?)));
         }
@@ -647,6 +655,7 @@ impl Parser {
     }
 
     pub fn assign(&mut self) -> PResult<Expr> {
+        self.room()?;
         // yield
         if self.ctx.generator && self.is_kw("yield") {
             self.next();
@@ -763,6 +772,7 @@ impl Parser {
     }
 
     fn unary(&mut self) -> PResult<Expr> {
+        self.room()?;
         for op in ["!", "-", "+", "~"] {
             if self.is(op) {
                 self.next();

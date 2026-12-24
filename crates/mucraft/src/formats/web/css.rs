@@ -68,22 +68,22 @@ fn escape(c: &[char], p: &mut usize) -> char {
         }
         return char::from_u32(v).filter(|c| *c != '\0').unwrap_or('\u{FFFD}');
     }
-    *p += 1;
-    c.get(*p - 1).copied().unwrap_or('\u{FFFD}')
+    let ch = c.get(*p).copied();
+    *p += ch.is_some() as usize;
+    ch.unwrap_or('\u{FFFD}')
+}
+
+/// Whether [`name`] takes what is here: a letter, or a backslash that does
+/// not end the line.
+fn in_name(c: &[char], p: usize) -> bool {
+    c.get(p).is_some_and(|ch| is_name(*ch) || *ch == '\\' && c.get(p + 1) != Some(&'\n'))
 }
 
 fn name(c: &[char], p: &mut usize) -> String {
     let mut s = String::new();
-    while let Some(&ch) = c.get(*p) {
-        if ch == '\\' && c.get(*p + 1).is_some_and(|c| *c != '\n') {
-            *p += 1;
-            s.push(escape(c, p));
-        } else if is_name(ch) {
-            s.push(ch);
-            *p += 1;
-        } else {
-            break;
-        }
+    while in_name(c, *p) {
+        *p += 1;
+        s.push(if c[*p - 1] == '\\' { escape(c, p) } else { c[*p - 1] });
     }
     s
 }
@@ -207,7 +207,7 @@ fn list(c: &[char], p: &mut usize, close: Option<char>, depth: u32) -> Vec<Tok> 
             }
             continue;
         }
-        if is_name(ch) || ch == '\\' {
+        if in_name(c, *p) {
             // A minus by itself is an operator.
             if ch == '-' && !c.get(*p + 1).is_some_and(|c| is_name(*c) || *c == '\\') {
                 *p += 1;
@@ -568,7 +568,7 @@ fn selector(s: &str) -> Option<Selector> {
                 };
                 now.push(sel);
             }
-            _ if is_name(ch) || ch == '\\' => {
+            _ if in_name(&c, p) => {
                 let n = name(&c, &mut p);
                 if c.get(p) == Some(&'|') {
                     p += 1;
@@ -699,7 +699,13 @@ pub struct Sheet {
     pub frames: HashMap<String, [Rc<[Decl]>; 2]>,
     pub counters: HashMap<String, Vec<Decl>>,
     layers: Vec<String>,
+    /// Bytes of the selectors of rules within rules.
+    nested: usize,
 }
+
+/// The most bytes of the selectors of all rules within rules: each holds
+/// those around it, as often as it names them.
+const MOST_NESTED: usize = 4 << 20;
 
 /// Reads another sheet: its address and contents.
 pub type Import<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -732,10 +738,12 @@ impl Sheet {
         }
     }
 
-    fn rule(&mut self, sel: &[Selector], decls: Vec<Decl>, layer: &str) {
-        if decls.is_empty() {
+    fn rule(&mut self, sel: &str, decls: Vec<Decl>, layer: &str) {
+        self.nested += if sel.contains(":is(") { sel.len() } else { 0 };
+        if decls.is_empty() || self.nested > MOST_NESTED {
             return;
         }
+        let sel = selectors(sel);
         let layer = self.layer(layer);
         let decls: Rc<[Decl]> = decls.into();
         for s in sel {
@@ -755,7 +763,7 @@ impl Sheet {
                 }
                 let sel = nest(head, parent);
                 let (d, _) = body(c, p, self, Some((&sel, layer)), media, depth + 1);
-                self.rule(&selectors(&sel), d, layer);
+                self.rule(&sel, d, layer);
                 continue;
             };
             let n = rule.find(|c: char| !is_name(c)).unwrap_or(rule.len());
@@ -858,9 +866,13 @@ fn join(layer: &str, name: &str) -> String {
     if layer.is_empty() { name.into() } else { format!("{layer}.{name}") }
 }
 
-/// A selector within the rule of another one.
+/// A selector within the rule of another one; one that would get very long
+/// matches nothing.
 fn nest(s: &str, parent: Option<&str>) -> String {
     let Some(up) = parent else { return s.into() };
+    if s.bytes().filter(|b| matches!(b, b'&' | b',')).count().saturating_add(1) * (up.len() + 6) > 1 << 16 {
+        return ":is()".into();
+    }
     parts(s, ',')
         .into_iter()
         .map(|s| {
@@ -963,6 +975,8 @@ fn skip(c: &[char], p: &mut usize) {
             break;
         }
     }
+    // A comment may have no end.
+    *p = (*p).min(c.len());
 }
 
 type Body = (Vec<Decl>, Vec<(String, Vec<Decl>)>);
@@ -999,7 +1013,7 @@ fn body(c: &[char], p: &mut usize, sheet: &mut Sheet, rule: Option<(&str, &str)>
                     (Some((sel, layer)), None) => {
                         let nested = nest(&head, Some(sel));
                         let (d, _) = body(c, p, sheet, Some((&nested, layer)), media, depth + 1);
-                        sheet.rule(&selectors(&nested), d, layer);
+                        sheet.rule(&nested, d, layer);
                     }
                     (Some((sel, layer)), Some(_)) => {
                         // Conditions within a rule: what is in them is of
@@ -1013,7 +1027,7 @@ fn body(c: &[char], p: &mut usize, sheet: &mut Sheet, rule: Option<(&str, &str)>
                         };
                         if on {
                             let (d, _) = body(c, p, sheet, Some((sel, layer)), media, depth + 1);
-                            sheet.rule(&selectors(sel), d, layer);
+                            sheet.rule(sel, d, layer);
                         } else {
                             skip(c, p);
                         }
@@ -1220,6 +1234,26 @@ mod tests {
         assert_eq!(tokens("url( a b.png ) url('x)y')"), [Tok::Url("a b.png".into()), Tok::Url("x)y".into())]);
         assert_eq!(tokens("calc(100% - 1in)"), [Tok::Func("calc".into(), vec![Tok::Pct(1.0), Tok::Delim('-'), Tok::Dim(96.0, Unit::Px)])]);
         assert_eq!(tokens("\"\\201C\" 'a\\'b'"), [Tok::Str("\u{201C}".into()), Tok::Str("a'b".into())]);
+    }
+
+    #[test]
+    fn backslashes_at_the_end() {
+        let s = sheet(":*o\\ { top: 0 } a\\\n{ top: 0 } b { top: 1px\\\n; left: 2px } c\\.d { top: 0 }");
+        assert!(s.rules.iter().any(|r| r.sel.parts[0].0 == [Simple::Tag("c.d".into())]), "{:?}", s.rules);
+        // Nor does a comment without an end lead past the text.
+        sheet("a { --x: { /* ");
+        for t in ["\\", "a\\", "1\\", "a \\\n b", "url(\\", "#\\", "'\\"] {
+            assert!(tokens(t).len() < 5, "{t:?}");
+        }
+    }
+
+    #[test]
+    fn rules_far_within_rules() {
+        // Each names the one around it twice.
+        let s = sheet(&format!(".a {{ {}top: 0{}", "& & { color: red; ".repeat(30), "}".repeat(31)));
+        assert!(s.rules.len() > 8 && s.nested < 1 << 18, "{} {}", s.rules.len(), s.nested);
+        let s = sheet(&format!(".a {{ {}top: 0{}", "b { color: red; ".repeat(30), "}".repeat(31)));
+        assert_eq!(s.rules.iter().map(|r| r.sel.weight).max(), Some((0, 1, 30)));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Small internal utilities.
 
+pub mod deep;
 pub mod file;
 pub mod json;
 pub mod letters;

@@ -7,6 +7,7 @@ use super::object::{Bytes, Dict, ObjRef, Object, Stream};
 use super::writer::{next_object_number, save_changes_info, SaveMode};
 use crate::error::{Error, Result};
 use crate::font::encodings::decode_pdf_text_string;
+use crate::util::deep::apart;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -311,7 +312,14 @@ pub type Redaction = Option<(bool, Option<Vec<String>>)>;
 /// The objects that change (or are added) when filling fields, a new
 /// document information dictionary if scripts made one, and the redaction
 /// scripts asked for (to apply after saving).
-pub fn fill_changes(doc: &Document, values: &[(String, String)]) -> Result<(Vec<(ObjRef, Object)>, Option<ObjRef>, Redaction)> {
+pub fn fill_changes(doc: &Document, values: &[(String, String)]) -> Result<Changes> {
+    // Scripts run.
+    apart(|| changes(doc, values))
+}
+
+type Changes = (Vec<(ObjRef, Object)>, Option<ObjRef>, Redaction);
+
+fn changes(doc: &Document, values: &[(String, String)]) -> Result<Changes> {
     let list = fields(doc);
     let cat = doc.catalog();
     let af_obj = doc.dict_get(&cat, b"AcroForm");

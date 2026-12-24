@@ -4,6 +4,7 @@
 mod common;
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
+    common::keep(data);
     if !data.starts_with(b"PK") {
         common::open(data, "");
     }

@@ -4,6 +4,7 @@ mod common;
 use mucraft::codec::{bmp, ccitt, gif, jbig2, jpeg, jpx, jxr, png, raster, tiff, webp};
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
+    common::keep(data);
     let Some((what, data)) = common::split(data) else { return };
     common::setup();
     match what % 12 {

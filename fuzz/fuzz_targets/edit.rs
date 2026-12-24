@@ -6,6 +6,7 @@ use mucraft::pdf::{extract, forms, javascript, overlay, pages, redact, show, shr
 use mucraft::Document;
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
+    common::keep(data);
     let Some((what, data)) = common::split(data) else { return };
     common::setup();
     let Ok(doc) = Document::from_bytes(data.to_vec()) else { return };
