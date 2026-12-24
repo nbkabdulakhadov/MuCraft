@@ -225,8 +225,8 @@ mod tests {
         format!("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency {group} >> /Resources << /ExtGState << /M << /BM /Multiply >> /H << /ca 0.5 >> >> >> /Length {} >>\nstream\n{body}\nendstream", body.len())
     }
 
-    /// Glyphs and patterns that draw themselves, and forms that each draw the
-    /// next a hundred times, come to an end.
+    /// Glyphs, patterns and masks that draw themselves, and forms that each
+    /// draw the next a hundred times, come to an end.
     #[test]
     fn what_draws_itself_ends() {
         let o = RenderOptions::default();
@@ -240,6 +240,13 @@ mod tests {
         assert_eq!(px(&d, o, 50, 50), [0, 0, 255]);
         let forms: Vec<String> = (5..15).map(|i| stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F {} 0 R >> >>", i + 1), &"/F Do ".repeat(100))).collect();
         pdf("<< /XObject << /F 5 0 R >> >>", "/F Do", &forms).page(0).map(|p| render_page(&p, &o).unwrap()).unwrap();
+        // A mask that is made of itself hides what is painted under it.
+        let masked = stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /ExtGState << /M << /SMask << /S /Luminosity /G 5 0 R >> >> >> >>",
+            &format!("1 0 0 rg 0 0 50 100 re f {} 0 0 100 20 re f", "/M gs 0 0 1 rg 0 0 100 50 re f ".repeat(100)),
+        );
+        let d = pdf("<< /XObject << /F 5 0 R >> >>", "/F Do 0 1 0 rg 90 90 10 10 re f", &[masked]);
+        assert_eq!([(20, 80), (80, 80), (20, 20), (95, 5)].map(|(x, y)| px(&d, o, x, y)), [[255, 0, 0], [255; 3], [255, 0, 0], [0, 255, 0]]);
     }
 
     #[test]

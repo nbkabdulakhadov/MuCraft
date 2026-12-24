@@ -243,8 +243,8 @@ pub struct Interp<'a> {
     base_ctm: Matrix,
     forced_color: bool,
     oc: Arc<OcConfig>,
-    /// The forms, patterns and glyphs that are being drawn: none of them is
-    /// drawn within itself.
+    /// The forms, masks, patterns and glyphs that are being drawn: none of
+    /// them is drawn within itself.
     forms: Vec<ObjRef>,
     /// Operators run in forms, patterns and glyphs; ten times as much for
     /// each in what is within another.
@@ -1089,6 +1089,15 @@ impl<'a> Interp<'a> {
         if self.depth >= MAX_DEPTH || !self.dev.wants_graphics() {
             return;
         }
+        let id = sd.get(b"G").and_then(|g| g.as_ref());
+        if id.is_some_and(|r| self.forms.contains(&r)) {
+            // A mask made of what it is used in lets nothing through.
+            self.dev.begin_softmask(Rect::EMPTY, true, [0.0; 3]);
+            self.dev.end_softmask(None);
+            self.gs.clip_depth += 1;
+            self.gs.smask_depth = self.gs.clip_depth;
+            return;
+        }
         let g = self.doc.dict_get(sd, b"G");
         let Some(gs_stream) = g.as_stream().cloned() else { return };
         let luminosity = !self.doc.dict_get(sd, b"S").is_name(b"Alpha");
@@ -1138,7 +1147,11 @@ impl<'a> Interp<'a> {
         let saved_base = self.base_ctm;
         self.base_ctm = ctm;
         self.depth += 1;
+        self.forms.extend(id);
         self.run(&content, res.as_ref());
+        if id.is_some() {
+            self.forms.pop();
+        }
         self.depth -= 1;
         self.base_ctm = saved_base;
         self.restore();
