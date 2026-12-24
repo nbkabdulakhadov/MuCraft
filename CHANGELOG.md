@@ -58,13 +58,13 @@ Nothing has been released yet: all of this will be version 0.1.0. Details of eac
 **For other languages**
 
 - A C library with `mucraft.h`: opening, drawing, text, search and conversion of documents, and all operations on PDF files, with progress and cancelling.
-- A Python package with the names of PyMuPDF, made of that library and `ctypes`.
-- A NuGet package for .NET 8, 9, 10 and 11, with spans over the memory of the library.
+- A Python package with the names of PyMuPDF, made of that library and `ctypes`: [mucraft-python](https://github.com/portable-document-format/mucraft-python).
+- A NuGet package for .NET 8, 9, 10 and 11, with spans over the memory of the library: [mucraft-csharp](https://github.com/portable-document-format/mucraft-csharp).
 - Opening can be stopped, also after a time; the program hands over the files that a web page names; pages can look as on a screen.
 
 **Packages**
 
-- `tools/release.sh` and a workflow started by hand make archives, wheels and the NuGet package for Linux (glibc 2.28 and later, and musl), Windows and macOS.
+- `tools/release.sh` and a workflow started by hand make archives with the program and the library for Linux (glibc 2.28 and later, and musl), Windows and macOS.
 - A Docker image with the server: one static file, fonts and certificates, `FROM scratch`.
 
 ### Not included
@@ -72,4 +72,4 @@ Nothing has been released yet: all of this will be version 0.1.0. Details of eac
 - PDF/A, PDF/UA and tagged output, OCR, PDF to Word, Excel or PowerPoint.
 - TLS 1.2 and older.
 
-[Unreleased]: https://github.com/nbkabdulakhadov/MuCraft/commits/main
+[Unreleased]: https://github.com/portable-document-format/MuCraft/commits/main

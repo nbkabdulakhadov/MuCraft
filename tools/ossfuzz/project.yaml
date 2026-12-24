@@ -13,8 +13,8 @@
 # limitations under the License.
 #
 ################################################################################
-homepage: "https://github.com/nbkabdulakhadov/MuCraft"
-main_repo: "https://github.com/nbkabdulakhadov/MuCraft"
+homepage: "https://github.com/portable-document-format/MuCraft"
+main_repo: "https://github.com/portable-document-format/MuCraft"
 language: rust
 # The Google account of someone who commits to the project gets the reports.
 primary_contact: ""

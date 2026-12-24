@@ -15,7 +15,7 @@
 ################################################################################
 FROM gcr.io/oss-fuzz-base/base-builder-rust:ubuntu-24-04
 RUN apt-get update && apt-get install -y python3 zip
-RUN git clone --depth 1 https://github.com/nbkabdulakhadov/MuCraft mucraft
+RUN git clone --depth 1 https://github.com/portable-document-format/MuCraft mucraft
 WORKDIR $SRC/mucraft
 RUN python3 tools/corpus.py fetch small formats
 COPY build.sh $SRC/

@@ -36,14 +36,16 @@ let text = mucraft::text::extract_text(&doc.page(0)?);
 ```
 
 ```python
-import mucraft                                  # bindings/python; names as in PyMuPDF
+import mucraft                                  # names as in PyMuPDF
 mucraft.open("letter.docx").save("letter.pdf")
 ```
 
 ```csharp
-using var doc = MuCraft.Document.Open("letter.docx");   // bindings/csharp, .NET 8 to 11
+using var doc = MuCraft.Document.Open("letter.docx");   // .NET 8 to 11
 doc.Save("letter.pdf");
 ```
+
+The packages for Python and .NET have repositories of their own: [mucraft-python](https://github.com/portable-document-format/mucraft-python) and [mucraft-csharp](https://github.com/portable-document-format/mucraft-csharp).
 
 The server as a container: `docker build -t mucraft . && docker run --rm -p 3000:3000 mucraft`
 

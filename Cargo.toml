@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["MuCraft contributors"]
-repository = "https://github.com/nbkabdulakhadov/MuCraft"
+repository = "https://github.com/portable-document-format/MuCraft"
 
 [profile.release]
 opt-level = 3

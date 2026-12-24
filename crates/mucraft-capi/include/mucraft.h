@@ -1,5 +1,5 @@
 /* MuCraft: reads, draws, converts, changes and signs documents.
- * MIT licence. https://github.com/nbkabdulakhadov/MuCraft
+ * MIT licence. https://github.com/portable-document-format/MuCraft
  *
  * Results. Functions that can fail return a MuStatus: MU_OK, or what went
  * wrong, which mucraft_last_error() says in words. What they make goes to

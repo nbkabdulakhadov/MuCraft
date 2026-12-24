@@ -1,4 +1,4 @@
-/* The smoke test that all bindings share, in C: opens, draws, merges, signs
+/* The smoke test of the library: opens, draws, merges, signs
  * and converts documents.
  *
  *   smoke CERTIFICATE.p12 PASSWORD
