@@ -99,6 +99,12 @@ fn split(kids: Vec<Node>) -> Vec<Node> {
 
 pub fn arrange(n: &mut Node) {
     arrange_in(n, 0);
+    // What goes beyond the root is cut by the window only, and so is what
+    // goes beyond the body when the root says nothing: paper has none.
+    let of = if n.style.own.hidden { Some(n) } else { n.kids.iter_mut().find(|k| matches!(k.kind, Kind::Box)) };
+    if let Some(n) = of.filter(|n| n.style.own.hidden) {
+        restyle(n, |s| (s.own.hidden, s.own.only_cut) = (false, false));
+    }
 }
 
 fn arrange_in(n: &mut Node, depth: u32) {
@@ -119,16 +125,16 @@ fn arrange_in(n: &mut Node, depth: u32) {
             let caption = |d: Display| matches!(d, Display::Caption | Display::Column | Display::ColumnGroup);
             n.kids.retain(|k| !k.is_blank());
             // Cells and text without a row, then rows without a group.
-            wrap(&mut n.kids, &style, Display::Row, |k| k.is_placed() || { let d = k.style.own.display; matches!(k.kind, Kind::Box) && (caption(d) || is_group(d) || d == Display::Row) }, same);
-            wrap(&mut n.kids, &style, Display::RowGroup, |k| k.is_placed() || { let d = k.style.own.display; caption(d) || is_group(d) }, same);
+            wrap(&mut n.kids, &style, Display::Row, |k| !k.is_placed() && matches!(k.kind, Kind::Box) && (caption(k.style.own.display) || is_group(k.style.own.display) || k.style.own.display == Display::Row), same);
+            wrap(&mut n.kids, &style, Display::RowGroup, |k| caption(k.style.own.display) || is_group(k.style.own.display), same);
         }
         _ if is_group(d) => {
             n.kids.retain(|k| !k.is_blank());
-            wrap(&mut n.kids, &style, Display::Row, |k| k.is_placed() || k.style.own.display == Display::Row && matches!(k.kind, Kind::Box), same);
+            wrap(&mut n.kids, &style, Display::Row, |k| !k.is_placed() && k.style.own.display == Display::Row && matches!(k.kind, Kind::Box), same);
         }
         Display::Row => {
             n.kids.retain(|k| !k.is_blank());
-            wrap(&mut n.kids, &style, Display::Cell, |k| k.is_placed() || k.style.own.display == Display::Cell && matches!(k.kind, Kind::Box), same);
+            wrap(&mut n.kids, &style, Display::Cell, |k| !k.is_placed() && k.style.own.display == Display::Cell && matches!(k.kind, Kind::Box), same);
         }
         Display::ColumnGroup | Display::Column => {}
         _ if matches!(n.kind, Kind::Legend) => {}

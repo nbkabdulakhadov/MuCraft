@@ -1569,9 +1569,11 @@ impl<'a> Painter<'a> {
     /// The lines between the cells of a table.
     fn rules(&mut self, p: &Placed, v: &[Stroke]) {
         let y = p.y - self.shift;
+        // Those at the end of a row that has become higher are there.
+        let at = |v: f32| y + if v > p.frag.h - 0.01 { v + p.h - p.frag.h } else { v };
         for s in v {
             let color = self.color(s.color);
-            let (a, z) = ((s.from.0 + p.x, s.from.1 + y), (s.to.0 + p.x, s.to.1 + y));
+            let (a, z) = ((s.from.0 + p.x, at(s.from.1)), (s.to.0 + p.x, at(s.to.1)));
             let flat = (a.1 - z.1).abs() < 0.01;
             match s.pen {
                 Pen::Dashed | Pen::Dotted => self.stroke(a, z, s.width, s.pen, color),

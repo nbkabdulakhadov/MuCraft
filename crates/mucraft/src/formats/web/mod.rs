@@ -478,7 +478,9 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
     let metrics = |f: &Font| fonts.units(f);
     let known = start.is_some() || rules.is_empty();
     let (style, name) = start.unwrap_or_else(|| (Rc::new(Style::root()), "".into()));
-    let leaves = Leaves::new(&rules, usual, o.flow.size.is_some() && !o.flow.prefer_css, o.flow.chromium, style.clone(), &metrics);
+    let mut leaves = Leaves::new(&rules, usual, o.flow.size.is_some() && !o.flow.prefer_css, o.flow.chromium, style.clone(), &metrics);
+    // One page is as high as it needs to be.
+    leaves.fits = o.flow.one_page.is_none();
     let first = leaves.leaf(0, &name, false);
     let room = |l: &Leaf| (l.room().0 / zoom, l.room().1 / zoom);
     // The first page can be of another size than most.
@@ -531,7 +533,7 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
         e.first = Some((whole(room(&first).1), wider));
     }
     let (mut flow, mut fixed) = e.run(&root);
-    let reached = reach(&flow, 0.0, 0).min(size.0 * 1.5);
+    let reached = reach(&flow, 0.0, 0.0, 0).x1.min(size.0 * 1.5);
     if o.print && reached > size.0 + 1.0 && !named && wider <= 0.0 {
         scale = size.0 / reached;
         width = reached;
@@ -614,6 +616,12 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
         p.items.insert(0, Item::Space(m));
         p.items.push(Item::Back);
         p.size = (h, w);
+    }
+    for (p, (leaf, ..)) in pages_out.iter_mut().zip(&kinds) {
+        let (Some((k, x, y)), Some((w, h))) = (leaf.fit(), leaf.paper) else { continue };
+        p.items.insert(0, Item::Space(Matrix::new(k, 0.0, 0.0, k, x * PT, y * PT)));
+        p.items.push(Item::Back);
+        p.size = (w * PT, h * PT);
     }
     let strips: Vec<(Element, bool)> = [(&o.flow.header, false), (&o.flow.footer, true)].into_iter().filter(|s| !s.0.trim().is_empty()).map(|(t, b)| (super::html::parse_html(t), b)).collect();
     if !strips.is_empty() {
@@ -730,23 +738,28 @@ fn around(items: &mut Vec<Item>, leaf: &Leaf, (w, h): (f32, f32), pictures: &dyn
     items.push(Item::Back);
 }
 
-/// How far to the right what is in a box goes.
-fn reach(f: &layout::Frag, x: f32, depth: u32) -> f32 {
+/// How far a box and what is in it go, as a window that shows them all has
+/// to be.
+fn reach(f: &layout::Frag, x: f32, y: f32, depth: u32) -> Rect {
     let o = &f.style.own;
-    let own = x + f.w;
-    if depth > 200 || o.hidden && matches!(f.what, layout::What::Box) || !o.steps.is_empty() {
-        return own;
+    let is_box = matches!(f.what, layout::What::Box | layout::What::Picture(..));
+    let mut r = Rect::new(x, y, if depth == 0 { x } else { x + f.w }, y + f.h);
+    if depth <= 200 && !(o.hidden && is_box) && !matches!(f.what, layout::What::Text(_)) {
+        for k in &f.kids {
+            let k = reach(&k.frag, x + k.x, y + k.y, depth + 1);
+            r = Rect::new(r.x0.min(k.x0), r.y0.min(k.y0), r.x1.max(k.x1), r.y1.max(k.y1));
+        }
     }
-    if matches!(f.what, layout::What::Text(_)) {
-        return own;
+    if is_box && (!o.steps.is_empty() || o.own_steps.iter().any(|s| s.is_some())) {
+        r = paint::transform(&f.style, x, y, f.w, f.h).transform_rect(&r);
     }
-    f.kids.iter().filter(|k| !(matches!(k.frag.what, layout::What::Box) && k.frag.style.own.position == Position::Absolute)).map(|k| reach(&k.frag, x + k.x, depth + 1)).fold(if depth == 0 { 0.0 } else { own }, f32::max)
+    r
 }
 
 /// Where the page ends, but for the margins at its end.
 fn last_end(p: &page::Placed) -> f32 {
     let o = &p.frag.style.own;
-    if o.height != value::Size::Auto || !matches!(o.min_height, value::Size::Auto) || !matches!(p.frag.what, layout::What::Box) || o.display != Display::Block || p.kids.is_empty() {
+    if o.hidden || o.height != value::Size::Auto || !matches!(o.min_height, value::Size::Auto) || !matches!(p.frag.what, layout::What::Box) || o.display != Display::Block || p.kids.is_empty() {
         // An empty box at the end is nothing.
         return if p.h > 0.0 || !p.kids.is_empty() { content_end(p, 0) } else { 0.0 };
     }
@@ -1129,6 +1142,107 @@ mod tests {
         assert_eq!(filled(Flow { plain: true, ..base }), (0, 0));
     }
 
+    /// On which page, and how far down there in pixels, the first letters of
+    /// each line of text are.
+    fn lines(d: &WebDocument) -> Vec<(usize, i32, String)> {
+        let mut v = Vec::new();
+        for (n, p) in d.pages.iter().enumerate() {
+            walk(&p.items, &mut |i, m| {
+                if let Item::Text { run, .. } = i {
+                    let s: String = run.glyphs.iter().filter_map(|g| run.font.unicode(g.code, g.len as usize)).map(|t| t.to_string()).collect();
+                    v.push((n, (run.glyphs[0].trm.concat(m).f / PT).round() as i32, s));
+                }
+            });
+        }
+        v
+    }
+
+    fn rows(n: usize) -> String {
+        (1..=n).map(|i| format!("<tr><td>r{i}</td></tr>")).collect()
+    }
+
+    #[test]
+    fn placed_parts_of_tables() {
+        // They leave an empty cell where they would have been.
+        let css = "table { border-collapse: collapse; width: 600px } td { padding: 0; width: 200px } i { display: block; height: 20px; background: lime } b { display: block; width: 30px; height: 10px; background: red } .p { position: absolute }";
+        let d = page(css, "<table><tr><td><i></i><td><i></i><td><i></i><tr><td><i></i><td class=p><b></b><td><i></i></table>");
+        assert_eq!(fills(&d, 0, RED), [[200, 20, 30, 10]]);
+        assert_eq!(fills(&d, 0, LIME).last(), Some(&[400, 20, 200, 20]));
+        let d = page(css, "<table><tr><td><i></i><tr class=p><td><b></b><tr><td><i></i></table>");
+        assert_eq!((fills(&d, 0, RED), fills(&d, 0, LIME).len()), (vec![[0, 20, 30, 10]], 2));
+        // A cell as high as its style says has its text in the middle.
+        let at = |css: &str| lines(&page(&format!("table {{ border-spacing: 0 }} td {{ padding: 0; height: 60px; {css} }}"), "<table><tr><td>a</table>"))[0].1;
+        assert_eq!((at("") - at("vertical-align: top"), at("vertical-align: bottom") - at("")), (20, 20));
+        // A row can be the base of what is placed in it.
+        let d = page(css, "<table><tr><td><i></i><tr style='position: relative'><td><i></i><td class=p style='right: 0; top: 5px'><b></b></table>");
+        assert_eq!(fills(&d, 0, RED), [[400, 25, 30, 10]]);
+    }
+
+    #[test]
+    fn what_goes_beyond_a_box_goes_on_pages() {
+        let css = "table { border-collapse: collapse } td { padding: 20px 0; border-bottom: 2px solid red }";
+        let starts = |css: &str, body: &str| {
+            let l = lines(&page(css, body));
+            (l.len(), l.iter().filter(|l| l.0 == 1).map(|l| l.2.clone()).next().unwrap_or_default(), l.last().unwrap().0)
+        };
+        let table = format!("<table>{}</table>", rows(30));
+        // What the body cuts off, the window does.
+        for more in ["", "body { height: 100vh; overflow-y: auto }", "body { height: 300px; overflow: hidden }", "html { height: 300px; overflow: hidden }", "body { height: 300px }", "body { height: 1000px }"] {
+            assert_eq!(starts(&format!("{css} {more}"), &table), (30, "r13".into(), 2), "{more}");
+        }
+        // No row is cut, and the line between two pages is on both.
+        let d = page(&format!("{css} body {{ height: 300px }}"), &table);
+        assert_eq!(fills(&d, 0, RED).len(), 12);
+        assert!(fills(&d, 1, RED)[0][1] <= 0);
+        // What is under such a box is where that ends, however the pages are.
+        let d = page(&format!("{css} div {{ height: 1000px }} p {{ margin: 0 }}"), &format!("<div>{table}</div><p>end</p>"));
+        let end = lines(&d).into_iter().find(|l| l.2 == "end").unwrap();
+        assert!(end.0 == 1 && (200..220).contains(&end.1), "{end:?}");
+        // Boxes that scroll on a screen do not on paper.
+        assert_eq!(starts(&format!("{css} div {{ overflow: auto }} p {{ height: 400px; margin: 0 }}"), &format!("<p>a</p><div>{table}</div>")).1, "r7");
+    }
+
+    #[test]
+    fn the_end_of_a_box_stays_with_what_is_last_in_it() {
+        let at = |css: &str, body: &str| lines(&page(css, body)).iter().map(|l| (l.0, l.2.clone())).collect::<Vec<_>>();
+        let css = "#s { height: 740px } .c { padding-bottom: 30px }";
+        let on = |v: Vec<(usize, String)>| v.iter().map(|l| l.0).collect::<Vec<_>>();
+        // The line has room, but not what is under it.
+        assert_eq!(on(at(css, "<div id=s></div><div class=c>a</div>")), [0]);
+        let css = "#s { height: 760px } .c { padding-bottom: 30px }";
+        assert_eq!(on(at(css, "<div id=s></div><div class=c>a</div>")), [1]);
+        let css = "#s { height: 700px } .c { padding-bottom: 30px }";
+        assert_eq!(on(at(css, "<div id=s></div><div class=c>a<br>b<br>c<br>d</div>")), [0, 0, 1, 1]);
+        assert_eq!(on(at(css, "<div id=s></div><div class=c><div>a</div><div>b</div><div>c</div><div>d</div></div>")), [0, 0, 0, 1]);
+        // Rows with several lines are cut between these, with all cells at
+        // their top.
+        let css = "#s { height: 720px } table { border-collapse: collapse } td { padding: 0 }";
+        let d = page(css, "<div id=s></div><table><tr><td>a<br>b<br>c<br>d<br>e<br>f<br>g<br>h<td>x</table><p>end");
+        let l = lines(&d);
+        assert_eq!(l.iter().filter(|l| l.0 == 0).count(), 5);
+        assert_eq!(l.iter().find(|l| l.2 == "x").map(|l| (l.0, l.1)), l.first().map(|l| (l.0, l.1)));
+        assert!(l.last().unwrap().1 < 130, "{l:?}");
+    }
+
+    #[test]
+    fn made_smaller_for_what_is_far() {
+        // Placed boxes and moved ones count, those that are cut off do not.
+        let wide = |css: &str, body: &str| fills(&page("#f { width: 100px; height: 60px; background: red } p { margin: 0; height: 100px; width: 100px; background: lime }", &format!("<style>{css}</style><p></p>{body}")), 0, LIME)[0][2];
+        assert_eq!(wide("#f { position: absolute; left: 650px }", "<div id=f></div>"), 80);
+        assert_eq!(wide("#f { transform: translateX(650px) }", "<div id=f></div>"), 80);
+        assert_eq!(wide("#f { position: fixed; left: 650px }", "<div id=f></div>"), 100);
+        assert_eq!(wide("#f { position: absolute; left: 650px } div { position: relative; overflow: hidden }", "<div><div id=f></div></div>"), 100);
+        assert_eq!(wide("body { overflow-x: hidden } #f { width: 750px }", "<div id=f></div>"), 80);
+    }
+
+    #[test]
+    fn pages_of_absurd_heights() {
+        for css in ["margin-top: 1e30px", "margin-top: 1e9px", "height: 3e38px", "padding: 1e12px 0"] {
+            let d = page("@page { size: 100px 50px }", &format!("<p style='{css}'>a</p><p>b</p>"));
+            assert!((1..=210_000).contains(&d.pages.len()), "{css}: {}", d.pages.len());
+        }
+    }
+
     #[test]
     fn printed_as_asked() {
         let html = "<!doctype html><title>The title</title><style>@page { size: 400px 300px; margin: 40px } body { margin: 0; background: lime } #b { background: red; width: 100px; height: 50px; margin-top: 20px } @media screen { #b { width: 50px } } @media (prefers-color-scheme: dark) { #b { height: 10px } }</style><div id=b></div><h1>Head</h1>";
@@ -1142,7 +1256,14 @@ mod tests {
         assert!(!fills(&plain, 0, LIME).is_empty() && fills(&with(Flow { no_canvas: true, ..base.clone() }), 0, LIME).is_empty());
         // The paper lies as the rule says.
         assert_eq!(with(Flow { size: Some((225.0, 300.0)), ..base.clone() }).page_size(0), (225.0, 300.0));
-        assert_eq!(with(Flow { size: Some((225.0, 300.0)), chromium: true, ..base.clone() }).page_size(0), (300.0, 225.0));
+        let turned = with(Flow { size: Some((225.0, 300.0)), chromium: true, ..base.clone() });
+        assert_eq!((turned.page_size(0), fills(&turned, 0, RED)), ((300.0, 225.0), vec![[40, 60, 100, 50]]));
+        // A sheet that is larger than the paper is made smaller, one that is
+        // not is in the middle.
+        let half = with(Flow { size: Some((150.0, 150.0)), chromium: true, ..base.clone() });
+        assert_eq!((half.page_size(0), fills(&half, 0, RED)), ((150.0, 150.0), vec![[20, 55, 50, 25]]));
+        let much = with(Flow { size: Some((600.0, 525.0)), chromium: true, ..base.clone() });
+        assert_eq!((much.page_size(0), fills(&much, 0, RED)), ((600.0, 525.0), vec![[240, 260, 100, 50]]));
         let long = format!("{html}<div style='height: 2000px'></div>");
         let one = open_live(long.as_bytes(), "", &|_| None, &|_| None, &Flow { one_page: Some(0.0), ..base.clone() }, &script::Rules::default(), &|_| {}).0;
         assert!(one.page_count() == 1 && one.page_size(0).1 > 1500.0);

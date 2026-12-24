@@ -20,6 +20,8 @@ pub struct Leaf {
     pub style: Rc<Style>,
     /// Quarters that the sheet is turned by.
     pub turn: i32,
+    /// The paper that it is put on, made smaller where that is.
+    pub paper: Option<(f32, f32)>,
 }
 
 impl Leaf {
@@ -27,6 +29,14 @@ impl Leaf {
     pub fn room(&self) -> (f32, f32) {
         let (m, f) = (&self.margin, &self.frame);
         (self.w - m[1] - m[3] - f[1] - f[3], self.h - m[0] - m[2] - f[0] - f[2])
+    }
+
+    /// How much smaller it is on its paper, and where it is there: in the
+    /// middle.
+    pub fn fit(&self) -> Option<(f32, f32, f32)> {
+        let (w, h) = self.paper?;
+        let k = (w / self.w).min(h / self.h).min(1.0);
+        Some((k, (w - self.w * k) / 2.0, (h - self.h * k) / 2.0))
     }
 
     /// What is around the text.
@@ -48,6 +58,8 @@ pub struct Leaves<'a> {
     pub given: bool,
     /// See [`crate::formats::Flow::chromium`].
     pub chromium: bool,
+    /// Sheets of a size of their own are put on the paper of the reader.
+    pub fits: bool,
     /// The style of the root of the document.
     pub root: Rc<Style>,
     pub metrics: &'a dyn Fn(&Font) -> (f32, f32),
@@ -56,7 +68,7 @@ pub struct Leaves<'a> {
 
 impl<'a> Leaves<'a> {
     pub fn new(rules: &'a [PageRule], usual: Paper, given: bool, chromium: bool, root: Rc<Style>, metrics: &'a dyn Fn(&Font) -> (f32, f32)) -> Leaves<'a> {
-        Leaves { rules, usual, given, chromium, root, metrics, made: RefCell::default() }
+        Leaves { rules, usual, given, chromium, fits: true, root, metrics, made: RefCell::default() }
     }
 
     /// Whether sheet `n`, from zero, is a left one.
@@ -113,18 +125,26 @@ impl<'a> Leaves<'a> {
         let u = value::Units { em, rem: em, ex: em / 2.0, ch: em / 2.0, lh: em * 1.15, vw: usual.0, vh: usual.1, color: color::BLACK };
         let asked = decls.iter().rev().filter(|d| &*d.name == "size" && !d.vars).find_map(|d| paper_size(&d.value, usual, &u));
         let (mut w, mut h) = usual;
+        let mut paper = None;
         if let Some(s) = asked {
-            if !self.given && self.chromium {
+            if self.chromium {
+                if self.given {
+                    // The paper lies as the sheet does.
+                    let turned = s.0 != s.1 && w != h && (s.0 > s.1) != (w > h);
+                    paper = Some(if turned { (h, w) } else { (w, h) });
+                }
                 let round = |v: f32| sheet((v * PT).round()) / PT;
                 (w, h) = (round(s.0), round(s.1));
+                if let Some(p) = paper.filter(|p| !self.fits || (p.0 - w).abs() < 0.5 && (p.1 - h).abs() < 0.5) {
+                    // No other size, but for the rounding.
+                    ((w, h), paper) = (p, None);
+                }
             } else if !self.given {
                 (w, h) = s;
-            } else if self.chromium && s.0 != s.1 && w != h && (s.0 > s.1) != (w > h) {
-                // Only which way the paper lies.
-                (w, h) = (h, w);
             }
         }
-        let least = if self.given { 1.0 } else { 40.0 };
+        let given = self.given && paper.is_none();
+        let least = if given { 1.0 } else { 40.0 };
         (w, h) = (w.clamp(least, 20_000.0), h.clamp(least, 20_000.0));
         let style = self.style(&decls, (w, h));
         let o = &style.own;
@@ -143,7 +163,7 @@ impl<'a> Leaves<'a> {
                     (None, _) => x = Some(over),
                     (_, None) => y = Some(over),
                     // The sheet itself is as large as they all are.
-                    _ if !self.given => if a == 3 { w = all - over } else { h = all - over },
+                    _ if !given => if a == 3 { w = all - over } else { h = all - over },
                     _ => {}
                 }
             }
@@ -160,7 +180,7 @@ impl<'a> Leaves<'a> {
             "rotate-right" => 1,
             _ => 0,
         });
-        let l = Rc::new(Leaf { w, h, margin, frame, style: Rc::new(style), turn });
+        let l = Rc::new(Leaf { w, h, margin, frame, style: Rc::new(style), turn, paper });
         self.made.borrow_mut().insert(key, l.clone());
         l
     }

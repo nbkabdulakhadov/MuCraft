@@ -73,7 +73,7 @@ impl<'n> Engine<'n> {
         (min, max)
     }
 
-    pub fn flex(&mut self, n: &'n Node, w: f32, h: Option<f32>, _firm: bool) -> Frag {
+    pub fn flex(&mut self, n: &'n Node, w: f32, h: Option<f32>, said: bool) -> Frag {
         let o = &n.style.own;
         let col = o.column;
         let rtl = n.style.text.rtl;
@@ -82,6 +82,7 @@ impl<'n> Engine<'n> {
         let gaps = (o.gap.1.of(w), o.gap.0.of(h.unwrap_or(0.0)));
         let (gap, between) = if col { (gaps.1, gaps.0) } else { gaps };
         let room = if col { h } else { Some(w) };
+        let given = (room.is_some(), said && h.is_some());
         let mut f = Frag::new(w, 0.0, n.style.clone(), What::Box);
         let mut items: Vec<Item<'n>> = Vec::new();
         for k in &n.kids {
@@ -123,7 +124,7 @@ impl<'n> Engine<'n> {
             let mut cross = 0f32;
             let (mut over, mut under) = (0f32, 0f32);
             for i in a..b {
-                let frag = self.item_frag(&items[i], w, h, col, None, room.is_some());
+                let frag = self.item_frag(&items[i], w, h, col, None, given);
                 let it = &mut items[i];
                 it.cross = if col { frag.w } else { frag.h };
                 if !col && Self::put_of(n, it.node) == Put::Baseline && !it.auto[0] && !it.auto[2] {
@@ -179,7 +180,7 @@ impl<'n> Engine<'n> {
                     let v = (cross - it.around.1).max(0.0);
                     let v = if col { let fr = sum(&self.frame(it.node, w)).0; self.bound_width(it.node, v, w, fr) } else { self.bound_height(it.node, v, h, sum(&self.frame(it.node, w)).1) };
                     if (v - it.cross).abs() > 0.01 {
-                        let f = self.item_frag(&items[i], w, h, col, Some(v), room.is_some());
+                        let f = self.item_frag(&items[i], w, h, col, Some(v), given);
                         items[i].cross = v;
                         if col && room.is_none() {
                             items[i].size = f.h;
@@ -372,8 +373,8 @@ impl<'n> Engine<'n> {
         Space { w, h, fix_w, shrink: true, ..Space::default() }
     }
 
-    fn item_frag(&mut self, it: &Item<'n>, w: f32, h: Option<f32>, col: bool, cross: Option<f32>, firm: bool) -> Rc<Frag> {
-        let s = Space { w, h, shrink: true, firm, ..Space::default() };
+    fn item_frag(&mut self, it: &Item<'n>, w: f32, h: Option<f32>, col: bool, cross: Option<f32>, (firm, said): (bool, bool)) -> Rc<Frag> {
+        let s = Space { w, h, shrink: true, firm, said, ..Space::default() };
         let s = if col { Space { fix_h: firm.then_some(it.size), fix_w: cross, ..s } } else { Space { fix_w: Some(it.size), fix_h: cross, ..s } };
         self.layout(it.node, s)
     }

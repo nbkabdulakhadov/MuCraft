@@ -6,6 +6,7 @@ use super::inline::{Content, Run};
 use super::style::*;
 use super::tree::{Kind, Node, Pic};
 use super::value::{Len, Size};
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -73,6 +74,37 @@ pub struct Frag {
     pub foot: usize,
     /// The title of a group of fields, which is in its border.
     pub legend: Option<crate::geom::Rect>,
+    pub tall: Tall,
+    /// How much higher than what is in it its style makes a cell.
+    pub spare: f32,
+    /// See [`Frag::reach`], when it is known.
+    reach: Cell<Option<(f32, f32)>>,
+}
+
+/// Where the height of a box comes from, which decides whether it grows with
+/// what is in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Tall {
+    /// From what is in it.
+    #[default]
+    Fit,
+    /// It is higher than that, being at least so high.
+    Least,
+    /// Its style says it, or the box around.
+    Said,
+}
+
+impl Tall {
+    /// For a height that has been bounded, and that of what is in the box.
+    fn of(h: f32, content: f32) -> Tall {
+        if h > content + 0.01 {
+            Tall::Least
+        } else if h < content - 0.01 {
+            Tall::Said
+        } else {
+            Tall::Fit
+        }
+    }
 }
 
 pub struct Kid {
@@ -83,7 +115,34 @@ pub struct Kid {
 
 impl Frag {
     pub fn new(w: f32, h: f32, style: Rc<Style>, what: What) -> Frag {
-        Frag { w, h, style, what, kids: Vec::new(), baselines: (None, None), waiting: Vec::new(), names: Vec::new(), heading: None, frame: [0.0; 4], end: Margin::default(), through: false, head: 0, foot: 0, legend: None }
+        Frag { w, h, style, what, kids: Vec::new(), baselines: (None, None), waiting: Vec::new(), names: Vec::new(), heading: None, frame: [0.0; 4], end: Margin::default(), through: false, head: 0, foot: 0, legend: None, tall: Tall::Fit, spare: 0.0, reach: Cell::new(None) }
+    }
+
+    /// How far down it goes with the boxes in it that go beyond its end, and
+    /// how far with the placed ones, too.
+    pub fn reach(&self) -> (f32, f32) {
+        if let Some(r) = self.reach.get() {
+            return r;
+        }
+        let o = &self.style.own;
+        let through = match self.what {
+            What::Box => !o.hidden,
+            What::Line => true,
+            _ => false,
+        };
+        let mut r = (self.h, self.h);
+        if through {
+            for k in self.kids.iter().filter(|k| matches!(k.frag.what, What::Box | What::Line | What::Picture(..)) && !(matches!(self.what, What::Line) && k.frag.style.own.display.inline())) {
+                let e = k.frag.reach();
+                if !matches!(k.frag.what, What::Line) && matches!(k.frag.style.own.position, Position::Absolute | Position::Fixed) {
+                    r.1 = r.1.max(k.y + e.1);
+                } else {
+                    r = (r.0.max(k.y + e.0), r.1.max(k.y + e.1));
+                }
+            }
+        }
+        self.reach.set(Some(r));
+        r
     }
 }
 
@@ -189,6 +248,9 @@ pub struct Space {
     pub shrink: bool,
     /// The height given counts for percentages in it.
     pub firm: bool,
+    /// It is one that a style says, not that of what is beside it: the box
+    /// does not grow over it.
+    pub said: bool,
 }
 
 impl Space {
@@ -197,7 +259,7 @@ impl Space {
     }
 }
 
-type Key = (*const Node, [u32; 4], bool);
+type Key = (*const Node, [u32; 4], [bool; 2]);
 
 pub struct Engine<'n> {
     pub fonts: &'n Fonts<'n>,
@@ -566,7 +628,7 @@ impl<'n> Engine<'n> {
     /// Lays out a box that keeps its margins and floats in.
     pub fn layout(&mut self, n: &'n Node, s: Space) -> Rc<Frag> {
         let bits = |v: Option<f32>| v.map_or(u32::MAX, f32::to_bits);
-        let key = (n as *const Node, [s.w.to_bits(), bits(s.h), bits(s.fix_w), bits(s.fix_h)], s.shrink | s.firm);
+        let key = (n as *const Node, [s.w.to_bits(), bits(s.h), bits(s.fix_w), bits(s.fix_h)], [s.shrink | s.firm, s.said]);
         if let Some(f) = self.done.get(&key) {
             return f.clone();
         }
@@ -627,7 +689,7 @@ impl<'n> Engine<'n> {
         });
         let room = said.map(|v| (v - fh).max(0.0));
         let mut f = match o.display {
-            Display::Flex | Display::InlineFlex => self.flex(n, inner, room, s.firm || s.fix_h.is_none()),
+            Display::Flex | Display::InlineFlex => self.flex(n, inner, room, s.said || s.fix_h.is_none()),
             Display::Grid | Display::InlineGrid => self.grid(n, inner, room),
             Display::Table | Display::InlineTable => {
                 let f = self.table(n, width, said, s);
@@ -653,6 +715,14 @@ impl<'n> Engine<'n> {
         f.baselines = (up(f.baselines.0), up(f.baselines.1));
         f.w = width;
         f.h = said.unwrap_or_else(|| self.bound_height(n, content + fh, s.h, fh));
+        if o.display == Display::Cell && s.fix_h.is_none() {
+            f.spare = (f.h - content - fh).max(0.0);
+        }
+        f.tall = match o.display {
+            Display::Cell => Tall::Fit,
+            _ if said.is_some() && (s.fix_h.is_none() || s.said) => Tall::Said,
+            _ => Tall::of(f.h, content + fh),
+        };
         if o.hidden && !o.only_cut {
             // The bottom edge is what stands on the line.
             f.baselines.1 = None;
@@ -699,7 +769,7 @@ impl<'n> Engine<'n> {
     }
 
     /// Places what waits for this box, when it is the base of it.
-    fn place(&mut self, n: &'n Node, f: &mut Frag) {
+    pub fn place(&mut self, n: &'n Node, f: &mut Frag) {
         let o = &n.style.own;
         let turned = !o.steps.is_empty() || o.own_steps.iter().any(|s| s.is_some()) || !o.filters.is_empty();
         if o.position == Position::Static && !turned || f.waiting.is_empty() {
@@ -750,7 +820,7 @@ impl<'n> Engine<'n> {
             let frame = sum(&self.frame(n, w)).1;
             let v = (h - t - b - m[0] - m[2]).max(0.0);
             s.fix_h = Some(self.bound_height(n, v, Some(h), frame));
-            s.firm = true;
+            (s.firm, s.said) = (true, true);
         }
         let f = self.layout(n, s);
         let x = match (l, r) {
@@ -1223,6 +1293,7 @@ impl<'n> Engine<'n> {
             end.add(own[0]);
         }
         let mut f = Frag::new(w, h, n.style.clone(), What::Box);
+        f.tall = if said.is_some() { Tall::Said } else { Tall::of(h, content + fh) };
         fl.kids.iter_mut().for_each(|k| (k.x, k.y) = (k.x + frame[3], k.y + frame[0]));
         f.kids = fl.kids;
         f.waiting = fl.waiting.iter().map(|w| (w.0 + frame[3], w.1 + frame[0], w.2)).collect();

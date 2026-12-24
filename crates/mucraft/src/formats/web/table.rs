@@ -324,9 +324,9 @@ impl<'n> Engine<'n> {
         // What is as high as the cell is laid out again.
         let full = c.node.kids.iter().any(|k| matches!(&k.style.own.height, Size::Len(l) if l.has_pct()));
         if full && h > f.h + 0.01 {
-            return self.layout(c.node, Space { w, h: None, fix_w: Some(f.w), fix_h: Some(h), shrink: false, firm: true });
+            return self.layout(c.node, Space { w, h: None, fix_w: Some(f.w), fix_h: Some(h), shrink: false, firm: true, said: false });
         }
-        let free = h - f.h;
+        let free = h - f.h + f.spare;
         let dy = match c.node.style.own.valign {
             VAlign::Middle => free / 2.0,
             VAlign::Bottom => free,
@@ -472,13 +472,15 @@ impl<'n> Engine<'n> {
                     let h = heights[r..r + c.rows].iter().sum::<f32>() + gap.1 * (c.rows - 1) as f32;
                     let base = (based(c)).then_some(bases[r]);
                     let cf = self.stretch(c, &f, h, w, base);
-                    waiting.extend(cf.waiting.iter().map(|p| (p.0 + x, p.1 + ys[r], p.2)));
+                    rf.waiting.extend(cf.waiting.iter().map(|p| (p.0 + x - left, p.1, p.2)));
                     rf.baselines.0 = rf.baselines.0.or(cf.baselines.0);
                     let mut kid = Kid { x: x - left, y: 0.0, frag: cf };
                     self.nudge(c.node, &mut kid, across, None);
                     rf.kids.push(kid);
                 }
                 f.baselines.0 = f.baselines.0.or(rf.baselines.0.map(|b| b + ys[r]));
+                self.place(row, &mut rf);
+                gf.waiting.extend(std::mem::take(&mut rf.waiting).into_iter().map(|p| (p.0, p.1 + ys[r] - top, p.2)));
                 let mut kid = Kid { x: 0.0, y: ys[r] - top, frag: Rc::new(rf) };
                 self.nudge(row, &mut kid, across, None);
                 gf.kids.push(kid);
@@ -490,6 +492,8 @@ impl<'n> Engine<'n> {
             if gi + 1 == g.groups.len() && group.style.own.display == Display::FootGroup && gi > 0 {
                 f.foot = f.kids.len() + 1;
             }
+            self.place(group, &mut gf);
+            waiting.extend(std::mem::take(&mut gf.waiting).into_iter().map(|p| (p.0 + left, p.1 + top, p.2)));
             f.kids.push(Kid { x: left, y: top, frag: Rc::new(gf) });
         }
         f.waiting = waiting;
