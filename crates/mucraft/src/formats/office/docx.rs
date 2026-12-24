@@ -901,6 +901,7 @@ impl<'a> Doc<'a> {
     }
 
     fn para(&self, e: El<'a>, width: f32, part: &Part<'_>, base: &Base<'a>) -> Vec<Block> {
+        crate::util::stop::check();
         let ppr = e.child("pPr");
         // One that was deleted as a whole leaves no empty line.
         let gone = |n: &str| ppr.and_then(|p| p.at(&["rPr", n])).is_some();

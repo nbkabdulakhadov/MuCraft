@@ -103,12 +103,13 @@ mod pool {
             return;
         }
         let p = pool(rest);
+        let flag = crate::util::stop::flag();
         let done = Arc::new(Done { state: Mutex::new((0, None)), cv: Condvar::new() });
         let call = Arc::as_ptr(&done) as usize;
         for t in tasks {
-            let d = done.clone();
+            let (d, flag) = (done.clone(), flag.clone());
             let job: Box<dyn FnOnce() + Send + 'a> = Box::new(move || {
-                let r = catch_unwind(AssertUnwindSafe(t));
+                let r = catch_unwind(AssertUnwindSafe(|| crate::util::stop::with(flag, t)));
                 let mut g = lock(&d.state);
                 g.0 += 1;
                 if let Err(e) = r {

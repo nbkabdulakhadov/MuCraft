@@ -8,7 +8,9 @@ mod alloc;
 
 use engine::ops::{self, File, Stage};
 use engine::output::{raster, svg, write_pdf_watched};
+use engine::formats::Loader;
 use engine::util::json::Json;
+use engine::util::stop;
 use engine::{AnyDocument, Error, Flow, Pixmap, RenderOptions};
 use std::any::Any;
 use std::cell::RefCell;
@@ -16,11 +18,12 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Once};
+use std::time::Duration;
 
 #[global_allocator]
 static ALLOC: alloc::Alloc = alloc::Alloc;
 
-const ABI_VERSION: u32 = 0x0001_0000;
+const ABI_VERSION: u32 = 0x0001_0001;
 
 const SYNTAX: i32 = 1;
 const IO: i32 = 2;
@@ -112,6 +115,32 @@ fn deep_watched<R: Send>(progress: Progress, user: *mut c_void, f: impl FnOnce(e
         }
         let made = t.join().unwrap_or_else(|p| resume_unwind(p));
         if stop.load(Relaxed) { Err(Failure(CANCELLED, "cancelled".into())) } else { made }
+    })
+}
+
+/// The same for work that cannot say how far it is: the caller is asked now
+/// and then whether to go on.
+fn deep_asking<R: Send>(progress: Progress, user: *mut c_void, f: impl FnOnce() -> R + Send) -> Res<R> {
+    let Some(progress) = progress else { return deep(f) };
+    let flag = stop::Flag::default();
+    std::thread::scope(|s| {
+        let (ends, ended) = mpsc::channel::<()>();
+        let mine = flag.clone();
+        let work = move || {
+            let _ends = ends;
+            stop::watched(&mine, f)
+        };
+        let t = std::thread::Builder::new().name("mucraft".into()).stack_size(64 << 20).spawn_scoped(s, work).map_err(|e| Failure(IO, format!("no thread: {e}")))?;
+        loop {
+            if progress(user, 0, 0) != 0 {
+                flag.store(true, Relaxed);
+                break;
+            }
+            if ended.recv_timeout(Duration::from_millis(50)) != Err(mpsc::RecvTimeoutError::Timeout) {
+                break;
+            }
+        }
+        t.join().unwrap_or_else(|p| resume_unwind(p)).map_err(|_| Failure(CANCELLED, "cancelled".into()))
     })
 }
 
@@ -259,6 +288,7 @@ fn flow(options: Option<&str>) -> Res<Flow> {
             "fontSize" => f.font_size = Some(number(v)?),
             "css" => f.css = string()?,
             "plain" => f.plain = flag()?,
+            "screen" => f.screen = flag()?,
             "landscape" => f.landscape = flag()?,
             "locale" => f.locale = string()?,
             "comments" => f.comments = flag()?,
@@ -307,6 +337,74 @@ pub unsafe extern "C" fn mucraft_doc_open_memory(data: *const u8, len: usize, na
         let (data, name, f) = (bytes(data, len)?, text(name, "name")?.unwrap_or(""), flow(text(options, "options")?)?);
         let ext = name.rsplit_once('.').map_or(name, |n| n.1).to_ascii_lowercase();
         let made = deep(|| AnyDocument::from_shared_in(Arc::from(data), &ext, None, &f))??;
+        opened(made, name, &f.password, doc)
+    })
+}
+
+/// Reads a file that a page names; the caller fills the buffer with
+/// `mucraft_buf_set` and returns 1, or 0 when there is none.
+type Load = Option<extern "C" fn(*mut c_void, *const c_char, *mut MuBuf) -> i32>;
+
+#[repr(C)]
+pub struct MuOpen {
+    size: usize,
+    user_data: *mut c_void,
+    progress: Progress,
+    load: Load,
+}
+
+/// The caller's way to read files.
+fn loader(load: extern "C" fn(*mut c_void, *const c_char, *mut MuBuf) -> i32, user: *mut c_void) -> Loader {
+    // The header says that it is called from any thread.
+    let user = user as usize;
+    Loader(Arc::new(move |name| {
+        let name = CString::new(name).ok()?;
+        let mut b = MuBuf { data: std::ptr::null_mut(), len: 0 };
+        let found = load(user as *mut c_void, name.as_ptr(), &mut b);
+        // SAFETY: it is empty, or `mucraft_buf_set` has made it.
+        let data = if b.data.is_null() { Vec::new() } else { unsafe { Vec::from_raw_parts(b.data, b.len, b.len) } };
+        (found != 0).then_some(data)
+    }))
+}
+
+/// # Safety
+/// `buf` points to a buffer of this library or an empty one, `data` to `len`
+/// bytes.
+#[no_mangle]
+pub unsafe extern "C" fn mucraft_buf_set(buf: *mut MuBuf, data: *const u8, len: usize) -> i32 {
+    guard(|| {
+        let new = bytes(data, len)?.to_vec();
+        let b = buf.as_mut().ok_or_else(|| wrong("buf is NULL"))?;
+        mucraft_buf_free(b);
+        *b = new.into();
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `path` and `options` are null or strings, `data` is null or points to
+/// `len` bytes, `how` is null or points to as many bytes as its `size` says;
+/// a document can be written to `doc`.
+#[no_mangle]
+pub unsafe extern "C" fn mucraft_doc_open_with(path: *const c_char, data: *const u8, len: usize, options: *const c_char, how: *const MuOpen, doc: *mut *const Doc) -> i32 {
+    guard(|| {
+        let mut f = flow(text(options, "options")?)?;
+        let (mut user, mut progress) = (std::ptr::null_mut(), None);
+        if let Some(h) = how.as_ref() {
+            if h.size < std::mem::size_of::<MuOpen>() {
+                return Err(wrong("MuOpen: size must be sizeof(MuOpen)"));
+            }
+            (user, progress) = (h.user_data, h.progress);
+            f.load = h.load.map(|l| loader(l, user));
+        }
+        if data.is_null() && len == 0 {
+            let path = needed(path, "path")?;
+            let made = deep_asking(progress, user, || AnyDocument::open_with(path, &f))??;
+            return opened(made, path, &f.password, doc);
+        }
+        let (data, name) = (bytes(data, len)?, text(path, "path")?.unwrap_or(""));
+        let ext = name.rsplit_once('.').map_or(name, |n| n.1).to_ascii_lowercase();
+        let made = deep_asking(progress, user, || AnyDocument::from_shared_in(Arc::from(data), &ext, None, &f))??;
         opened(made, name, &f.password, doc)
     })
 }

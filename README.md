@@ -41,7 +41,7 @@ mucraft.open("letter.docx").save("letter.pdf")
 ```
 
 ```csharp
-using var doc = MuCraft.Document.Open("letter.docx");   // bindings/csharp, .NET 8 and later
+using var doc = MuCraft.Document.Open("letter.docx");   // bindings/csharp, .NET 8 to 11
 doc.Save("letter.pdf");
 ```
 

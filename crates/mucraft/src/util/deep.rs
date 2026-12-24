@@ -52,7 +52,8 @@ pub fn too_deep() -> bool {
 /// one has.
 pub fn apart<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     let f = Mutex::new(Some(f));
-    let run = || f.lock().unwrap_or_else(|e| e.into_inner()).take().map(|f| f());
+    let flag = super::stop::flag();
+    let run = || super::stop::with(flag.clone(), || f.lock().unwrap_or_else(|e| e.into_inner()).take().map(|f| f()));
     let made = std::thread::scope(|s| match std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, run) {
         Ok(t) => t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
         // There are too many threads.

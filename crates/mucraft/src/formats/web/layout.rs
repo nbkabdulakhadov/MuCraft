@@ -646,6 +646,7 @@ impl<'n> Engine<'n> {
     }
 
     fn layout_new(&mut self, n: &'n Node, s: Space) -> Rc<Frag> {
+        crate::util::stop::check();
         let o = &n.style.own;
         let frame = self.frame(n, s.w);
         let (fw, fh) = sum(&frame);

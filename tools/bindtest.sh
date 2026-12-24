@@ -4,7 +4,8 @@
 # Each opens, draws, merges, signs and converts documents with the library
 # that MUCRAFT_LIB names, or target/release has. With PACKAGES, a folder,
 # Python and C# use the wheel and the NuGet package that are in it instead.
-# The key that they sign with is made here and gone afterwards.
+# C# is tried for each version of .NET, or for the one that FRAMEWORK names
+# (net10.0). The key that they sign with is made here and gone afterwards.
 set -e
 cd "$(dirname "$0")/.."
 case "$(uname -s)" in
@@ -51,13 +52,18 @@ for what; do
         csharp)
             # Without the servers that dotnet leaves behind.
             export MSBUILDDISABLENODEREUSE=1 UseSharedCompilation=false DOTNET_CLI_TELEMETRY_OPTOUT=1
-            set -- run --project bindings/csharp/Smoke -c Release
+            project=bindings/csharp/Smoke
+            set -- "$project" -c Release ${FRAMEWORK:+-p:TargetFrameworks=$FRAMEWORK}
             [ -z "$PACKAGES" ] || {
                 # A cache of its own: the version stays the same while the package changes.
                 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
                 set -- "$@" "-p:MuCraftPackage=$version" "-p:RestoreAdditionalProjectSources=$PACKAGES" "-p:RestorePackagesPath=$T/nuget" "-p:RestoreFallbackFolders=${NUGET_PACKAGES:-$HOME/.nuget/packages}"
             }
-            dotnet "$@" -- "$T/me.p12" secret
+            dotnet build -v q -nologo "$@"
+            # Each on its own version of .NET, or on the next one that is there.
+            for f in $project/bin/Release/${FRAMEWORK:-net*}/Smoke.dll; do
+                dotnet "$f" "$T/me.p12" secret
+            done
             ;;
         *) echo "$what? c, python or csharp"; exit 1 ;;
     esac

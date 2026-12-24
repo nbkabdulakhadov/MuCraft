@@ -35,6 +35,9 @@ __version__: str = _native.lib.mucraft_version().decode()
 #: Is told how much is done; returns False to stop.
 Progress = Callable[[int, int], Any]
 
+#: Reads a file that a page names, by its address; None when there is none.
+Load = Callable[[str], Optional[bytes]]
+
 
 class Rect(NamedTuple):
     """A rectangle in points, y down."""
@@ -402,7 +405,7 @@ startxref
 class Document:
     """A document of any kind. What changes it makes a PDF file of it."""
 
-    def __init__(self, filename=None, stream=None, filetype: Optional[str] = None, *, password: Optional[str] = None, **options):
+    def __init__(self, filename=None, stream=None, filetype: Optional[str] = None, *, password: Optional[str] = None, load: Optional[Load] = None, progress: Optional[Progress] = None, **options):
         self.name: str = "" if filename is None else os.fspath(filename)
         self._password = password
         given = {_camel(k): v for k, v in options.items() if v is not None}
@@ -411,16 +414,16 @@ class Document:
         opts = json.dumps(given).encode()
         if stream is not None:
             data, name = _bytes(stream), "." + filetype.lstrip(".") if filetype else self.name
-            self._h = make("doc", "doc_open_memory", data, len(data), name.encode(), opts)
+            self._h = _native.opened(name.encode(), data, opts, load, progress)
         elif filename is None:
             self._replace(_EMPTY)
         elif filetype:
             data = _read(filename)
-            self._h = make("doc", "doc_open_memory", data, len(data), ("." + filetype.lstrip(".")).encode(), opts)
+            self._h = _native.opened(("." + filetype.lstrip(".")).encode(), data, opts, load, progress)
         else:
             # Says it as Python does when there is no such file.
             os.stat(filename)
-            self._h = make("doc", "doc_open", self.name.encode(), opts)
+            self._h = _native.opened(self.name.encode(), None, opts, load, progress)
 
     def _open(self):
         h = self._h
@@ -638,14 +641,19 @@ class Document:
         return f"<{'closed ' if self.is_closed else ''}Document {self.name or 'from memory'}>"
 
 
-def open(filename=None, stream=None, filetype: Optional[str] = None, *, password: Optional[str] = None, **options) -> Document:
+def open(filename=None, stream=None, filetype: Optional[str] = None, *, password: Optional[str] = None, load: Optional[Load] = None, progress: Optional[Progress] = None, **options) -> Document:
     """Opens a document of any kind, from a file or from bytes; without either
     it is an empty PDF file that insert_pdf() can put pages in.
 
     `filetype` ("md", "docx", ...) tells kinds apart that look the same.
     Options: password; width, height (points) and margin of the paper for
-    documents without pages of their own; font_size, css, plain; for office
-    documents landscape, locale, comments, notes, hidden_slides,
-    tracked_changes.
+    documents without pages of their own; font_size, css, plain; screen for
+    web pages that look as on a screen; for office documents landscape,
+    locale, comments, notes, hidden_slides, tracked_changes.
+
+    `load` reads the files that a web page names ("css/site.css",
+    "https://example.com/logo.png") and returns None for what is not there;
+    it is called on several threads. `progress` is called some 20 times a
+    second with 0 of 0 done, and returns False to stop.
     """
-    return Document(filename, stream, filetype, password=password, **options)
+    return Document(filename, stream, filetype, password=password, load=load, progress=progress, **options)

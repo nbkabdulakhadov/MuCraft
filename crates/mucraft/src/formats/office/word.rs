@@ -515,6 +515,7 @@ impl Word {
 
     /// Ends the open paragraph; `end` is the formatting of its mark.
     pub fn para(&mut self, p: &Para, end: &Chars) {
+        crate::util::stop::check();
         while !self.links.is_empty() {
             self.end_link();
         }

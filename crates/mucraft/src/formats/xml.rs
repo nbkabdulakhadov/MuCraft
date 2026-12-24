@@ -129,6 +129,7 @@ pub fn parse(src: &str) -> Option<Element> {
     let ents = HashMap::new();
     while i < b.len() {
         if b[i] == b'<' {
+            crate::util::stop::check();
             if src[i..].starts_with("<!--") {
                 i = src[i..].find("-->").map(|j| i + j + 3).unwrap_or(b.len());
                 continue;

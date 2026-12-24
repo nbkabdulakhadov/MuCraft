@@ -90,6 +90,7 @@ impl Dom {
         let find = |from: usize, c: u8| b[from.min(b.len())..].iter().position(|&x| x == c).map_or(b.len(), |i| from + i);
         let mut i = find(0, b'<');
         while i < b.len() {
+            crate::util::stop::check();
             match b.get(i + 1) {
                 Some(b'/') => {
                     if open.len() > 1 {

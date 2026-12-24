@@ -27,6 +27,7 @@ use crate::geom::{Matrix, Rect};
 use super::svg::Css;
 use crate::render::device::Device;
 use crate::util::net::Url;
+use crate::util::stop;
 use css::{Media, Sheet};
 use fonts::Fonts;
 use layout::Engine;
@@ -300,7 +301,7 @@ pub fn open_html(data: &[u8], dir: Option<std::path::PathBuf>, flow: &Flow) -> c
     // Files called HTML are read as that, even when they look like XML.
     let html = super::html::parse_html(&text);
     let quirks = quirks_of(&super::html::decode(&data[..data.len().min(4096)]));
-    let load = move |p: &str| -> Option<Vec<u8>> { std::fs::read(dir.as_ref()?.join(p)).ok() };
+    let load = move |p: &str| flow.load.as_ref().and_then(|l| (l.0)(p)).or_else(|| std::fs::read(dir.as_ref()?.join(p)).ok());
     if !script::has_scripts(&html) {
         return Ok(WebDocument::open(&html, "index.html", &load, &Options { kind: "HTML", paper: SHEET, print: true, css: "", quirks, flow, drawings: None, rigid: false }));
     }
@@ -443,8 +444,9 @@ const DEEP: u32 = 1600;
 
 /// The pages of one file, made with room for deeply nested elements.
 fn pages_of(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fonts::Shared>) -> Vec<Page> {
+    let flag = stop::flag();
     std::thread::scope(|s| {
-        let made = std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || lay_out(html, path, load, o, shared, None));
+        let made = std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, || stop::with(flag, || lay_out(html, path, load, o, shared, None)));
         match made {
             Ok(t) => t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
             Err(_) => Vec::new(),

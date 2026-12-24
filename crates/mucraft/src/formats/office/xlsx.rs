@@ -624,6 +624,7 @@ pub fn open(package: Package, main: &str, kind: &'static str, asked: &Flow) -> R
                 continue;
             }
             for r in rows.iter_mut() {
+                crate::util::stop::check();
                 for c in r.cells.iter_mut().filter(|c| c.value == Value::Empty) {
                     if open.contains_key(&(r.index, c.col)) {
                         c.value = calc.value(i, r.index, c.col);
@@ -1035,6 +1036,7 @@ impl SheetContext<'_> {
 
     /// The height of a row that does not give its own.
     fn row_height(&self, r: &Row, xs: &Edges, merges: &Merges, usual: f32) -> f32 {
+        crate::util::stop::check();
         let mut h = usual;
         for c in r.cells.iter().filter(|c| c.value != Value::Empty) {
             let Some(s) = self.styles.get(c.style as usize) else { continue };

@@ -468,6 +468,9 @@ impl Ps {
 
     fn step(&mut self) -> Res {
         self.steps += 1;
+        if self.steps % 4096 == 0 {
+            crate::util::stop::now();
+        }
         if self.steps > self.most_steps || self.bytes > MOST_BYTES {
             return Err(Stop::Quit);
         }

@@ -4,6 +4,7 @@ pub mod deep;
 pub mod file;
 pub mod json;
 pub mod letters;
+pub mod stop;
 
 /// Defines a function over slices that is also compiled for AVX2 and runs
 /// that way where the processor has it.

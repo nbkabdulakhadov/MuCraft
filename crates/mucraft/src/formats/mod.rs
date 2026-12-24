@@ -78,6 +78,8 @@ pub struct Flow {
     pub no_page_rules: bool,
     /// The element whose place is asked for, as a CSS selector.
     pub pick: String,
+    /// Reads the files that the page names, before those beside it.
+    pub load: Option<Loader>,
 
     // Of documents with pages of their own:
     /// The size of all their pages, in points.
@@ -111,6 +113,26 @@ pub struct Flow {
     pub no_blank: bool,
     /// How the reader's dates and numbers look: `de-DE`, say.
     pub locale: String,
+}
+
+/// Reads a file by its address as a page has it, from any thread. It is not
+/// used any more when the document is open.
+#[derive(Clone)]
+pub struct Loader(pub Arc<LoadFn>);
+
+/// What a [`Loader`] calls.
+pub type LoadFn = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
+
+impl PartialEq for Loader {
+    fn eq(&self, o: &Loader) -> bool {
+        Arc::ptr_eq(&self.0, &o.0)
+    }
+}
+
+impl std::fmt::Debug for Loader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Loader")
+    }
 }
 
 impl Flow {

@@ -8,6 +8,7 @@ import pathlib
 import sys
 import tempfile
 import threading
+import time
 
 if os.environ.get("MUCRAFT_LIB"):
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
@@ -50,6 +51,25 @@ def reading(folder):
     raises(mucraft.FileDataError, mucraft.open, stream=b"%PDF-1.4 and nothing", filetype="pdf")
     raises(mucraft.ArgumentError, mucraft.open, path, colour=1)
     return folder / "note.pdf"
+
+
+def opening():
+    # What a page names comes from a function, by its address.
+    html = b"<link rel=stylesheet href='css/a.css'><style>@media print { p { display: none } }</style><p>Shown<img src='https://example.com/x.svg'>"
+    asked = []
+
+    def load(name):
+        asked.append(name)
+        return b"p::after { content: 'styled' }" if name.endswith(".css") else None
+
+    text = mucraft.open(stream=html, filetype="html", screen=True, load=load)[0].get_text()
+    assert "Shown" in text and "styled" in text and {"css/a.css", "https://example.com/x.svg"} <= set(asked), (text, asked)
+    assert "Shown" not in mucraft.open(stream=html, filetype="html")[0].get_text()
+    raises(ZeroDivisionError, mucraft.open, stream=html, filetype="html", load=lambda _: 1 / 0)
+    # One that never ends is stopped.
+    end = time.monotonic() + 0.2
+    raises(mucraft.Cancelled, mucraft.open, stream=b"<p>x<script>while (true) {}</script>", filetype="html", progress=lambda *_: time.monotonic() < end)
+    assert time.monotonic() < end + 5
 
 
 def drawing(pdf, folder):
@@ -154,6 +174,7 @@ def main(certificate, password):
     with tempfile.TemporaryDirectory() as folder:
         folder = pathlib.Path(folder)
         pdf = reading(folder)
+        opening()
         drawing(pdf, folder)
         changing(pdf)
         signing(pdf, certificate, password)

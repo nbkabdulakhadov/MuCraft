@@ -12,6 +12,7 @@ try
     var pdf = Path.Combine(folder, "note.pdf");
     File.WriteAllBytes(path, note);
     Reading(path, pdf);
+    Opening();
     Drawing(pdf);
     Changing(pdf);
     Signing(pdf, args[0], args[1]);
@@ -45,6 +46,32 @@ void Reading(string path, string pdf)
     Throws<FileNotFoundException>(() => Document.Open(path + ".none"));
     That(Throws<MuCraftException>(() => Document.Open("%PDF-1.4 and nothing"u8)).Error == MuCraftError.Syntax);
     That(Throws<MuCraftException>(() => Document.Open(path, new() { Width = 100 })).Error == MuCraftError.Argument);
+}
+
+void Opening()
+{
+    // What a page names comes from a function, by its address.
+    var html = "<link rel=stylesheet href='css/a.css'><style>@media print { p { display: none } }</style><p>Shown<img src='https://example.com/x.svg'>"u8.ToArray();
+    var asked = new List<string>();
+    byte[]? Load(string name)
+    {
+        lock (asked)
+            asked.Add(name);
+        return name.EndsWith(".css") ? "p { width: 900px; break-after: page } p::after { content: 'styled' }"u8.ToArray() : null;
+    }
+    using (var doc = Document.Open(html, "a.html", new() { Screen = true, Load = Load }))
+        That(doc.GetText().Contains("Shown") && doc.GetText().Contains("styled"));
+    That(asked.Contains("css/a.css") && asked.Contains("https://example.com/x.svg"));
+    using (var doc = Document.Open(html, "a.html"))
+        That(!doc.GetText().Contains("Shown"));
+    That(Throws<InvalidOperationException>(() => Document.Open(html, "a.html", new() { Load = _ => throw new IOException("no") })).InnerException is IOException);
+    // One that never ends is stopped.
+    var endless = "<p>x<script>while (true) {}</script>"u8.ToArray();
+    var clock = System.Diagnostics.Stopwatch.StartNew();
+    using var late = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+    That(Throws<OperationCanceledException>(() => Document.Open(endless, "a.html", cancel: late.Token)).CancellationToken == late.Token);
+    That(clock.Elapsed.TotalSeconds < 5);
+    Throws<OperationCanceledException>(() => Document.Open(html, "a.html", cancel: new(true)));
 }
 
 void Drawing(string pdf)

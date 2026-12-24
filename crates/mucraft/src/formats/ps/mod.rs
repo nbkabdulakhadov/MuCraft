@@ -220,9 +220,10 @@ fn size(n: &str) -> Option<(f64, f64)> {
 pub fn to_pdf(data: &[u8]) -> Result<Vec<u8>> {
     // Programs call each other deeply; a stack of its own has the room.
     let data = program(data).to_vec();
+    let flag = crate::util::stop::flag();
     std::thread::Builder::new()
         .stack_size(256 << 20)
-        .spawn(move || run(&data))
+        .spawn(move || crate::util::stop::with(flag, || run(&data)))
         .map_err(|_| Error::Unsupported("no room to run the program".into()))?
         .join()
         .map_err(|_| Error::Syntax("the PostScript program failed".into()))?

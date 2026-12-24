@@ -584,6 +584,7 @@ impl<'a> Maker<'a> {
     }
 
     fn element(&mut self, e: usize, parent: &Style, out: &mut Vec<Node>) {
+        crate::util::stop::check();
         if self.depth > super::DEEP {
             return;
         }

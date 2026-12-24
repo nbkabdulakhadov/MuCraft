@@ -339,6 +339,7 @@ impl Interp {
                 self.stopped = true;
             }
             drop_later();
+            crate::util::stop::now();
             self.looks += 1;
             if self.looks % 8 == 0 && self.most != usize::MAX && crate::util::memory() > self.most {
                 self.stopped = true;

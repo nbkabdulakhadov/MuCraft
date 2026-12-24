@@ -31,6 +31,14 @@ mucraft.run([{"op": "select", "pages": "1-3"}, {"op": "optimize"}], ["a.pdf"])
 
 `mucraft.operations()` lists all of them. Selections of pages in options count from 1: `"1-3,7"`, `"2-"`, `"odd"`, `"last"`.
 
+## Web pages
+
+```python
+doc = mucraft.open("report.html", html, load=files.get)
+```
+
+`html` is the page as bytes. `load` gets the address of each style sheet, picture, font and script as the page has it (`css/site.css`, `https://example.com/logo.png`) and returns its bytes, or `None`. Without it, a page opened by its path has the files beside it, and one in memory has none; nothing is ever read from the network. `screen=True` makes the page look as on a screen, without its rules for print.
+
 ## Pages in parallel
 
 Work happens outside of Python's lock, so threads draw pages at the same time:
@@ -48,6 +56,13 @@ Long work tells how far it is, and stops when the function returns `False`:
 
 ```python
 doc.convert_to_pdf(progress=lambda done, total: print(done, "of", total))
+```
+
+`mucraft.open` takes such a function, too. It cannot say how far it is, but it stops, so work gets a time limit:
+
+```python
+end = time.monotonic() + 30
+doc = mucraft.open("report.html", progress=lambda done, total: time.monotonic() < end)
 ```
 
 ## Errors

@@ -5,7 +5,7 @@ import os
 import sys
 from ctypes import POINTER, byref, c_char_p, c_float, c_int32, c_size_t, c_uint32, c_void_p
 
-ABI = 0x00010000
+ABI = 0x00010001
 
 
 class Buf(ctypes.Structure):
@@ -39,11 +39,19 @@ class File(ctypes.Structure):
 
 
 Progress = ctypes.CFUNCTYPE(c_int32, c_void_p, c_uint32, c_uint32)
+Load = ctypes.CFUNCTYPE(c_int32, c_void_p, c_char_p, POINTER(Buf))
+
+
+class Open(ctypes.Structure):
+    _fields_ = [("size", c_size_t), ("user_data", c_void_p), ("progress", Progress), ("load", Load)]
+
 
 # What the functions take; all of these return a status.
 _FUNCTIONS = {
     "doc_open": (c_char_p, c_char_p, POINTER(c_void_p)),
     "doc_open_memory": (c_char_p, c_size_t, c_char_p, c_char_p, POINTER(c_void_p)),
+    "doc_open_with": (c_char_p, c_char_p, c_size_t, c_char_p, POINTER(Open), POINTER(c_void_p)),
+    "buf_set": (POINTER(Buf), c_char_p, c_size_t),
     "doc_needs_password": (c_void_p, POINTER(c_int32)),
     "doc_authenticate": (c_void_p, c_char_p),
     "doc_page_count": (c_void_p, POINTER(c_uint32)),
@@ -169,6 +177,38 @@ def taken(name, *args):
         return copied(buf.data, buf.len)
     finally:
         lib.mucraft_buf_free(byref(buf))
+
+
+def opened(name, data, options, load, progress):
+    """Opens the file of this name, or data that is called so."""
+    raised = []
+
+    def asked(_, address, file):
+        try:
+            found = None if raised else load(address.decode())
+            if found is None:
+                return 0
+            found = bytes(found)
+            return lib.mucraft_buf_set(file, found, len(found)) == 0
+        except BaseException as e:
+            raised.append(e)
+            return 0
+
+    def go_on(done, total):
+        return not raised and (progress is None or progress(done, total) is not False)
+
+    def make_with(heard):
+        how = Open(ctypes.sizeof(Open), None, heard, Load(asked) if load else Load())
+        return make("doc", "doc_open_with", name, data, 0 if data is None else len(data), options, byref(how))
+
+    try:
+        made = watched(go_on if load or progress else None, make_with)
+    except Cancelled:
+        if not raised:
+            raise
+    if raised:
+        raise raised[0]
+    return made
 
 
 def watched(progress, f):

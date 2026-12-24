@@ -451,6 +451,7 @@ pub fn set(f: &Rc<Frag>, x: f32, y: f32, p: &Pages) -> (Placed, f32) {
 /// has to be on the page where the box ends, under it.
 #[allow(clippy::too_many_arguments)]
 fn set_in(f: &Rc<Frag>, x: f32, mut y: f32, p: &Pages, depth: u32, fresh: bool, around: &Rc<str>, tail: f32) -> (Placed, f32) {
+    crate::util::stop::check();
     let used = if f.style.own.page.is_empty() { around } else { &f.style.own.page };
     let room = p.room(y);
     let fits = high(f) <= room + TINY;

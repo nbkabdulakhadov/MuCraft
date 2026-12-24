@@ -652,6 +652,7 @@ impl<'a> Filler<'a> {
     }
 
     fn para(&mut self, p: &Para, rest: &[Block]) {
+        crate::util::stop::check();
         if p.page_break_before && !p.continued && self.pager.is_some() && !(self.empty && self.pager.as_ref().unwrap().col == 0) {
             self.next_page(true);
         }
@@ -838,6 +839,7 @@ impl<'a> Filler<'a> {
     // --- tables ----------------------------------------------------------
 
     fn table(&mut self, t: &Table) {
+        crate::util::stop::check();
         if let Some(a) = &t.float {
             let top = self.y;
             let (x, y) = self.area.place(a, top);

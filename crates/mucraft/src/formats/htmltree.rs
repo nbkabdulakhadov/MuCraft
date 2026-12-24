@@ -372,6 +372,7 @@ impl<'a> Tree<'a> {
         loop {
             let foreign = self.current_foreign();
             let Some(tok) = self.t.next(foreign) else { break };
+            crate::util::stop::check();
             self.token(tok);
         }
         if self.head == NONE {

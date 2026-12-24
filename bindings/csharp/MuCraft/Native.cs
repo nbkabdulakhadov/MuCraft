@@ -10,7 +10,7 @@ namespace MuCraft;
 internal static unsafe partial class Native
 {
     private const string Library = "mucraft";
-    private const uint Abi = 0x0001_0000;
+    private const uint Abi = 0x0001_0001;
 
     static Native()
     {
@@ -51,6 +51,15 @@ internal static unsafe partial class Native
         public byte* Name;
         public byte* Data;
         public nuint Len;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct OpenHow
+    {
+        public nuint Size;
+        public nint User;
+        public delegate* unmanaged<nint, uint, uint, int> Progress;
+        public delegate* unmanaged<nint, byte*, Buf*, int> Load;
     }
 
     // Each is freed when it is disposed, or when nothing refers to it any
@@ -95,13 +104,14 @@ internal static unsafe partial class Native
     [LibraryImport(Library)] public static partial byte* mucraft_version();
     [LibraryImport(Library)] private static partial byte* mucraft_last_error();
     [LibraryImport(Library)] private static partial void mucraft_buf_free(Buf* buf);
+    [LibraryImport(Library)] private static partial int mucraft_buf_set(Buf* buf, byte* data, nuint len);
     [LibraryImport(Library)] private static partial void mucraft_doc_free(nint doc);
     [LibraryImport(Library)] private static partial void mucraft_page_free(nint page);
     [LibraryImport(Library)] private static partial void mucraft_pixmap_free(nint pixmap);
     [LibraryImport(Library)] private static partial void mucraft_files_free(nint files);
 
-    [LibraryImport(Library, StringMarshalling = StringMarshalling.Utf8)] public static partial int mucraft_doc_open(string path, string options, out DocHandle doc);
     [LibraryImport(Library, StringMarshalling = StringMarshalling.Utf8)] public static partial int mucraft_doc_open_memory(byte* data, nuint len, string name, string? options, out DocHandle doc);
+    [LibraryImport(Library, StringMarshalling = StringMarshalling.Utf8)] public static partial int mucraft_doc_open_with(string path, byte* data, nuint len, string options, in OpenHow how, out DocHandle doc);
     [LibraryImport(Library)] public static partial int mucraft_doc_needs_password(DocHandle doc, out int needed);
     [LibraryImport(Library, StringMarshalling = StringMarshalling.Utf8)] public static partial int mucraft_doc_authenticate(DocHandle doc, string password);
     [LibraryImport(Library)] public static partial int mucraft_doc_page_count(DocHandle doc, out uint count);
@@ -161,9 +171,9 @@ internal static unsafe partial class Native
     public static byte[] TakenBytes(int status, Buf buf) => Taken(status, buf, b => b.ToArray());
 
     /// <summary>What a function that takes long is to know while it runs.</summary>
-    public sealed class Watch(IProgress<(int Done, int Total)>? progress, CancellationToken cancel)
+    public sealed class Watch(IProgress<(int Done, int Total)>? progress, CancellationToken cancel, Func<string, byte[]?>? load = null)
     {
-        private Exception? raised;
+        private volatile Exception? raised;
 
         /// <summary>Calls <paramref name="f"/> with a function that reports and says when to stop.</summary>
         public T Run<T>(Func<nint, T> f)
@@ -172,18 +182,21 @@ internal static unsafe partial class Native
             var self = GCHandle.Alloc(this);
             try
             {
-                return f(GCHandle.ToIntPtr(self));
+                var made = f(GCHandle.ToIntPtr(self));
+                if (raised == null)
+                    return made;
+                (made as IDisposable)?.Dispose();
             }
             catch (OperationCanceledException e)
             {
-                if (raised != null)
-                    throw new InvalidOperationException("The progress function failed.", raised);
-                throw new OperationCanceledException(e.Message, cancel);
+                if (raised == null)
+                    throw new OperationCanceledException(e.Message, cancel);
             }
             finally
             {
                 self.Free();
             }
+            throw new InvalidOperationException($"The {(load == null ? "progress" : "Load")} function failed.", raised);
         }
 
         [UnmanagedCallersOnly]
@@ -193,7 +206,7 @@ internal static unsafe partial class Native
             try
             {
                 w.progress?.Report(((int)done, (int)total));
-                return w.cancel.IsCancellationRequested ? 1 : 0;
+                return w.raised != null || w.cancel.IsCancellationRequested ? 1 : 0;
             }
             catch (Exception e)
             {
@@ -202,9 +215,31 @@ internal static unsafe partial class Native
             }
         }
 
+        [UnmanagedCallersOnly]
+        private static int Asked(nint user, byte* name, Buf* file)
+        {
+            var w = (Watch)GCHandle.FromIntPtr(user).Target!;
+            try
+            {
+                if (w.raised != null || w.load!(Text(name)) is not { } data)
+                    return 0;
+                fixed (byte* p = data)
+                    return mucraft_buf_set(file, p, (nuint)data.Length) == 0 ? 1 : 0;
+            }
+            catch (Exception e)
+            {
+                w.raised = e;
+                return 0;
+            }
+        }
+
         public static delegate* unmanaged<nint, uint, uint, int> Function => &Heard;
+
+        /// <summary>What a function that opens a document is to know.</summary>
+        public OpenHow How(nint user) => new() { Size = (nuint)sizeof(OpenHow), User = user, Progress = &Heard, Load = load == null ? null : &Asked };
 
         private readonly IProgress<(int, int)>? progress = progress;
         private readonly CancellationToken cancel = cancel;
+        private readonly Func<string, byte[]?>? load = load;
     }
 }

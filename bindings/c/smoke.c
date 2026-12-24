@@ -27,6 +27,12 @@ static int32_t stop(void *user, uint32_t done, uint32_t total) {
     return 1;
 }
 
+static int32_t load(void *user, const char *name, MuBuf *file) {
+    static const char css[] = "p::after { content: 'styled' }";
+    (void)user;
+    return strcmp(name, "css/a.css") == 0 && mucraft_buf_set(file, (const uint8_t *)css, sizeof css - 1) == MU_OK;
+}
+
 static int has(const MuBuf *b, const char *text) {
     size_t n = strlen(text), i;
     for (i = 0; i + n <= b->len; i++)
@@ -36,6 +42,9 @@ static int has(const MuBuf *b, const char *text) {
 
 int main(int argc, char **argv) {
     static const char note[] = "# Smoke\n\nHello from MuCraft.\n";
+    static const char html[] = "<link rel=stylesheet href='css/a.css'><style>@media print { p { display: none } }</style><p>Shown";
+    static const char endless[] = "<script>while (true) {}</script>";
+    MuOpen how;
     MuDoc *doc = NULL;
     MuPage *page = NULL;
     MuPixmap *pix = NULL;
@@ -62,6 +71,18 @@ int main(int argc, char **argv) {
     OK(mucraft_doc_convert(doc, NULL, count_up, &seen, &pdf));
     CHECK(seen >= 2 && pdf.len > 500 && memcmp(pdf.data, "%PDF-", 5) == 0);
     mucraft_doc_free(doc);
+
+    /* A page that names a file, and one that never ends. */
+    memset(&how, 0, sizeof how);
+    how.size = sizeof how;
+    how.load = load;
+    OK(mucraft_doc_open_with("a.html", (const uint8_t *)html, sizeof html - 1, "{\"screen\": true}", &how, &doc));
+    OK(mucraft_doc_text(doc, NULL, "text", &buf));
+    CHECK(has(&buf, "Shown") && has(&buf, "styled"));
+    mucraft_buf_free(&buf);
+    mucraft_doc_free(doc);
+    how.progress = stop;
+    CHECK(mucraft_doc_open_with("a.html", (const uint8_t *)endless, sizeof endless - 1, NULL, &how, &doc) == MU_ERR_CANCELLED);
 
     /* Open and draw. */
     OK(mucraft_doc_open_memory(pdf.data, pdf.len, "note.pdf", NULL, &doc));

@@ -721,6 +721,7 @@ impl Sheet {
         let mut p = 0;
         // A brace too many does not end the sheet.
         while p < c.len() {
+            crate::util::stop::check();
             self.block(&c, &mut p, media, Some(import), None, layer, depth);
         }
     }

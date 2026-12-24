@@ -22,6 +22,17 @@ public sealed record OpenOptions
     public string? Css { get; init; }
     /// <summary>Without the style rules of the document itself.</summary>
     public bool Plain { get; init; }
+    /// <summary>A web page looks as on a screen: its rules for print do not count.</summary>
+    public bool Screen { get; init; }
+    /// <summary>
+    /// Reads the files that a web page or a Markdown text names: style sheets,
+    /// pictures, fonts, scripts. It gets their address, seen from the page
+    /// ("css/site.css", "https://example.com/logo.png"), and returns null for
+    /// what is not there. Without it, and for what it does not have, files
+    /// beside the page are read; those of a page in memory, and from the
+    /// network, are not. It is called on several threads at once.
+    /// </summary>
+    public Func<string, byte[]?>? Load { get; init; }
     /// <summary>Office documents: the paper lies.</summary>
     public bool Landscape { get; init; }
     /// <summary>Office documents: the language of dates and numbers, such as "de-DE".</summary>
@@ -56,6 +67,7 @@ public sealed record OpenOptions
         Add("css", Css);
         Add("locale", Locale);
         Flag("plain", Plain);
+        Flag("screen", Screen);
         Flag("landscape", Landscape);
         Flag("comments", Comments);
         Flag("notes", Notes);
@@ -106,26 +118,34 @@ public sealed unsafe class Document : IDisposable
 
     internal string? Password => password;
 
-    /// <summary>Opens a file of any kind.</summary>
-    public static Document Open(string path, OpenOptions? options = null)
+    /// <summary>Opens a file of any kind. <paramref name="cancel"/> can stop that, also after a time.</summary>
+    public static Document Open(string path, OpenOptions? options = null, CancellationToken cancel = default)
     {
         if (!File.Exists(path))
             throw new FileNotFoundException($"There is no file \"{path}\".", path);
-        Check(mucraft_doc_open(path, (options ?? new()).Json(), out var h));
-        return new(h, path, options?.Password);
+        return Open(path, null, 0, options, cancel);
     }
 
     /// <summary>
     /// Opens a file in memory, which is copied. The end of <paramref name="name"/>
     /// (".md") tells kinds apart that look the same.
     /// </summary>
-    public static Document Open(ReadOnlySpan<byte> data, string name = "", OpenOptions? options = null)
+    public static Document Open(ReadOnlySpan<byte> data, string name = "", OpenOptions? options = null, CancellationToken cancel = default)
     {
-        fixed (byte* p = data)
+        // Nothing at all is data, too.
+        fixed (byte* p = data.IsEmpty ? new byte[1] : data)
+            return Open(name, p, (nuint)data.Length, options, cancel);
+    }
+
+    private static Document Open(string name, byte* data, nuint length, OpenOptions? options, CancellationToken cancel)
+    {
+        options ??= new();
+        var watch = new Watch(null, cancel, options.Load);
+        return watch.Run(user =>
         {
-            Check(mucraft_doc_open_memory(p, (nuint)data.Length, name, (options ?? new()).Json(), out var h));
-            return new(h, name, options?.Password);
-        }
+            Check(mucraft_doc_open_with(name, data, length, options.Json(), watch.How(user), out var h));
+            return new Document(h, name, options.Password);
+        });
     }
 
     /// <summary>How many pages there are.</summary>

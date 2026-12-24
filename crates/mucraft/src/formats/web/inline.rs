@@ -797,6 +797,7 @@ impl<'n> Engine<'n> {
         &mut self, t: &Content<'n>, i: usize, j: usize, advs: &[f32], atoms: &std::collections::HashMap<usize, (Rc<Frag>, [f32; 4])>, open: &mut Vec<&'n Node>, style: &Rc<Style>, edges: (f32, f32), indent: f32, last: bool,
         cut: bool,
     ) -> (Frag, f32) {
+        crate::util::stop::check();
         // Spaces at the end do not count; nor does the break.
         let mut end = j;
         while end > i {

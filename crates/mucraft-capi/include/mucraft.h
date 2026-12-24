@@ -32,7 +32,7 @@
 extern "C" {
 #endif
 
-#define MUCRAFT_ABI_VERSION 0x00010000u
+#define MUCRAFT_ABI_VERSION 0x00010001u
 
 /* What mucraft_abi_version() of a library that fits this header says:
  * the upper 16 bits are the same, the lower ones not less. */
@@ -68,6 +68,10 @@ typedef struct MuBuf {
 /* Frees a buffer and makes it empty. */
 void mucraft_buf_free(MuBuf *buf);
 
+/* Puts a copy of these bytes into a buffer, in place of what it has: for a
+ * MuLoad. */
+MuStatus mucraft_buf_set(MuBuf *buf, const uint8_t *data, size_t len);
+
 /* Is told how much is done, on the thread that called the function that it
  * was given to; anything but 0 stops the work. */
 typedef int32_t (*MuProgress)(void *user_data, uint32_t done, uint32_t total);
@@ -84,6 +88,8 @@ typedef struct MuDoc MuDoc;
  *   fontSize                   of ordinary text, in points
  *   css                        more style rules
  *   plain                      true: without the document's own style rules
+ *   screen                     true: a web page looks as on a screen: its
+ *                              rules for print do not count
  *   landscape, locale, comments, notes, hiddenSlides, trackedChanges
  *                              for office documents */
 MuStatus mucraft_doc_open(const char *path, const char *options, MuDoc **doc);
@@ -91,6 +97,32 @@ MuStatus mucraft_doc_open(const char *path, const char *options, MuDoc **doc);
 /* The same for a file in memory, which is copied. `name` is what the file is
  * called, or only ".md": its end tells kinds apart that look the same. */
 MuStatus mucraft_doc_open_memory(const uint8_t *data, size_t len, const char *name, const char *options, MuDoc **doc);
+
+/* Reads a file that a web page or a Markdown text names: a style sheet, a
+ * picture, a font, a script. `name` is its address, seen from the page:
+ * "css/site.css", or "https://example.com/logo.png". It puts the file into
+ * `file` with mucraft_buf_set and returns 1, or returns 0 when there is none.
+ * It is called on threads of the library, on several at once. */
+typedef int32_t (*MuLoad)(void *user_data, const char *name, MuBuf *file);
+
+/* What mucraft_doc_open_with asks its caller. Each may be NULL, and none is
+ * called any more when the function returns. */
+typedef struct MuOpen {
+    size_t size; /* sizeof(MuOpen) */
+    void *user_data;
+    /* Is called at once and then some 20 times a second, always with 0 of 0
+     * done: opening a document cannot say how far it is, but it can be
+     * stopped, for which mucraft_doc_open_with returns MU_ERR_CANCELLED. */
+    MuProgress progress;
+    /* Without it, and for what it does not have, files beside the page are
+     * read; those of a page in memory, and from the network, are not. */
+    MuLoad load;
+} MuOpen;
+
+/* Opens the document at `path`, or the one in `data` when that is not NULL;
+ * `path` is then only a name, as for mucraft_doc_open_memory. `how` may be
+ * NULL. */
+MuStatus mucraft_doc_open_with(const char *path, const uint8_t *data, size_t len, const char *options, const MuOpen *how, MuDoc **doc);
 
 void mucraft_doc_free(MuDoc *doc);
 

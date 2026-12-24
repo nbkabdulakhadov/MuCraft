@@ -58,6 +58,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - if: "!contains(matrix.rid, 'musl')"
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+            10.0.x
+            11.0.x
+
       # An old glibc, so that the library works with that and all newer ones.
       - if: startsWith(matrix.rid, 'linux') && !contains(matrix.rid, 'musl')
         run: |
@@ -76,7 +85,7 @@ jobs:
             tools/release.sh ${{ matrix.rid }}'
           docker run --rm -v "$PWD:/src" -w /src alpine sh -ec '
             apk add -q gcc g++ musl-dev python3 openssl dotnet10-sdk font-liberation
-            MUCRAFT_LIB=$PWD/dist/runtimes/${{ matrix.rid }}/native/libmucraft.so tools/bindtest.sh c csharp
+            FRAMEWORK=net10.0 MUCRAFT_LIB=$PWD/dist/runtimes/${{ matrix.rid }}/native/libmucraft.so tools/bindtest.sh c csharp
             PACKAGES=$PWD/dist tools/bindtest.sh python'
 
       - if: matrix.rid == 'osx'
@@ -113,6 +122,13 @@ jobs:
         with:
           name: osx
           path: dist
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+            10.0.x
+            11.0.x
       - run: |
           MUCRAFT_LIB=$PWD/dist/runtimes/osx/native/libmucraft.dylib tools/bindtest.sh c csharp
           PACKAGES=$PWD/dist tools/bindtest.sh python
@@ -128,6 +144,13 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+            10.0.x
+            11.0.x
       - run: |
           sudo apt-get install -y -q fonts-liberation
           tools/release.sh nuget

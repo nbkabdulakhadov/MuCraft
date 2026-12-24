@@ -11,6 +11,7 @@ use super::{fonts, resolve, Places};
 use crate::ecma::{key, Interp, Key, ObjRc, Str, Value, R};
 use crate::formats::xml::Element;
 use crate::formats::{htmltree, Flow, PagedDocument};
+use crate::util::stop;
 use bind::id_of;
 use dom::{word, Id, Space, Tree, What, NONE};
 use std::cell::{Cell, RefCell};
@@ -147,8 +148,9 @@ pub fn has_scripts(e: &Element) -> bool {
 pub fn run(text: &str, path: &str, load: Load, fetch: Fetch, quirks: u8, flow: &Flow, rules: &Rules, shared: &Arc<fonts::Shared>) -> Option<Made> {
     let (out, asked) = channel();
     let (back, replies) = channel();
+    let flag = stop::flag();
     std::thread::scope(|s| {
-        let made = std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, move || session(text, path, out, replies, quirks, flow, rules, shared)).ok()?;
+        let made = std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, move || stop::with(flag, || session(text, path, out, replies, quirks, flow, rules, shared))).ok()?;
         for m in asked {
             let back = back.clone();
             s.spawn(move || match m {
@@ -156,7 +158,9 @@ pub fn run(text: &str, path: &str, load: Load, fetch: Fetch, quirks: u8, flow: &
                 Message::Fetch(id, a) => drop(back.send((id, fetch(&a)))),
             });
         }
-        made.join().ok()
+        let made = made.join().ok();
+        stop::now();
+        made
     })
 }
 
@@ -637,6 +641,7 @@ impl Page {
     /// waits, or lets the time pass until `limit`. `false` when there is
     /// nothing more.
     fn turn(self: &Rc<Self>, it: &mut Interp, limit: f64, until: Instant) -> bool {
+        stop::now();
         it.run_jobs();
         for e in it.take_unheard() {
             if self.hook(it, "unheard", std::slice::from_ref(&e)).is_err() {
@@ -670,7 +675,8 @@ impl Page {
                     return false;
                 }
                 let end = next.map_or(limit, |t| t.min(limit));
-                let wait = left.min(Duration::from_secs_f64((end - now) / 1e3));
+                // Now and then it is asked whether to go on.
+                let wait = left.min(Duration::from_secs_f64((end - now) / 1e3)).min(Duration::from_millis(100));
                 match self.replies.recv_timeout(wait) {
                     Ok((i, r)) => self.deliver(it, i, r),
                     Err(RecvTimeoutError::Timeout) => {}

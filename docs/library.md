@@ -47,6 +47,8 @@ mucraft_doc_free(doc);
 
 `mucraft_run` takes files through the operations of the command line, by the same names and options: `{"op": "merge"}`, or a list of several. [`bindings/c/smoke.c`](../bindings/c/smoke.c) uses most of the functions; `tools/bindtest.sh c` builds and runs it.
 
+`mucraft_doc_open_with` opens a document and asks its caller meanwhile: whether to go on, so that work can have a time limit, and for the files that a web page names, so that a page in memory has its style sheets, pictures and fonts.
+
 ## From Python
 
 The package `mucraft` is made of that library and `ctypes`; its names are those of PyMuPDF where there is the same. [Its own page](../bindings/python/README.md) says more.
@@ -63,7 +65,7 @@ with mucraft.open("letter.docx") as doc:
 
 ## From C# and other languages of .NET
 
-The package `MuCraft` is made of that library and `LibraryImport`, for .NET 8 and later, also with Native AOT. [Its own page](../bindings/csharp/README.md) says more.
+The package `MuCraft` is made of that library and `LibraryImport`, for .NET 8, 9, 10 and 11, also with Native AOT. [Its own page](../bindings/csharp/README.md) says more.
 
 ```csharp
 using MuCraft;
@@ -82,6 +84,8 @@ doc.Save("draft.pdf");
 ## Releases
 
 `tools/release.sh PLATFORM` makes in `dist/` an archive with the program, the shared library and `mucraft.h`, and the wheel; `tools/release.sh nuget` makes the NuGet package with the libraries of all platforms that are there. The workflow *Release*, which is started by hand, does this for Linux (glibc 2.28 and later, and musl), Windows and macOS, on x64 and arm64, and runs the smoke tests on each. It publishes nothing.
+
+A library for Linux works with the glibc of the system that it was built in, and newer ones, so `tools/release.sh linux-x64` belongs in an old system, such as the image `quay.io/pypa/manylinux_2_28_x86_64`; it says so when it finds a newer glibc than 2.28. The program itself is static and runs everywhere.
 
 ## Source layout
 

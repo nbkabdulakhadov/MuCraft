@@ -286,6 +286,7 @@ impl<'a> Painter<'a> {
 
     /// The same with those that are fixed to the page, at their levels.
     fn stack(&mut self, p: &Placed, force: bool, fixed: &[Placed]) {
+        crate::util::stop::check();
         if !self.seen(p) && !force || self.depth > super::DEEP {
             return;
         }
