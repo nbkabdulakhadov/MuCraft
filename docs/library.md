@@ -83,7 +83,7 @@ Both have a `test.sh` that tries them with the library built here, when they are
 
 ## Releases
 
-`tools/release.sh PLATFORM` makes in `dist/` an archive with the program, the shared library and `mucraft.h`. The workflow *Release*, which is started by hand, does this for Linux (glibc 2.28 and later, and musl), Windows and macOS, on x64 and arm64, and runs the smoke test on each (on Windows, a conversion). It publishes nothing. The packages for Python and .NET are made from these archives, in their repositories.
+`tools/release.sh PLATFORM` makes in `dist/` an archive with the program, the shared library and `mucraft.h`. The workflow *Release*, which is started by hand, does this for Linux (glibc 2.28 and later, and musl), Windows and macOS, on x64 and arm64, and runs the smoke test on each (on Windows, a conversion). With `publish` it makes a release on GitHub of them. The packages for Python and .NET are made from these archives, in their repositories.
 
 A library for Linux works with the glibc of the system that it was built in, and newer ones, so `tools/release.sh linux-x64` belongs in an old system, such as the image `quay.io/pypa/manylinux_2_28_x86_64`; it says so when it finds a newer glibc than 2.28. The program itself is static and runs everywhere.
 

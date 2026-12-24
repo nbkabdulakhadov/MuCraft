@@ -1,9 +1,10 @@
 name: Release
 
 # Makes and tries what a release has: an archive for each platform, all as one
-# artifact. Nothing is published. The packages for Python and .NET are made
-# from these in their own repositories. Started by hand only, for minutes are
-# limited, and those on Windows and macOS count several times.
+# artifact, and a release on GitHub when that is asked for. The packages for
+# Python and .NET are made from its archives in their own repositories. Started
+# by hand only, for minutes are limited, and those on Windows and macOS count
+# several times.
 on:
   workflow_dispatch:
     inputs:
@@ -11,6 +12,10 @@ on:
         description: One platform only, such as linux-x64 (all when empty)
         type: string
         default: ""
+      publish:
+        description: Make a release on GitHub of it
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -118,6 +123,8 @@ jobs:
     needs: [build, intel]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -130,3 +137,10 @@ jobs:
         with:
           name: release
           path: dist
+      - if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          gh release create "v$version" dist/* --target "$GITHUB_SHA" --title "MuCraft $version" \
+            --notes "What it has: [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/v$version/CHANGELOG.md)"
