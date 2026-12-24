@@ -157,8 +157,18 @@ pub fn decode(doc: &Document, s: &Stream, stop_at_image: bool) -> Result<(Vec<u8
     let filters = filter_list(&s.dict, &res);
     let mut data = doc.stream_raw_decrypted(s);
     let globals = |p: &Option<Dict>| -> Option<Vec<u8>> {
+        thread_local! {
+            /// The globals are being read: those of globals are not, which
+            /// might be themselves.
+            static WITHIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
         let g = p.as_ref()?.get(b"JBIG2Globals")?;
-        doc.stream_data(g)
+        if WITHIN.replace(true) {
+            return None;
+        }
+        let data = doc.stream_data(g);
+        WITHIN.set(false);
+        data
     };
     let n = filters.len();
     for (i, (name, params)) in filters.iter().enumerate() {
@@ -288,6 +298,14 @@ pub fn decode_with_dict(doc: &Document, d: &Dict, raw: Vec<u8>, stop_at_image: b
 mod tests {
     use super::*;
     use crate::pdf::object::ObjRef;
+
+    #[test]
+    fn globals_that_are_their_own() {
+        let body = "%PDF-1.4\n1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n2 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj\n5 0 obj\n<</Filter/JBIG2Decode/DecodeParms<</JBIG2Globals 5 0 R>>/Length 4>>\nstream\nabcd\nendstream\nendobj\ntrailer\n<</Root 1 0 R>>\n";
+        let d = Document::from_bytes(body.as_bytes().to_vec()).unwrap();
+        // It ends, whatever it says.
+        let _ = d.stream_data(&Object::Ref(ObjRef { num: 5, gen: 0 }));
+    }
 
     #[test]
     fn parameters_that_are_objects() {

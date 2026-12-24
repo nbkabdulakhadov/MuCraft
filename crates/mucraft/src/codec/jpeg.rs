@@ -692,7 +692,7 @@ impl<'a> Decoder<'a> {
                     }
                 });
             }
-            let mut bands: Vec<_> = planes.iter_mut().zip(&geo).map(|(p, g)| p.chunks_mut(g.0 * bsize * bsize * g.1)).collect();
+            let mut bands: Vec<_> = planes.iter_mut().zip(&geo).map(|(p, g)| p.chunks_mut((g.0 * bsize * bsize * g.1).max(1))).collect();
             let mut cur: Vec<i16> = if workers > 0 { vec![0; row_len] } else { Vec::new() };
             let mut cur_row = 0;
             let mut flush = |cur: &mut Vec<i16>| {
