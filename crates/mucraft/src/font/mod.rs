@@ -17,5 +17,6 @@ pub mod shape;
 pub mod std_strings;
 pub mod subset;
 pub mod type1;
+pub mod vary;
 pub mod woff;
 mod woff2;

@@ -4,6 +4,7 @@
 //! [`super::shape`] to say.
 
 use super::sfnt::SfntFont;
+use super::vary;
 
 /// A glyph of a run while it is worked on, and as it ends up. Distances
 /// are in font units.
@@ -196,13 +197,16 @@ pub struct Tables<'a> {
     pub gpos: &'a [u8],
     gdef: &'a [u8],
     pub kern: &'a [u8],
+    /// How values differ, for a font that was variable.
+    changes: &'a [u8],
     font: &'a SfntFont,
 }
 
 impl<'a> Tables<'a> {
     pub fn new(font: &'a SfntFont) -> Tables<'a> {
         let t = |tag| font.table(tag).unwrap_or(&[]);
-        Tables { gsub: t(b"GSUB"), gpos: t(b"GPOS"), gdef: t(b"GDEF"), kern: t(b"kern"), font }
+        let changes = if font.regions.is_empty() { None } else { vary::store(t(b"GDEF")) };
+        Tables { gsub: t(b"GSUB"), gpos: t(b"GPOS"), gdef: t(b"GDEF"), kern: t(b"kern"), changes: changes.unwrap_or(&[]), font }
     }
 
     pub fn advance(&self, gid: u32) -> f32 {
@@ -780,13 +784,28 @@ impl<'a> Run<'a, '_> {
         (end.max(i as i64 + 1)) as usize
     }
 
-    /// Adds a value record to a glyph; returns its length.
-    fn value(&mut self, i: usize, d: &[u8], format: usize) -> usize {
+    /// How a value of a font that was variable differs at its place, by
+    /// the offset of its table in `base`.
+    fn varied(&self, base: &[u8], at: usize) -> f32 {
+        let d = from(base, at);
+        if at == 0 || self.t.changes.is_empty() || u16_at(d, 4) != 0x8000 {
+            return 0.0;
+        }
+        vary::delta(self.t.changes, &self.t.font.regions, (u16_at(d, 0), u16_at(d, 2))).unwrap_or(0.0).round()
+    }
+
+    /// Adds a value record to a glyph; `base` is what its offsets are from.
+    fn value(&mut self, i: usize, d: &[u8], format: usize, base: &[u8]) {
         let mut p = 0;
-        let g = &mut self.g[i];
         for bit in 0..4 {
             if format & 1 << bit != 0 {
-                let v = i16_at(d, p);
+                let mut v = i16_at(d, p);
+                if format & 16 << bit != 0 {
+                    // After the values, one for each that has it.
+                    let k = (format & 15).count_ones() + (format >> 4 & (1 << bit) - 1).count_ones();
+                    v += self.varied(base, u16_at(d, 2 * k as usize));
+                }
+                let g = &mut self.g[i];
                 match bit {
                     0 => g.dx += v,
                     1 => g.dy += v,
@@ -796,15 +815,18 @@ impl<'a> Run<'a, '_> {
                 p += 2;
             }
         }
-        (format.count_ones() * 2) as usize
     }
 
     fn position(&mut self, l: &Lookup, s: &'a [u8], i: usize, gid: u32) -> Option<usize> {
-        let anchor = |d: &[u8], at: usize| (i16_at(d, at + 2), i16_at(d, at + 4));
+        let anchor = |run: &Self, d: &[u8], at: usize| {
+            let a = from(d, at);
+            let (x, y) = (i16_at(a, 2), i16_at(a, 4));
+            if u16_at(a, 0) == 3 { (x + run.varied(a, u16_at(a, 6)), y + run.varied(a, u16_at(a, 8))) } else { (x, y) }
+        };
         let k = if matches!(l.kind, 7 | 8) { 0 } else { coverage(from(s, u16_at(s, 2)), gid)? };
         match (l.kind, u16_at(s, 0)) {
             (1, 1) => {
-                self.value(i, from(s, 6), u16_at(s, 4));
+                self.value(i, from(s, 6), u16_at(s, 4), s);
                 Some(i + 1)
             }
             (1, 2) => {
@@ -812,7 +834,7 @@ impl<'a> Run<'a, '_> {
                 if k >= u16_at(s, 6) {
                     return None;
                 }
-                self.value(i, from(s, 8 + k * 2 * f.count_ones() as usize), f);
+                self.value(i, from(s, 8 + k * 2 * f.count_ones() as usize), f, s);
                 Some(i + 1)
             }
             (2, format) => {
@@ -820,7 +842,7 @@ impl<'a> Run<'a, '_> {
                 let next = self.g[j].gid;
                 let (f1, f2) = (u16_at(s, 4), u16_at(s, 6));
                 let (n1, n2) = (2 * f1.count_ones() as usize, 2 * f2.count_ones() as usize);
-                let d = if format == 1 {
+                let (d, base) = if format == 1 {
                     let set = from(s, (k < u16_at(s, 8)).then(|| u16_at(s, 10 + 2 * k))?);
                     let size = 2 + n1 + n2;
                     let (mut lo, mut hi) = (0, u16_at(set, 0));
@@ -831,7 +853,7 @@ impl<'a> Run<'a, '_> {
                         let m = (lo + hi) / 2;
                         let r = from(set, 2 + size * m);
                         match u16_at(r, 0) as u32 {
-                            v if v == next => break from(r, 2),
+                            v if v == next => break (from(r, 2), set),
                             v if v < next => lo = m + 1,
                             _ => hi = m,
                         }
@@ -842,10 +864,10 @@ impl<'a> Run<'a, '_> {
                     if a >= na || b >= nb {
                         return None;
                     }
-                    from(s, 16 + (a * nb + b) * (n1 + n2))
+                    (from(s, 16 + (a * nb + b) * (n1 + n2)), s)
                 };
-                self.value(i, d, f1);
-                self.value(j, from(d, n1), f2);
+                self.value(i, d, f1, base);
+                self.value(j, from(d, n1), f2, base);
                 Some(if f2 != 0 { j + 1 } else { j })
             }
             (3, 1) => {
@@ -860,7 +882,7 @@ impl<'a> Run<'a, '_> {
                 if exit == 0 {
                     return None;
                 }
-                let ((ex, ey), (nx, ny)) = (anchor(s, exit), anchor(s, entry));
+                let ((ex, ey), (nx, ny)) = (anchor(self, s, exit), anchor(self, s, entry));
                 if self.rtl {
                     let d = ex + self.g[j].dx;
                     self.g[j].adv -= d;
@@ -940,7 +962,7 @@ impl<'a> Run<'a, '_> {
                 if place == 0 {
                     return None;
                 }
-                let ((bx, by), (mx, my)) = (anchor(d, place), anchor(marks, at));
+                let ((bx, by), (mx, my)) = (anchor(self, d, place), anchor(self, marks, at));
                 let g = &mut self.g[i];
                 (g.dx, g.dy) = (bx - mx, by - my);
                 g.chain = base as i32 - i as i32;

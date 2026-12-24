@@ -97,6 +97,15 @@ impl FontProgram {
         FontProgram::from_type1(&data)
     }
 
+    /// A variable font at one place on its axes.
+    pub fn from_fixed(f: crate::font::vary::Fixed) -> Option<FontProgram> {
+        let mut p = FontProgram::from_file_bytes(f.data)?;
+        if let FontProgram::Sfnt(s) = &mut p {
+            s.regions = f.regions;
+        }
+        Some(p)
+    }
+
     /// Glyph units -> em.
     pub fn matrix(&self) -> Matrix {
         match self {

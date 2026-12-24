@@ -1,6 +1,6 @@
 #![no_main]
 mod common;
-use mucraft::font::{afm, cff::CffFont, cmap::CMap, outline::OutlineSink, sfnt::SfntFont, shape::Shaper, type1::Type1Font, woff};
+use mucraft::font::{afm, cff::CffFont, cmap::CMap, outline::OutlineSink, sfnt::SfntFont, shape::Shaper, type1::Type1Font, vary, woff};
 
 struct Null;
 
@@ -13,7 +13,24 @@ impl OutlineSink for Null {
 }
 
 fn sfnt(d: Vec<u8>) {
-    let Ok(f) = SfntFont::parse(d.into(), 0) else { return };
+    let places = [[0.3, 700.0], [1.0, 150.0]];
+    for [n, weight] in places {
+        if let Some(p) = vary::place(&d, &|t| Some(if t == b"wght" { weight } else { n * 100.0 })) {
+            if let Some(f) = vary::fix(&d, &p, weight as u16) {
+                let regions = f.regions;
+                if let Ok(mut f) = SfntFont::parse(f.data.into(), 0) {
+                    f.regions = regions;
+                    read(&f);
+                }
+            }
+        }
+    }
+    if let Ok(f) = SfntFont::parse(d.into(), 0) {
+        read(&f);
+    }
+}
+
+fn read(f: &SfntFont) {
     for g in 0..f.num_glyphs().min(60) {
         f.glyph_outline(g, &mut Null);
         f.advance_width(g);
@@ -21,7 +38,7 @@ fn sfnt(d: Vec<u8>) {
     }
     let text: Vec<char> = "Affi\u{301} \u{631}\u{628} \u{915}\u{94D}\u{937}\u{93F} \u{E01}\u{E34}".chars().collect();
     let glyph = |c: char| f.lookup_unicode(c as u32).unwrap_or(0) as u32;
-    Shaper::default().shape(&f, &glyph, &text, false, *b"    ", &[]);
+    Shaper::default().shape(f, &glyph, &text, false, *b"    ", &[]);
     f.family_name();
 }
 

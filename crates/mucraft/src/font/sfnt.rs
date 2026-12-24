@@ -131,6 +131,8 @@ pub struct SfntFont {
     /// Indices into `cmaps` of Unicode subtables, best first.
     unicode_cmaps: Vec<usize>,
     loca_info: OnceLock<LocaInfo>,
+    /// What of the changes in `GDEF` counts, for a font that was variable.
+    pub regions: Vec<f32>,
     post_strings: OnceLock<Vec<(u32, u8)>>,
     name_map: OnceLock<HashMap<String, u16>>,
 }
@@ -317,6 +319,7 @@ impl SfntFont {
             cmaps,
             unicode_cmaps,
             loca_info: OnceLock::new(),
+            regions: Vec::new(),
             post_strings: OnceLock::new(),
             name_map: OnceLock::new(),
         })
