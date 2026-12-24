@@ -85,6 +85,9 @@ pub struct Ps {
     pub page: super::Paper,
     pub steps: u64,
     most_steps: u64,
+    /// Bytes of paths written since the last page, and how many may be.
+    pub drawn: usize,
+    pub most_drawn: usize,
     /// Bytes asked for since the last page or `restore`.
     pub bytes: usize,
     pub depth: u32,
@@ -185,6 +188,8 @@ impl Ps {
             page: super::Paper::default(),
             steps: 0,
             most_steps: MOST_STEPS.load(Relaxed),
+            drawn: 0,
+            most_drawn: 0,
             bytes: 0,
             depth: 0,
             packing: false,
@@ -471,7 +476,7 @@ impl Ps {
         if self.steps % 4096 == 0 {
             crate::util::stop::now();
         }
-        if self.steps > self.most_steps || self.bytes > MOST_BYTES {
+        if self.steps > self.most_steps || self.bytes > MOST_BYTES || self.drawn > self.most_drawn {
             return Err(Stop::Quit);
         }
         match self.exec.last_mut().unwrap() {

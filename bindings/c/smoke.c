@@ -60,7 +60,7 @@ int main(int argc, char **argv) {
     size_t n, i, dark = 0;
     FILE *f;
     char *cert, *stages;
-    long len;
+    long len = 0;
 
     CHECK(argc == 3);
     CHECK((mucraft_abi_version() >> 16) == (MUCRAFT_ABI_VERSION >> 16) && mucraft_abi_version() >= MUCRAFT_ABI_VERSION);

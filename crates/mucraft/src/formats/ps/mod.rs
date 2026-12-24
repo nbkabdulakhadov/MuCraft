@@ -16,6 +16,7 @@ use graphics::{State, M};
 use interp::{Frame, Ps, Res, Stop};
 use object::*;
 use std::rc::Rc;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// The paper that is being printed on.
 #[derive(Default)]
@@ -53,7 +54,7 @@ pub fn show_page(s: &mut Ps, fresh: bool) -> Res {
     if s.canvas.len() > 1 {
         return Ok(());
     }
-    (s.steps, s.bytes) = (0, 0);
+    (s.steps, s.bytes, s.drawn) = (0, 0, 0);
     let mut k = std::mem::take(&mut s.canvas[0]);
     let copy = k.out.clone();
     k.finish();
@@ -260,6 +261,9 @@ fn run(data: &[u8]) -> Result<Vec<u8>> {
         s.define_system(p.0, Obj { v: Val::Arr(a), x: true });
     }
     s.gs.ctm = s.page.ctm();
+    // Few programs draw much more than they have in them; one that paints a
+    // path again and again while it grows does.
+    s.most_drawn = 40 * data.len() + MOST_STEPS.load(Relaxed) as usize / 2;
     let f = Rc::new(file::File::new(Rc::from(data)));
     s.main = Some(f.clone());
     s.exec.push(Frame::File(f));
@@ -319,6 +323,15 @@ mod tests {
         let p = d.render(0, &RenderOptions::default()).unwrap();
         assert_eq!((d.page_count(), p.w, p.h), (1, 40, 30));
         assert_eq!((at(&p, 10, 15), at(&p, 25, 15), at(&p, 35, 15)), ([255, 0, 0], [0; 3], [128; 3]));
+    }
+
+    #[test]
+    fn a_path_that_is_painted_while_it_grows() {
+        // 20 000 lines, each painted with all before it: 3 GB if none is left out.
+        let t = "%!PS\n0 0 moveto 1 1 20000 { 7 mod 100.123 lineto gsave stroke grestore } for showpage 10 10 50 50 rectfill showpage";
+        let pdf = to_pdf(t.as_bytes()).unwrap();
+        assert!(pdf.len() < 20 << 20, "{}", pdf.len());
+        assert!(Document::from_bytes(pdf).unwrap().page_count() > 0);
     }
 
     #[test]

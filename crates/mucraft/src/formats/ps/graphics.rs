@@ -420,8 +420,10 @@ impl Ps {
         // A path may be painted again and again while it grows.
         self.steps += p.len() as u64;
         let k = self.now();
+        let before = k.out.len();
         k.path(p);
         k.text(if even_odd { "f*\n" } else { "f\n" });
+        self.drawn += k.out.len() - before;
         Ok(())
     }
 
@@ -441,6 +443,7 @@ impl Ps {
         let g = &self.gs;
         let want = Set { width: g.width * k, cap: g.cap, join: g.join, miter: g.miter, dash: (g.dash.0.iter().map(|d| d * k).collect(), g.dash.1 * k), ..Set::default() };
         let c = self.canvas.last_mut().unwrap();
+        let before = c.out.len();
         let mut now = c.set.clone();
         if back.is_some() {
             c.text("q\n");
@@ -480,6 +483,7 @@ impl Ps {
             c.path(p);
             c.text("S\n");
         }
+        self.drawn += c.out.len() - before;
         Ok(())
     }
 
