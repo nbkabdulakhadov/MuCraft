@@ -61,10 +61,9 @@ impl Tokens<'_> {
                 let mut end = find_tag(self.s, start, &name).unwrap_or(b.len());
                 if name == "script" {
                     // Scripts may have a comment with tags of their own.
-                    if let Some(c) = find(self.s, start, "<!--").filter(|c| *c < end) {
-                        let close = find(self.s, c, "-->").unwrap_or(b.len());
-                        let inner = find(self.s, c, "<script").filter(|i| *i < end && *i < close);
-                        if inner.is_some() && end < close {
+                    if let Some(c) = self.s[start..end].find("<!--") {
+                        let t = &self.s[start + c..end];
+                        if t.contains("<script") && !t.contains("-->") {
                             end = find_tag(self.s, end + 2, &name).unwrap_or(b.len());
                         }
                     }
@@ -83,7 +82,16 @@ impl Tokens<'_> {
             }
             let rest = &self.s[start..];
             if let Some(r) = rest.strip_prefix("<!--") {
-                let end = if r.starts_with('>') { 1 } else if r.starts_with("->") { 2 } else { [r.find("-->").map(|i| i + 3), r.find("--!>").map(|i| i + 4)].into_iter().flatten().min().unwrap_or(r.len()) };
+                let end = if r.starts_with('>') {
+                    1
+                } else if r.starts_with("->") {
+                    2
+                } else {
+                    // The other end is looked for only up to the usual one:
+                    // most documents have none, and many comments.
+                    let usual = r.find("-->");
+                    r[..usual.unwrap_or(r.len())].find("--!>").map(|i| i + 4).or(usual.map(|i| i + 3)).unwrap_or(r.len())
+                };
                 self.p = start + 4 + end;
                 if self.keep {
                     let t = r[..end].trim_end_matches('>').trim_end_matches('!');
@@ -1446,6 +1454,16 @@ mod tests {
         assert_eq!(shape("<table><tr><td><table><td>i</table>o"), "<table><tbody><tr><td><table><tbody><tr><td>i</td></tr></tbody></table>o</td></tr></tbody></table>");
         assert_eq!(shape("<table><b>x<tr><td>1</table>"), "<b>x</b><table><tbody><tr><td>1</td></tr></tbody></table>");
         assert_eq!(shape("<table><caption>c<col><tr><td>1"), "<table><caption>c</caption><colgroup><col></col></colgroup><tbody><tr><td>1</td></tr></tbody></table>");
+    }
+
+    #[test]
+    fn comments() {
+        assert_eq!(shape("a<!--b-->c<!--d--!>e-->f<!-->g<!--->h<!--!-->i<!--j--!>k<!--l"), "ace-->fghik");
+        assert_eq!(shape("<script><!-- <script></script> --></script>a"), "a");
+        assert_eq!(shape("<script><!-- <script> --></script>a<script><!-- </script>b"), "a<script><!-- </script>b");
+        // As programs that make pages leave them; the time grows as their
+        // number does.
+        assert_eq!(shape(&"<!--!--><script></script>x".repeat(200_000)).matches('x').count(), 200_000);
     }
 
     #[test]
