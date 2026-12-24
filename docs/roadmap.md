@@ -177,10 +177,10 @@ Tayyor: Chart.js, D3 va bitta React SPA namunasi Chromium natijasiga mos chiqadi
 Qaror (2026-12-16): hozircha faqat C# va Python. Tashqi crate ishlatilmaydi — ikkalasi ham C ABI orqali ulanadi.
 
 - ☑ C ABI va `mucraft.h` (topshiriqdagi 7 ta qoida bilan)
-- ☑ C#: `LibraryImport`, NuGet paketi, alohida repoda: [mucraft-csharp](https://github.com/portable-document-format/mucraft-csharp) (hali hech qayerga chiqarilmagan)
-- ☑ Python: `ctypes`, PyPI wheel, alohida repoda: [mucraft-python](https://github.com/portable-document-format/mucraft-python); API PyMuPDF'nikiga yaqin (hali hech qayerga chiqarilmagan)
+- ☑ C#: `LibraryImport`, NuGet paketi, alohida repoda: [mucraft-csharp](https://github.com/portable-document-format/mucraft-csharp); [NuGet](https://www.nuget.org/packages/MuCraft)'da 0.1.0 (2026-12-24, macOS'siz)
+- ☑ Python: `ctypes`, PyPI wheel, alohida repoda: [mucraft-python](https://github.com/portable-document-format/mucraft-python); API PyMuPDF'nikiga yaqin; [PyPI](https://pypi.org/project/mucraft/)'da 0.1.0 (2026-12-24, macOS'siz)
 - ☑ Umumiy smoke test: ochish, render, merge, sign, convert (C: `tools/smoke.sh`; Python va C#: o'z repolaridagi `test.sh`, paketlar o'rnatilgan holda ham)
-- ☑ Release workflow: Linux (glibc, musl), Windows, macOS (`tools/release.sh`, `release.yml`; Linux x64 shu kompyuterda konteynerlarda sinalgan, Windows, macOS va arm64 hali yurgizilmagan — Actions daqiqalari tugagan, 2026-12-23'da qoldirildi)
+- ☑ Release workflow: Linux (glibc, musl), Windows, macOS (`tools/release.sh`, `release.yml`; Linux va Windows, x64 va arm64, Actions'da sinalgan va v0.1.0 bo'lib chiqqan, 2026-12-24; macOS'da kutubxona va C testi o'tgan, lekin GitHub bo'sh Mac bermagani uchun arxivi hali yo'q)
 - ☑ Docker: `FROM scratch`, statik binary, shriftlar (HTTP server uchun; 52 MB, shu kompyuterda sinalgan)
 - Keyinga qoldirildi: boshqa tillar, WASM, viewer
 
@@ -204,7 +204,7 @@ Ishni to'xtatadigan bosqich qavsda.
 4. **Shriftlar (8).** Docker'ga qaysi to'plam kirsin: faqat lotin/kirill (Liberation, Carlito, Caladea, DejaVu) yoki CJK ham? Hal qilindi (2026-12-23): xitoy va yapon uchun Droid Sans Fallback, koreys uchun Nanum Gothic — hammasi 9 MB; kattaroq to'plam `--build-arg FONTS=…` bilan qo'shiladi.
 5. **Compress mezoni (2, 9).** iLovePDF bilan solishtirish uchun fayllarni ularning saytiga yuklash kerak. Faqat ochiq test fayllar ishlatiladimi va buni kim qiladi?
 6. ~~Servis qatlami~~ — yopildi: Summarizer va Translate rejadan chiqdi.
-7. **Akkauntlar (8).** NuGet va PyPI'da paket nomi va publish huquqi sizda bo'ladi. Hozircha nomlar `MuCraft` va `mucraft`; hech narsa chiqarilmagan.
+7. **Akkauntlar (8).** Hal qilindi (2026-12-24): NuGet'da `MuCraft`, PyPI'da `mucraft`, Docker Hub'da `nbkabdulaxadov/mucraft-server`.
 
 ## 5. Xavflar
 

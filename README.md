@@ -45,7 +45,13 @@ using var doc = MuCraft.Document.Open("letter.docx");   // .NET 8 to 11
 doc.Save("letter.pdf");
 ```
 
-The HTTP server and the packages for Python and .NET have repositories of their own: [mucraft-server](https://github.com/portable-document-format/mucraft-server), [mucraft-python](https://github.com/portable-document-format/mucraft-python) and [mucraft-csharp](https://github.com/portable-document-format/mucraft-csharp).
+```sh
+pip install mucraft
+dotnet add package MuCraft
+docker run --rm -p 3000:3000 nbkabdulaxadov/mucraft-server
+```
+
+The HTTP server and the packages for Python and .NET have repositories of their own: [mucraft-server](https://github.com/portable-document-format/mucraft-server), [mucraft-python](https://github.com/portable-document-format/mucraft-python) and [mucraft-csharp](https://github.com/portable-document-format/mucraft-csharp). The packages are for Linux and Windows, on x64 and ARM64.
 
 More about the library, also for C, and the source tree: [docs/library.md](docs/library.md)
 
