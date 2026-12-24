@@ -850,7 +850,7 @@ fn source(it: &mut Interp, p: &Rc<Page>, v: &Value) -> R<Option<(Picture, f32, f
         let head = &d[..d.len().min(1024)];
         let pic = if head.windows(4).any(|w| w == b"<svg") {
             let e = crate::formats::xml::parse(&crate::formats::xml::decode_text(&d))?;
-            Picture::Drawing(crate::formats::svg::SvgDocument::of(if e.tag() == "svg" { e } else { e.find("svg")?.clone() }, "", [0, 0, 0], &|_| None).ok()?.into())
+            Picture::Drawing(crate::formats::svg::SvgDocument::of(if e.tag() == "svg" { e } else { e.find("svg")?.clone() }, &crate::formats::svg::Css::new(String::new()), [0, 0, 0], &|_| None).ok()?.into())
         } else {
             Picture::Raster(Arc::new(crate::formats::image_doc::decode_image_file(&d)?))
         };

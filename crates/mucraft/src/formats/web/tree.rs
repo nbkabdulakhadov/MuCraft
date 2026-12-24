@@ -7,6 +7,7 @@ use super::fonts::Fonts;
 use super::style::*;
 use super::value::{Image as Source, Len, Size, Units};
 use crate::formats::image_doc::decode_image_file;
+use crate::formats::svg::{Css, SvgDocument};
 use crate::formats::xml::{self, Element};
 use crate::formats::PagedDocument;
 use crate::render::image::Image;
@@ -357,8 +358,8 @@ pub struct Maker<'a> {
     level: usize,
     quotes: usize,
     pics: RefCell<HashMap<String, Option<Rc<Pic>>>>,
-    /// The text of the sheets, for drawings in the page.
-    css: String,
+    /// The sheets as drawings in the page take them.
+    css: Arc<Css>,
     depth: u32,
     styles: Styles,
     /// Laid out as old browsers did.
@@ -383,7 +384,7 @@ const BROWSER: &str = include_str!("html.css");
 
 impl<'a> Maker<'a> {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(dom: &'a Dom<'a>, browser: &str, author: Sheet, css: String, fonts: &'a Fonts<'a>, load: Load<'a>, path: &str, media: Media, quirks: u8) -> Maker<'a> {
+    pub fn new(dom: &'a Dom<'a>, browser: &str, author: Sheet, css: Arc<Css>, fonts: &'a Fonts<'a>, load: Load<'a>, path: &str, media: Media, quirks: u8) -> Maker<'a> {
         let mut own = Sheet::default();
         let none: Import = &|_| None;
         own.add(BROWSER, &media, none);
@@ -497,6 +498,12 @@ impl<'a> Maker<'a> {
         v.into_iter().find(|n| matches!(n.kind, Kind::Box)).unwrap_or_else(|| Node::around(&start, Display::Block, Vec::new()))
     }
 
+    /// The sheets of the page itself.
+    pub fn into_sheet(self) -> (Sheet, Arc<Css>) {
+        let [_, (sheet, _)] = self.sheets;
+        (sheet, self.css)
+    }
+
     /// The margins and the paper that the sheets ask for.
     pub fn sheet(&self) -> &Sheet {
         &self.sheets[1].0
@@ -541,7 +548,7 @@ impl<'a> Maker<'a> {
         let head = &d[..d.len().min(1024)];
         if head.windows(4).any(|w| w == b"<svg") || d.starts_with(b"<?xml") {
             let text = xml::decode_text(d);
-            return drawing(xml::parse(&text)?, "", [0, 0, 0], &|_| None);
+            return drawing(xml::parse(&text)?, &Css::new(String::new()), [0, 0, 0], &|_| None);
         }
         let i = decode_image_file(d)?;
         let (w, h) = (i.w.max(1) as f32, i.h.max(1) as f32);
@@ -707,7 +714,7 @@ impl<'a> Maker<'a> {
                 (o.display, o.float) = (Display::Block, Side::Left);
                 (o.width, o.height) = (Size::Len(Len::Px(16.0)), Size::Len(Len::Px(16.0)));
             });
-            let sign = drawing(xml::parse(SIGN).unwrap_or_default(), "", [0, 0, 0], &|_| None);
+            let sign = drawing(xml::parse(SIGN).unwrap_or_default(), &Css::new(String::new()), [0, 0, 0], &|_| None);
             kids.push(Node::new(style, Kind::Picture(sign.map(Rc::new))));
         }
         if !text.is_empty() {
@@ -1206,7 +1213,7 @@ fn recase(e: &mut Element) {
 /// The sign of a picture that is missing: a torn sheet with a hill.
 const SIGN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M1.5 1.5h8l5 5v2l-3 2.5-2.500-2-3 3-1.500-1-1.500 1.500h-1.500z" fill="#cfe3fb"/><path d="M1.500 12.500c2-4 5-4 7.500-2.500l-3 3-1.500-1-1.500 1.500z" fill="#5ba84a"/><path d="M1.500 14.500v-13h8l5 5v2M9.500 1.500v5h5M1.500 14.500l1.500-1 1.500-1.500 1.500 1 3-3 2.500 2 3-2.500" fill="none" stroke="#8a929b"/></svg>"##;
 
-fn drawing(mut root: Element, css: &str, color: [u8; 3], load: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<Pic> {
+fn drawing(mut root: Element, css: &Arc<Css>, color: [u8; 3], load: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<Pic> {
     if root.tag() != "svg" {
         root = root.find("svg")?.clone();
     }
@@ -1238,7 +1245,7 @@ fn drawing(mut root: Element, css: &str, color: [u8; 3], load: &dyn Fn(&str) -> 
     root.attrs.retain(|a| a.0 != "width" && a.0 != "height");
     root.attrs.push(("width".into(), size.0.to_string()));
     root.attrs.push(("height".into(), size.1.to_string()));
-    let d = crate::formats::svg::SvgDocument::of(root, css, color, load).ok()?;
+    let d = SvgDocument::of(root, css, color, load).ok()?;
     Some(Pic { what: Picture::Drawing(d.into()), w, h, ratio, depth: 0.0 })
 }
 

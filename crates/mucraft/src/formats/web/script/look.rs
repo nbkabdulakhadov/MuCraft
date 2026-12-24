@@ -490,7 +490,7 @@ impl Page {
             root.attrs.push(("font-size".into(), s.text.font.size.to_string()));
             root.attrs.push(("font-family".into(), computed(s, None, "font-family").unwrap_or_default()));
         }
-        let d = crate::formats::svg::SvgDocument::of(root, "", [0, 0, 0], &|_| None).ok()?;
+        let d = crate::formats::svg::SvgDocument::of(root, &crate::formats::svg::Css::new(String::new()), [0, 0, 0], &|_| None).ok()?;
         let mut b = Bounds { r: None, clip: Vec::new() };
         let (w, _) = d.page_size(0);
         d.run_page(0, &mut b, &Matrix::scale(FAR * 2.0 / w.max(1.0), FAR * 2.0 / w.max(1.0)));

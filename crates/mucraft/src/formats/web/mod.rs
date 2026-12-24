@@ -24,6 +24,7 @@ pub mod value;
 use super::xml::Element;
 use super::{Flow, Heading, Info, Link, PagedDocument, Target};
 use crate::geom::{Matrix, Rect};
+use super::svg::Css;
 use crate::render::device::Device;
 use crate::util::net::Url;
 use css::{Media, Sheet};
@@ -238,7 +239,7 @@ fn rebase(css: &str, file: &str) -> String {
 }
 
 /// The sheets of a page: their text in order, and all in one.
-fn sheets(root: &Element, path: &str, load: Load, media: &Media, flow: &Flow) -> (Sheet, String) {
+fn sheets(root: &Element, path: &str, load: Load, media: &Media, flow: &Flow) -> (Sheet, Arc<Css>) {
     let mut sheet = Sheet::default();
     let mut all = String::new();
     fn walk(e: &Element, path: &str, load: Load, media: &Media, sheet: &mut Sheet, all: &mut String) {
@@ -277,7 +278,7 @@ fn sheets(root: &Element, path: &str, load: Load, media: &Media, flow: &Flow) ->
     }
     add(&mut sheet, &flow.css, path, load, media);
     all.push_str(&flow.css);
-    (sheet, all)
+    (sheet, Css::new(all))
 }
 
 /// The name of the pages that a document starts on: that of the first box in
@@ -451,9 +452,14 @@ fn pages_of(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fo
     })
 }
 
-/// What of a document decides how its first page looks: the style of its root
-/// and the name of the page.
-type Start = (Rc<Style>, Rc<str>);
+/// What of a document decides how its first page looks, the style of its root
+/// and the name of the page, and its style sheets, read to know them.
+struct Start {
+    style: Rc<Style>,
+    name: Rc<str>,
+    sheet: Sheet,
+    css: Arc<Css>,
+}
 
 /// The pages of one file. What is not known of its start is found first.
 fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fonts::Shared>, start: Option<Start>) -> Vec<Page> {
@@ -468,7 +474,14 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
     // Rules for some papers go by the usual one, whatever `@page` says.
     let sight = seen(((usual.w - usual.margin[1] - usual.margin[3]) / PT / zoom, (usual.h - usual.margin[0] - usual.margin[2]) / PT / zoom));
     let mut media = Media { width: sight.0, height: sight.1, print: o.print && !o.flow.screen, features: Rc::new(o.flow.features.clone()) };
-    let (mut sheet, text) = sheets(html, &base, load, &media, o.flow);
+    let (known, start) = match start {
+        Some(s) => (true, s),
+        None => {
+            let (sheet, css) = sheets(html, &base, load, &media, o.flow);
+            (sheet.pages.is_empty() || o.flow.no_page_rules, Start { style: Rc::new(Style::root()), name: "".into(), sheet, css })
+        }
+    };
+    let Start { style, name, mut sheet, css } = start;
     if o.flow.no_page_rules {
         sheet.pages.clear();
     }
@@ -480,8 +493,6 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
     }
     let rules = sheet.pages.clone();
     let metrics = |f: &Font| fonts.units(f);
-    let known = start.is_some() || rules.is_empty();
-    let (style, name) = start.unwrap_or_else(|| (Rc::new(Style::root()), "".into()));
     let mut leaves = Leaves::new(&rules, usual, o.flow.size.is_some() && !o.flow.prefer_css, o.flow.chromium, style.clone(), &metrics);
     // One page is as high as it needs to be.
     leaves.fits = o.flow.one_page.is_none();
@@ -500,7 +511,7 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
         wrapped
     };
     let dom = Dom::new(html);
-    let mut maker = Maker::new(&dom, &o.first_rules(), sheet, text, &fonts, load, &base, media.clone(), o.quirks);
+    let mut maker = Maker::new(&dom, &o.first_rules(), sheet, css, &fonts, load, &base, media.clone(), o.quirks);
     maker.plain = o.flow.plain;
     maker.drawings = o.drawings;
     maker.pick = css::selectors(&o.flow.pick).iter().find_map(|s| (0..dom.len()).find(|e| dom.matches(s, *e)));
@@ -516,7 +527,8 @@ fn lay_out(html: &Element, path: &str, load: Load, o: &Options, shared: &Arc<fon
         let name = first_name(&root, &"".into(), 0);
         let same = |a: &Style, b: &Style| a.text.font.size == b.text.font.size && a.text.rtl == b.text.rtl && a.text.vars.is_empty() && b.text.vars.is_empty() && a.own.margin == b.own.margin && a.text.color == b.text.color && a.own.reset == b.own.reset;
         if !name.is_empty() || !same(&style, &root.style) {
-            let start = (root.style.clone(), name);
+            let (sheet, css) = maker.into_sheet();
+            let start = Start { style: root.style.clone(), name, sheet, css };
             return lay_out(html, path, load, o, shared, Some(start));
         }
     }
@@ -665,14 +677,14 @@ pub struct Places {
 pub fn places(html: &Element, path: &str, load: Load, view: (f32, f32), quirks: u8, flow: &Flow, shared: &Arc<fonts::Shared>) -> Places {
     let base = base_of(html, path);
     let media = Media { width: view.0, height: view.1, print: !flow.screen, features: Rc::new(flow.features.clone()) };
-    let (sheet, text) = sheets(html, &base, load, &media, flow);
+    let (sheet, css) = sheets(html, &base, load, &media, flow);
     let read = |u: &str| data_uri(u).or_else(|| load(&resolve(&base, u)));
     let mut fonts = Fonts::new(shared.clone(), &base, read);
     for f in &sheet.faces {
         fonts.add(f);
     }
     let dom = Dom::new(html);
-    let mut maker = Maker::new(&dom, "", sheet, text, &fonts, load, &base, media, quirks);
+    let mut maker = Maker::new(&dom, "", sheet, css, &fonts, load, &base, media, quirks);
     maker.marks = Some(HashMap::new());
     let mut root = maker.make();
     boxes::arrange(&mut root);

@@ -18,12 +18,13 @@ use crate::render::draw::DrawDevice;
 use crate::render::image::Image;
 use crate::render::shading::{ShadeKind, Shading};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 pub struct SvgDocument {
     root: Element,
     ids: HashMap<String, Element>,
-    css: Vec<(Selector, Vec<(String, String)>)>,
+    /// The style sheets around the drawing, and its own.
+    css: [Arc<Css>; 2],
     width: f32,
     height: f32,
     view: Matrix,
@@ -35,6 +36,53 @@ pub struct SvgDocument {
 #[derive(Debug, Clone)]
 pub(crate) struct Selector {
     parts: Vec<(Option<String>, Option<String>, Option<String>)>, // (tag, class, id) alternatives
+}
+
+/// Style sheets for any number of drawings, read when the first of them asks.
+pub struct Css(LazyLock<Rules, Box<dyn FnOnce() -> Rules + Send>>);
+
+impl Css {
+    pub fn new(text: String) -> Arc<Css> {
+        Arc::new(Css(LazyLock::new(Box::new(move || Rules::new(&text)))))
+    }
+
+    /// The declarations of each rule for an element, in their order.
+    fn of(&self, e: &Element) -> impl DoubleEndedIterator<Item = &[(String, String)]> {
+        let r = &*self.0;
+        let mut found: Vec<u32> = Vec::new();
+        if !r.list.is_empty() {
+            let mut add = |kind: usize, name: &str| found.extend(r.by[kind].get(name).into_iter().flatten());
+            add(0, e.tag());
+            e.attr("class").into_iter().flat_map(|c| c.split_whitespace()).for_each(|c| add(1, c));
+            e.attr("id").into_iter().for_each(|i| add(2, i));
+            found.retain(|&n| css_matches(&r.list[n as usize].0, e));
+            found.sort_unstable();
+            found.dedup();
+        }
+        found.into_iter().map(|n| &r.list[n as usize].1[..])
+    }
+}
+
+struct Rules {
+    list: Vec<(Selector, Vec<(String, String)>)>,
+    /// The rules that name a tag, a class or an id: each selector is under
+    /// the rarest of what it has.
+    by: [HashMap<String, Vec<u32>>; 3],
+}
+
+impl Rules {
+    fn new(text: &str) -> Rules {
+        let list = parse_css(text);
+        let mut by: [HashMap<String, Vec<u32>>; 3] = Default::default();
+        for (n, (sel, _)) in list.iter().enumerate() {
+            for (tag, class, id) in &sel.parts {
+                if let Some((kind, name)) = [(2, id), (1, class), (0, tag)].into_iter().find_map(|(k, v)| Some((k, v.as_ref()?))) {
+                    by[kind].entry(name.clone()).or_default().push(n as u32);
+                }
+            }
+        }
+        Rules { list, by }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -667,12 +715,12 @@ impl SvgDocument {
     pub fn parse(data: &[u8]) -> Result<Box<dyn PagedDocument>> {
         let text = xml::decode_text(data);
         let root = xml::parse(&text).ok_or_else(|| Error::Syntax("bad SVG XML".into()))?;
-        Self::of(root, "", [0; 3], &|_| None)
+        Self::of(root, &Css::new(String::new()), [0; 3], &|_| None)
     }
 
     /// A drawing within another document, whose style sheets are for it,
     /// too, and whose files `load` reads.
-    pub fn of(root: Element, sheets: &str, color: [u8; 3], load: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Box<dyn PagedDocument>> {
+    pub fn of(root: Element, sheets: &Arc<Css>, color: [u8; 3], load: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Box<dyn PagedDocument>> {
         if root.tag() != "svg" {
             return Err(Error::Syntax("not an SVG document".into()));
         }
@@ -687,13 +735,14 @@ impl SvgDocument {
         }
         images(&root, &mut files, load);
         let mut ids = HashMap::new();
-        let mut css = parse_css(sheets);
-        fn index(e: &Element, ids: &mut HashMap<String, Element>, css: &mut Vec<(Selector, Vec<(String, String)>)>) {
+        let mut css = String::new();
+        fn index(e: &Element, ids: &mut HashMap<String, Element>, css: &mut String) {
             if let Some(id) = e.attr("id") {
                 ids.insert(id.to_string(), e.clone());
             }
             if e.tag() == "style" {
-                css.extend(parse_css(&e.text()));
+                css.push_str(&e.text());
+                css.push_str("}\n");
             }
             for c in e.elements() {
                 index(c, ids, css);
@@ -724,11 +773,8 @@ impl SvgDocument {
             }
         }
         // One SVG user unit (px) is drawn as one point, like other renderers' 72 dpi convention.
+        let css = [sheets.clone(), Css::new(css)];
         Ok(Box::new(SvgDocument { root, ids, css, width: w, height: h, view, color, files }))
-    }
-
-    fn matches(&self, sel: &Selector, e: &Element) -> bool {
-        css_matches(sel, e)
     }
 }
 
@@ -751,10 +797,8 @@ impl SvgDocument {
         let mut s = parent.clone();
         let mut opacity = 1.0;
         let mut decls: Vec<(String, String)> = e.attrs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        for (sel, d) in &self.css {
-            if self.matches(sel, e) {
-                decls.extend(d.iter().cloned());
-            }
+        for d in self.css.iter().flat_map(|c| c.of(e)) {
+            decls.extend(d.iter().cloned());
         }
         if let Some(st) = e.attr("style") {
             decls.extend(parse_decls(st));
@@ -1306,11 +1350,9 @@ impl SvgDocument {
                 return Some(v);
             }
         }
-        for (sel, d) in self.css.iter().rev() {
-            if self.matches(sel, e) {
-                if let Some((_, v)) = d.iter().rev().find(|(k, _)| k == name) {
-                    return Some(v.clone());
-                }
+        for d in self.css.iter().rev().flat_map(|c| c.of(e).rev()) {
+            if let Some((_, v)) = d.iter().rev().find(|(k, _)| k == name) {
+                return Some(v.clone());
             }
         }
         e.attr(name).map(|v| v.to_string())
@@ -1747,6 +1789,24 @@ mod tests {
     fn px(p: &crate::raster::pixmap::Pixmap, x: i32, y: i32) -> [u8; 3] {
         let i = ((y * p.w + x) * 4) as usize;
         [p.data[i], p.data[i + 1], p.data[i + 2]]
+    }
+
+    /// The rules of a page are for each drawing in it, the last one counts.
+    #[test]
+    fn sheets_of_a_page() {
+        let css = Css::new(".a { fill: red } @media print { } b, rect.a, #y { fill: lime } #x { fill: blue } rect { stroke: none } .a.b { fill: red }".into());
+        let draw = |inner: &str| {
+            let root = xml::parse(&format!("<svg width='10' height='10'>{inner}</svg>")).unwrap();
+            let d = SvgDocument::of(root, &css, [0; 3], &|_| None).unwrap();
+            let mut dd = DrawDevice::new(Pixmap::filled(IRect::new(0, 0, 10, 10), 4, true, 255), None);
+            d.run_page(0, &mut dd, &Matrix::IDENTITY);
+            px(&dd.finish(), 5, 5)
+        };
+        let rect = |a: &str| draw(&format!("<rect width='10' height='10' {a}/>"));
+        assert_eq!([rect(""), rect("class='a'"), rect("class='c a' id='x'"), rect("id='y'"), rect("class='a' style='fill: white'")], [[0; 3], [0, 255, 0], [0, 0, 255], [0, 255, 0], [255; 3]]);
+        assert_eq!(draw("<circle class='a' cx='5' cy='5' r='5'/>"), [255, 0, 0]);
+        // Its own come after them.
+        assert_eq!(draw("<style>rect { fill: blue }</style><style>.b { fill: red }</style><rect class='a' width='10' height='10'/>"), [0, 0, 255]);
     }
 
     #[test]
