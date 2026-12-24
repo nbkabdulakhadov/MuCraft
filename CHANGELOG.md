@@ -2,9 +2,9 @@
 
 What users of MuCraft notice, newest first. The layout is that of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.0] - 2026-12-24
 
-Nothing has been released yet: all of this will be version 0.1.0. Details of each part are in [docs/features.md](docs/features.md).
+The first release. Details of each part are in [docs/features.md](docs/features.md).
 
 ### Added
 
@@ -72,4 +72,4 @@ Nothing has been released yet: all of this will be version 0.1.0. Details of eac
 - PDF/A, PDF/UA and tagged output, OCR, PDF to Word, Excel or PowerPoint.
 - TLS 1.2 and older.
 
-[Unreleased]: https://github.com/portable-document-format/MuCraft/commits/main
+[0.1.0]: https://github.com/portable-document-format/MuCraft/releases/tag/v0.1.0
