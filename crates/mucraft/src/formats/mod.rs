@@ -8,7 +8,7 @@ mod entities;
 pub mod html;
 mod htmltree;
 pub mod image_doc;
-pub(crate) mod markdown;
+pub mod markdown;
 pub mod office;
 mod palm;
 pub mod ps;

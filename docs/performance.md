@@ -125,7 +125,7 @@ The text that comes out is closer to the reference of those benchmarks than MuPD
 
 ## Speed against Gotenberg
 
-`tools/loadtest.py` sends the same requests to `mucraft serve` and to Gotenberg 8.37.0, which prints web pages with Chromium and office documents with LibreOffice. Each server had the same four cores (the efficient ones of the processor above) and its default settings; the client ran on those cores too. The files are those that the Python, Go and C# clients of Gotenberg test with, and web pages made for the test. Every answer was checked to be a PDF file, and the first of each kind had as many pages from both.
+`tools/loadtest.py` of [mucraft-server](https://github.com/portable-document-format/mucraft-server) sends the same requests to it and to Gotenberg 8.37.0, which prints web pages with Chromium and office documents with LibreOffice. Each server had the same four cores (the efficient ones of the processor above) and its default settings; the client ran on those cores too. The files are those that the Python, Go and C# clients of Gotenberg test with, and web pages made for the test. Every answer was checked to be a PDF file, and the first of each kind had as many pages from both.
 
 *Image* is the program that the container image holds (built with musl; it was run outside of the container), *program* the ordinary Linux build. The first columns are the middle time of a request in milliseconds with one client, the others the requests answered in a second with 32 clients:
 

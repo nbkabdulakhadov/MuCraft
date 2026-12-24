@@ -42,7 +42,7 @@ Nothing has been released yet: all of this will be version 0.1.0. Details of eac
 
 **Server**
 
-- `mucraft serve`: the routes and fields of Gotenberg 9 for web pages, office documents and operations on PDF files, with a warning for unknown form fields (`--api-strict-fields`: refused), webhooks, `downloadFrom`, results in S3 buckets, Basic and OpenID Connect sign-in, health and version routes.
+- [mucraft-server](https://github.com/portable-document-format/mucraft-server), in a repository of its own: the routes and fields of Gotenberg 9 for web pages, office documents and operations on PDF files, with a warning for unknown form fields (`--api-strict-fields`: refused), webhooks, `downloadFrom`, results in S3 buckets, Basic and OpenID Connect sign-in, health and version routes.
 - Web pages by URL: a TLS 1.3 client, cookies, headers, rules for what may be loaded, conditions to wait for.
 
 **Scripts and tools**
@@ -65,7 +65,7 @@ Nothing has been released yet: all of this will be version 0.1.0. Details of eac
 **Packages**
 
 - `tools/release.sh` and a workflow started by hand make archives with the program and the library for Linux (glibc 2.28 and later, and musl), Windows and macOS.
-- A Docker image with the server: one static file, fonts and certificates, `FROM scratch`.
+- A Docker image of the server for x64 and arm64: one static file, fonts and certificates, `FROM scratch`.
 
 ### Not included
 

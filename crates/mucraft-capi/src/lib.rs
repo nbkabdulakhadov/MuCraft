@@ -3,8 +3,6 @@
 //! Nothing is decided here. Pointers become references, strings are checked,
 //! errors become numbers with a text, and panics stay inside.
 
-#[path = "../../mucraft-cli/src/alloc.rs"]
-mod alloc;
 
 use engine::ops::{self, File, Stage};
 use engine::output::{raster, svg, write_pdf_watched};
@@ -21,7 +19,7 @@ use std::sync::{mpsc, Arc, Once};
 use std::time::Duration;
 
 #[global_allocator]
-static ALLOC: alloc::Alloc = alloc::Alloc;
+static ALLOC: mucraft_alloc::Alloc = mucraft_alloc::Alloc;
 
 const ABI_VERSION: u32 = 0x0001_0001;
 

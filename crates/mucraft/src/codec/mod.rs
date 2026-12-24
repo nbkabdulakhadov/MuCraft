@@ -172,7 +172,7 @@ pub(crate) fn par_bands<T: Send, F: Fn(usize, &mut [T]) + Sync>(data: &mut [T], 
 
 /// `f` over every item on all cores (items are taken in order, one at a
 /// time, by whichever thread is free); the results in item order.
-pub(crate) fn par_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], f: F) -> Vec<R> {
+pub fn par_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], f: F) -> Vec<R> {
     let threads = threads().min(items.len());
     if threads <= 1 {
         return items.iter().map(f).collect();

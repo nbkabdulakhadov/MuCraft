@@ -119,7 +119,7 @@ Tayyor: `qpdf --check` barcha natijalardan o'tadi, shifrlangan fayl qpdf va pdf.
 
 ### 3. HTTP server va pipe
 
-- ☑ `mucraft serve`: HTTP/1.1, multipart, navbat va concurrency chegarasi, timeout, graceful shutdown
+- ☑ Server ([mucraft-server](https://github.com/portable-document-format/mucraft-server), alohida repo): HTTP/1.1, multipart, navbat va concurrency chegarasi, timeout, graceful shutdown
 - ☑ Tizim route'lari: `/`, `/health`, `/version`, `/debug`, `/metrics`, `/openapi.yaml`
 - ☑ Pipe runner: 28 stage, tartib qoidalari, `dropSignatures`, bitta PDF yoki ZIP javob
 - ☑ `/forms/pdf/{op}`, `info`, `metadata`, `bookmarks`, `attachments`, `form`
@@ -190,7 +190,7 @@ Qaror (2026-12-16): hozircha faqat C# va Python. Tashqi crate ishlatilmaydi — 
 - ☐ Har parser uchun 10 mln fuzz iteratsiyasi (OSS-Fuzz arizasi rejadan chiqdi, 2026-12-23)
 - ☑ Tezlik jadvali MuPDF'ning oxirgi versiyasi bilan: render, matn, merge, optimize — bitta oqimda ham hech birida sekin emas (`docs/performance.md`)
 - ☑ Office sahifa soni MS Office reference'lari bilan (shu natija bilan qabul qilindi, 2026-12-23. Word'ning faylga o'zi yozgan soni bilan: 271 hujjatdan 186 tasi aynan, 230 tasi 1 sahifa yoki 5 % ichida; PowerPoint: 162 tadan 160 tasi aynan, qolgan 2 tasida yashirin slayd chiqmaydi; Excel faylga sahifa sonini yozmaydi: 3 ta fayl Excel'ning o'zida ko'rildi, uchalasi aynan)
-- ☑ Gotenberg SDK test to'plamlari to'liq (`tools/sdktest.py`)
+- ☑ Gotenberg SDK test to'plamlari to'liq (server reposidagi `tools/sdktest.py`)
 
 SDK testlari: gotenberg-client (Python) 1867 testdan 1853 tasi, GotenbergSharpApiClient (C#) 1098 tadan 1093 tasi o'zgarishsiz o'tadi. Qolgan 19 tasidan 17 tasi rejadan chiqarilgan PDF/A va PDF/UA'ni so'raydi, 2 tasi fayldagi rasmning muallifini hujjatniki deb kutadi. chromiumly va gotenberg-php testlari serverga murojaat qilmaydi; gotenberg-go-client Gotenberg 8 uchun, shuning uchun hisobga kirmaydi.
 

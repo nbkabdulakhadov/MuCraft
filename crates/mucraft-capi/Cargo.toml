@@ -14,3 +14,4 @@ doctest = false
 
 [dependencies]
 engine = { package = "mucraft", path = "../mucraft" }
+mucraft-alloc = { path = "../mucraft-alloc" }

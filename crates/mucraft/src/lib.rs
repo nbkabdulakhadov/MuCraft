@@ -27,7 +27,6 @@ pub mod pdf;
 pub mod raster;
 pub mod render;
 pub mod script;
-pub mod serve;
 pub mod text;
 pub mod util;
 

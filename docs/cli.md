@@ -55,7 +55,6 @@ mucraft render --dpi 150 --format jpeg --quality 85 -o pages.zip in.pdf
 mucraft compose --columns 1 --paper-size A4 --margin 20 -o out.pdf a.jpg b.png   # images as pages; --orientation portrait, --rows 2 for several on a page
 mucraft set-form --fields '{"name":"Ali","agree":true}' in.pdf out.pdf
 mucraft extract-text --pages 1-3 -o out.txt in.pdf   # as it is read; --artifacts with stamps, --invisible with hidden text
-mucraft serve --api-port 3000               # an HTTP server, see server.md
 mucraft pipe -s '[{"op":"merge"},{"op":"select","pages":"1-3"}]' -o out.pdf a.pdf b.pdf   # several operations in turn
 mucraft clean -E secret in.pdf out.pdf         # encrypted with a password (AES-256); also with -s, -O, -z
 mucraft sign -c id.p12 -P pass -g 1:100,100,250,150 --image hand.png in.pdf out.pdf   # a signature that looks like an image

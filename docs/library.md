@@ -106,11 +106,11 @@ crates/mucraft/src/
     ps/       the PostScript interpreter
     palm/     Kindle and Palm books
   ops/      operations on PDF files, by the names that the command line, the server and `pipe` share
-  serve/    the HTTP server with the routes of Gotenberg
   ecma/     the JavaScript engine for web pages
   js/       the JavaScript interpreter for PDF forms and `mucraft run`
   util/     code pages, JSON, files, the HTTP client
 crates/mucraft-cli/   the `mucraft` tool
+crates/mucraft-alloc/ the allocator of the programs and of the library for C
 crates/mucraft-capi/  the library for C: `include/mucraft.h` and its functions
 bindings/c/  a test of that library
 tools/    mkpdf.py (feature test PDFs), corpus.py (gets the test files), pixeldiff.py (pages against MuPDF and PDFium), fuzz.py, bench.py (speed against mutool), smoke.sh (the library for C), release.sh (what is released)

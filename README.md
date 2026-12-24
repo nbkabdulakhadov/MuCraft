@@ -12,7 +12,7 @@ It is a clean-room alternative to MuPDF: written from the public specifications,
 - **Draws** pages as images (PNG, JPEG, WebP, SVG) and **extracts** their text, also as Markdown, HTML or JSON
 - **Converts** any of these to PDF, with the text still searchable
 - **Edits** PDF: merge, split, reorder, rotate, crop, stamp, annotate, redact, fill forms, encrypt and decrypt, make smaller, change metadata, bookmarks and attached files, one by one or several in turn
-- **Serves** all this over HTTP with the routes of Gotenberg: `mucraft serve`, see [docs/server.md](docs/server.md)
+- **Serves** all this over HTTP with the routes of Gotenberg: [mucraft-server](https://github.com/portable-document-format/mucraft-server)
 - **Signs** PDF and verifies signatures, with time stamps and revocation checks
 
 Everything in detail: [docs/features.md](docs/features.md)
@@ -45,9 +45,7 @@ using var doc = MuCraft.Document.Open("letter.docx");   // .NET 8 to 11
 doc.Save("letter.pdf");
 ```
 
-The packages for Python and .NET have repositories of their own: [mucraft-python](https://github.com/portable-document-format/mucraft-python) and [mucraft-csharp](https://github.com/portable-document-format/mucraft-csharp).
-
-The server as a container: `docker build -t mucraft . && docker run --rm -p 3000:3000 mucraft`
+The HTTP server and the packages for Python and .NET have repositories of their own: [mucraft-server](https://github.com/portable-document-format/mucraft-server), [mucraft-python](https://github.com/portable-document-format/mucraft-python) and [mucraft-csharp](https://github.com/portable-document-format/mucraft-csharp).
 
 More about the library, also for C, and the source tree: [docs/library.md](docs/library.md)
 
