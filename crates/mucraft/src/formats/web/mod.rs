@@ -1241,6 +1241,10 @@ mod tests {
             let d = page("@page { size: 100px 50px }", &format!("<p style='{css}'>a</p><p>b</p>"));
             assert!((1..=210_000).contains(&d.pages.len()), "{css}: {}", d.pages.len());
         }
+        for h in ["1e9", "1e12", "3e38"] {
+            let d = page("@page { size: 100px 50px } i { display: inline-block; width: 1px }", &format!("<p>a<br><i style='height: {h}px'></i><br>b<br>c<br><i style='height: {h}px'></i><br>d</p>"));
+            assert!((1..=210_000).contains(&d.pages.len()), "{h}: {}", d.pages.len());
+        }
     }
 
     #[test]

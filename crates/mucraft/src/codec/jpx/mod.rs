@@ -1302,7 +1302,9 @@ pub fn decode(data: &[u8], opts: &JpxOptions) -> Result<JpxImage, JpxError> {
         let mut pos = 0usize;
         let ppt = &tile_ppt[t];
         let mut ppt_pos = 0usize;
-        let order = packet_order(&tcs, &hh, params.order, params.layers, tx0, ty0);
+        // Each packet has a byte or more where the headers are.
+        let most = if !h.ppm.is_empty() { h.ppm.len() } else if !ppt.is_empty() { ppt.len() } else { data.len() };
+        let order = packet_order(&tcs, &hh, params.order, params.layers, most);
         for (l, r, ci, pi) in order {
             let cbstyle = params.cod[ci].cbstyle;
             let packed: Option<(&[u8], &mut usize)> = if !h.ppm.is_empty() {
@@ -1528,8 +1530,9 @@ pub fn decode(data: &[u8], opts: &JpxOptions) -> Result<JpxImage, JpxError> {
     Ok(JpxImage { width: ow as u32, height: oh as u32, components: ncol as u16, colorspace: cs, data, alpha })
 }
 
-/// Builds the packet sequence (layer, resolution, component, precinct).
-fn packet_order(tcs: &[TileComp], h: &Header, order: u8, layers: u32, _tx0: u32, _ty0: u32) -> Vec<(u32, usize, usize, usize)> {
+/// Builds the packet sequence (layer, resolution, component, precinct), of
+/// `most` packets or fewer.
+fn packet_order(tcs: &[TileComp], h: &Header, order: u8, layers: u32, most: usize) -> Vec<(u32, usize, usize, usize)> {
     let nc = tcs.len();
     let maxr = tcs.iter().map(|t| t.res.len()).max().unwrap_or(0);
     let layers = layers.min(1024);
@@ -1541,6 +1544,9 @@ fn packet_order(tcs: &[TileComp], h: &Header, order: u8, layers: u32, _tx0: u32,
                     for c in 0..nc {
                         if r < tcs[c].res.len() {
                             for p in 0..tcs[c].res[r].precincts.len() {
+                                if v.len() == most {
+                                    return v;
+                                }
                                 v.push((l, r, c, p));
                             }
                         }
@@ -1554,6 +1560,9 @@ fn packet_order(tcs: &[TileComp], h: &Header, order: u8, layers: u32, _tx0: u32,
                     for c in 0..nc {
                         if r < tcs[c].res.len() {
                             for p in 0..tcs[c].res[r].precincts.len() {
+                                if v.len() == most {
+                                    return v;
+                                }
                                 v.push((l, r, c, p));
                             }
                         }
@@ -1587,6 +1596,9 @@ fn packet_order(tcs: &[TileComp], h: &Header, order: u8, layers: u32, _tx0: u32,
             }
             for (_, _, r, c, p) in items {
                 for l in 0..layers {
+                    if v.len() == most {
+                        return v;
+                    }
                     v.push((l, r, c, p));
                 }
             }

@@ -17,13 +17,19 @@ const MAX_PIXELS: usize = 1 << 28;
 
 fn image(w: usize, h: usize, channels: usize, data: Vec<u8>) -> Option<RasterImage> {
     let mut data = data;
-    check(w, h)?;
+    fits(w, h).then_some(())?;
     data.resize(w * h * channels, 0);
     Some(RasterImage { width: w as u32, height: h as u32, channels: channels as u8, data, dpi: None })
 }
 
-fn check(w: usize, h: usize) -> Option<()> {
-    (w > 0 && h > 0 && w <= 1 << 20 && h <= 1 << 20 && w * h <= MAX_PIXELS).then_some(())
+fn fits(w: usize, h: usize) -> bool {
+    w > 0 && h > 0 && w <= 1 << 20 && h <= 1 << 20 && w * h <= MAX_PIXELS
+}
+
+/// Whether the size in a header can be that of the picture in the file: a
+/// large one has a byte for each 1024 pixels at least, however packed.
+fn check(d: &[u8], w: usize, h: usize) -> Option<()> {
+    (fits(w, h) && w * h <= (1 << 24) + d.len() * 1024).then_some(())
 }
 
 fn le16(d: &[u8], p: usize) -> Option<usize> {
@@ -87,7 +93,7 @@ fn pnm(d: &[u8]) -> Option<RasterImage> {
         return pam(d);
     }
     let (w, h): (usize, usize) = (number(d, &mut p)?, number(d, &mut p)?);
-    check(w, h)?;
+    check(d, w, h)?;
     if matches!(kind, b'F' | b'f') {
         let n = if kind == b'F' { 3 } else { 1 };
         let scale: f32 = number(d, &mut p)?;
@@ -149,7 +155,7 @@ fn pam(d: &[u8]) -> Option<RasterImage> {
             }
         }
     }
-    check(w, h)?;
+    check(d, w, h)?;
     if !(1..=16).contains(&n) || !(1..=65535).contains(&max) {
         return None;
     }
@@ -167,7 +173,7 @@ fn pcx(d: &[u8]) -> Option<RasterImage> {
     let (bits, planes) = (d[3] as usize, d[65] as usize);
     let (x0, y0, x1, y1) = (le16(d, 4)?, le16(d, 6)?, le16(d, 8)?, le16(d, 10)?);
     let (w, h) = ((x1 + 1).checked_sub(x0)?, (y1 + 1).checked_sub(y0)?);
-    check(w, h)?;
+    check(d, w, h)?;
     let stride = le16(d, 66)?.max((w * bits).div_ceil(8));
     if !(1..=4).contains(&planes) || stride > 1 << 20 {
         return None;
@@ -234,7 +240,7 @@ fn tga(d: &[u8]) -> Option<RasterImage> {
     let (id, mapped, kind) = (h[0] as usize, h[1], h[2]);
     let (first, count, entry) = (le16(d, 3)?, le16(d, 5)?, h[7] as usize);
     let (w, ht, depth, flags) = (le16(d, 12)?, le16(d, 14)?, h[16] as usize, h[17]);
-    check(w, ht)?;
+    check(d, w, ht)?;
     if !matches!(kind, 1 | 2 | 3 | 9 | 10 | 11) || mapped > 1 || !matches!(depth, 8 | 15 | 16 | 24 | 32) {
         return None;
     }
@@ -312,7 +318,7 @@ fn tga(d: &[u8]) -> Option<RasterImage> {
 
 fn sun(d: &[u8]) -> Option<RasterImage> {
     let (w, h, depth, kind, map_len) = (be32(d, 4)?, be32(d, 8)?, be32(d, 12)?, be32(d, 20)?, be32(d, 28)?);
-    check(w, h)?;
+    check(d, w, h)?;
     if !matches!(depth, 1 | 8 | 24 | 32) {
         return None;
     }
@@ -375,7 +381,7 @@ fn xbm(d: &[u8]) -> Option<RasterImage> {
         (w.next() == Some("#define") && w.next()?.ends_with(name)).then(|| w.next()?.parse::<usize>().ok()).flatten()
     });
     let (w, h) = (size("_width")?, size("_height")?);
-    check(w, h)?;
+    check(d, w, h)?;
     let (head, body) = text.split_once('{')?;
     // X10 bitmaps have 16 bits to a number.
     let wide = head.rsplit("#define").next().is_some_and(|l| l.contains("short"));
@@ -412,7 +418,7 @@ fn xpm(d: &[u8]) -> Option<RasterImage> {
     };
     let head: Vec<usize> = lines.first()?.split_whitespace().filter_map(|v| v.parse().ok()).collect();
     let &[w, h, colors, n, ..] = &head[..] else { return None };
-    check(w, h)?;
+    check(d, w, h)?;
     if n == 0 || n > 8 || colors > 1 << 20 {
         return None;
     }
@@ -476,7 +482,7 @@ fn x_color(v: &str) -> [u8; 4] {
 fn psd(d: &[u8]) -> Option<RasterImage> {
     let big = be16(d, 4)? == 2;
     let (n, h, w, depth, mode) = (be16(d, 12)?, be32(d, 14)?, be32(d, 18)?, be16(d, 22)?, be16(d, 24)?);
-    check(w, h)?;
+    check(d, w, h)?;
     if n == 0 || n > 56 || !matches!(depth, 1 | 8 | 16 | 32) {
         return None;
     }
@@ -688,5 +694,8 @@ mod tests {
         let mut t = vec![0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 24, 0];
         t.extend([0x00, 1, 2, 3, 0x80, 4, 5, 6]);
         assert_eq!(get(&t, "tga"), (1, 2, 3, vec![6, 5, 4, 3, 2, 1]));
+        // Nobody has a picture of 256 million pixels in these few bytes.
+        t[12..16].copy_from_slice(&[0, 64, 0, 64]);
+        assert!(decode(&t, "tga").is_none());
     }
 }

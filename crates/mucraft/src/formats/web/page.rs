@@ -728,7 +728,8 @@ fn shifts(f: &Frag, y: f32, p: &Pages, last: (f32, f32), tail: f32) -> Vec<f32> 
     }
     let (orphans, widows) = (f.style.text.orphans as usize, f.style.text.widows as usize);
     let mut v = vec![0f32; n];
-    let (mut shift, mut start, mut i) = (0.0, 0, 0);
+    // After the first page end, the lines from `start` on begin a page.
+    let (mut shift, mut start, mut i, mut moved) = (0.0, 0, 0, false);
     while i < n {
         let at = y + lines[i].y + shift;
         let high = lines[i].frag.h + if i + 1 == n { rest(f, lines[i], last, tail, p.room(at)) } else { 0.0 };
@@ -742,11 +743,11 @@ fn shifts(f: &Frag, y: f32, p: &Pages, last: (f32, f32), tail: f32) -> Vec<f32> 
                 // Too few before it: all of them go, unless the page
                 // starts with them.
                 let first = y + lines[start].y + v[start];
-                b = if p.at_start(first) { i.max(start + 1) } else { start };
+                b = if moved || p.at_start(first) { i.max(start + 1) } else { start };
             }
             let at = y + lines[b].y + if b == i { shift } else { v[b] };
-            shift = if b == i { shift } else { v[b] } + p.next(at) - at;
-            (start, i) = (b, b);
+            shift = if b == i { shift } else { v[b] } + (p.next(at) - at).max(0.0);
+            (start, i, moved) = (b, b, true);
             v[i] = shift;
             i += 1;
             continue;
