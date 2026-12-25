@@ -1729,7 +1729,7 @@ impl SvgDocument {
         };
         let geom = super::svg_filter::FilterGeom { to_px: m.concat(&to_off), bbox: bb, region, primitive_bbox_units: self.filter_attr(fe, "primitiveUnits") == Some("objectBoundingBox") };
         let out = super::svg_filter::apply(fe, prims, src, background, &geom);
-        let img = Image { w: pw as u32, h: ph as u32, n: 4, gray: false, data: Arc::new(out.to_rgba8()), interpolate: true, file: None };
+        let img = Image { w: pw as u32, h: ph as u32, n: 4, gray: false, data: Arc::new(out.to_rgba8()), interpolate: true, file: None, extra: None };
         let im = Matrix::new(dw, 0.0, 0.0, -dh, ir.x0 as f32, ir.y0 as f32 + dh).concat(&px.invert().unwrap_or_default());
         ctx.dev.fill_image(&img, &im, 1.0, BlendMode::Normal);
     }

@@ -126,13 +126,13 @@ impl Shading {
     }
 
     /// Colour for 2-D function shading input.
-    pub fn eval_xy(&self, x: f32, y: f32) -> [u8; 3] {
+    pub fn eval_xy(&self, x: f32, y: f32) -> [f32; 3] {
         let mut out = [0f32; 32];
         if let Some(f) = &self.func {
             let n = f.outputs().clamp(1, 32);
             f.eval(&[x, y], &mut out[..n]);
         }
-        self.cs.to_rgb8(&out[..self.ncomp.min(32)])
+        self.cs.to_rgb(&out[..self.ncomp.min(32)]).map(|v| v.clamp(0.0, 1.0))
     }
 
     /// Colour of a mesh vertex value.

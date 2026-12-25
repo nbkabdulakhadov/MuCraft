@@ -29,6 +29,8 @@ pub struct GlyphKey {
 #[derive(Default)]
 pub struct DocCaches {
     pub fonts: Mutex<HashMap<ObjRef, Option<Arc<PdfFont>>>>,
+    /// Fonts that are no objects of their own, by what is written of them.
+    pub written_fonts: Mutex<HashMap<Vec<u8>, Option<Arc<PdfFont>>>>,
     pub images: Mutex<HashMap<(ObjRef, u32), Option<Arc<Image>>>>,
     pub image_bytes: Mutex<usize>,
     /// What could not be read, for whoever asks.

@@ -238,7 +238,7 @@ pub fn decode_page(d: &[u8], ifd: usize) -> Option<TiffImage> {
                         j.extend_from_slice(src);
                     }
                     let ct = if photo == 2 { Some(false) } else { None };
-                    jpeg::decode(&j, &jpeg::DecodeOptions { color_transform: ct, scale_denom: 1 }).ok()?.data
+                    jpeg::decode(&j, &jpeg::DecodeOptions { color_transform: ct, scale_denom: 1, height: None }).ok()?.data
                 }
                 _ => return None,
             };

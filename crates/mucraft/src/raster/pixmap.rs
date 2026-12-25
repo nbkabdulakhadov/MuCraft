@@ -73,6 +73,12 @@ pub fn mul255(x: u32, a: u32) -> u32 {
     (t + (t >> 8)) >> 8
 }
 
+/// Whether some byte is not zero.
+fn any(row: &[u8]) -> bool {
+    let (whole, rest) = row.as_chunks::<32>();
+    whole.iter().any(|c| c.as_chunks::<8>().0.iter().fold(0, |v, b| v | u64::from_ne_bytes(*b)) != 0) || rest.iter().any(|&b| b != 0)
+}
+
 impl Pixmap {
     pub fn new(rect: IRect, n: usize, alpha: bool) -> Pixmap {
         let w = rect.width();
@@ -122,6 +128,22 @@ impl Pixmap {
         let off = (y - self.y) as usize * s + (x - self.x) as usize * self.n;
         let end = (y - self.y + 1) as usize * s;
         &mut self.data[off..end]
+    }
+
+    /// The smallest box, from the corner of the pixmap, of the pixels that
+    /// are not clear; those have four bytes.
+    pub fn painted(&self) -> IRect {
+        let (w, mut to) = (self.w.max(1) as usize, IRect::EMPTY);
+        for (y, row) in self.data.chunks_exact(w * 4).enumerate() {
+            if !any(row) {
+                continue;
+            }
+            let on = |p: &[u8]| p[3] != 0;
+            let (Some(x0), Some(x1)) = (row.chunks_exact(4).position(on), row.chunks_exact(4).rposition(on)) else { continue };
+            let line = IRect::new(x0 as i32, y as i32, x1 as i32 + 1, y as i32 + 1);
+            to = if to.is_empty() { line } else { to.union(&line) };
+        }
+        to
     }
 
     #[inline]
@@ -395,6 +417,138 @@ mod wide {
     }
 }
 
+/// Paints premultiplied RGBA over pixels of `n` (3 or 4) bytes, eight at a
+/// time while there is room to read whole vectors; how many.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn over_avx2(row: &mut [u8], n: usize, src: &[u8], mask: Option<&[u8]>, alpha: u8) -> usize {
+    use std::arch::x86_64::*;
+    let mut count = (src.len() / 4).min(row.len().saturating_sub(if n == 3 { 4 } else { 0 }) / n);
+    if let Some(m) = mask {
+        count = count.min(m.len());
+    }
+    count &= !7;
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let (half, ones) = (_mm256_set1_epi16(128), _mm256_set1_epi8(-1));
+        let four = _mm256_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7);
+        let alphas = _mm256_broadcastsi128_si256(_mm_setr_epi8(3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15));
+        let spread = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1));
+        let pack = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1));
+        // x · a / 255, rounded, as mul255() does, of bytes.
+        let mul = |x: __m256i, a: __m256i| {
+            let one = |x, a| {
+                let t = _mm256_add_epi16(_mm256_mullo_epi16(x, a), half);
+                _mm256_srli_epi16::<8>(_mm256_add_epi16(t, _mm256_srli_epi16::<8>(t)))
+            };
+            _mm256_packus_epi16(
+                one(_mm256_unpacklo_epi8(x, zero), _mm256_unpacklo_epi8(a, zero)),
+                one(_mm256_unpackhi_epi8(x, zero), _mm256_unpackhi_epi8(a, zero)),
+            )
+        };
+        let all = _mm256_set1_epi8(alpha as i8);
+        for i in (0..count).step_by(8) {
+            let mut s = _mm256_loadu_si256(src.as_ptr().add(i * 4) as *const __m256i);
+            if let Some(m) = mask {
+                let m = _mm_loadl_epi64(m.as_ptr().add(i) as *const __m128i);
+                match _mm_cvtsi128_si64(m) {
+                    0 => continue,
+                    -1 if alpha == 255 => {}
+                    _ => s = mul(s, mul(all, _mm256_shuffle_epi8(_mm256_broadcastq_epi64(m), four))),
+                }
+            } else if alpha < 255 {
+                s = mul(s, all);
+            }
+            let a = _mm256_shuffle_epi8(s, alphas);
+            if _mm256_testz_si256(a, a) == 1 {
+                continue;
+            }
+            let p = row.as_mut_ptr().add(i * n);
+            let opaque = _mm256_testc_si256(a, ones) == 1;
+            if n == 4 {
+                if !opaque {
+                    let d = _mm256_loadu_si256(p as *const __m256i);
+                    s = _mm256_adds_epu8(s, mul(d, _mm256_xor_si256(a, ones)));
+                }
+                _mm256_storeu_si256(p as *mut __m256i, s);
+                continue;
+            }
+            if !opaque {
+                let d = _mm256_shuffle_epi8(_mm256_loadu2_m128i(p.add(12) as *const __m128i, p as *const __m128i), spread);
+                s = _mm256_adds_epu8(s, mul(d, _mm256_xor_si256(a, ones)));
+            }
+            let v = _mm256_shuffle_epi8(s, pack);
+            // The four bytes too many are written over by the other half.
+            _mm_storeu_si128(p as *mut __m128i, _mm256_castsi256_si128(v));
+            let v = _mm256_extracti128_si256::<1>(v);
+            _mm_storel_epi64(p.add(12) as *mut __m128i, v);
+            (p.add(20) as *mut i32).write_unaligned(_mm_extract_epi32::<2>(v));
+        }
+    }
+    count
+}
+
+/// Gray levels as colours of `n` bytes, three or (with a fourth of 255)
+/// four.
+pub fn gray_as_rgb(gray: &[u8], out: &mut [u8], n: usize) {
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("ssse3") {
+        #[target_feature(enable = "ssse3")]
+        unsafe fn wide(gray: &[u8], out: &mut [u8], n: usize) -> usize {
+            use std::arch::x86_64::*;
+            // Four pixels at a time, for which sixteen bytes are written.
+            let count = gray.len().min(out.len().saturating_sub(16 - 4 * n) / n) & !3;
+            unsafe {
+                let (each, full) = if n == 3 {
+                    (_mm_setr_epi8(0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, -1, -1, -1, -1), _mm_setzero_si128())
+                } else {
+                    (_mm_setr_epi8(0, 0, 0, -1, 1, 1, 1, -1, 2, 2, 2, -1, 3, 3, 3, -1), _mm_set1_epi32(0xFF << 24))
+                };
+                for i in (0..count).step_by(4) {
+                    let v = _mm_cvtsi32_si128((gray.as_ptr().add(i) as *const i32).read_unaligned());
+                    _mm_storeu_si128(out.as_mut_ptr().add(i * n) as *mut __m128i, _mm_or_si128(_mm_shuffle_epi8(v, each), full));
+                }
+            }
+            count
+        }
+        if n == 3 || n == 4 {
+            // SAFETY: the processor has SSSE3.
+            done = unsafe { wide(gray, out, n) };
+        }
+    }
+    for (o, &v) in out.chunks_exact_mut(n).zip(gray).skip(done) {
+        o.copy_from_slice(&[v, v, v, 255][..n]);
+    }
+}
+
+/// Opaque pixels of three bytes as pixels of four.
+pub fn with_opaque(rgb: &[u8], out: &mut [u8]) {
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("ssse3") {
+        #[target_feature(enable = "ssse3")]
+        unsafe fn wide(rgb: &[u8], out: &mut [u8]) -> usize {
+            use std::arch::x86_64::*;
+            let count = (rgb.len().saturating_sub(4) / 3).min(out.len() / 4) & !3;
+            unsafe {
+                let spread = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
+                let full = _mm_set1_epi32(0xFF << 24);
+                for i in (0..count).step_by(4) {
+                    let v = _mm_loadu_si128(rgb.as_ptr().add(i * 3) as *const __m128i);
+                    _mm_storeu_si128(out.as_mut_ptr().add(i * 4) as *mut __m128i, _mm_or_si128(_mm_shuffle_epi8(v, spread), full));
+                }
+            }
+            count
+        }
+        // SAFETY: the processor has SSSE3.
+        done = unsafe { wide(rgb, out) };
+    }
+    for (o, p) in out.chunks_exact_mut(4).zip(rgb.chunks_exact(3)).skip(done) {
+        o.copy_from_slice(&[p[0], p[1], p[2], 255]);
+    }
+}
+
 /// Paints premultiplied RGBA source pixels (`src`, 4 bytes per pixel)
 /// with optional coverage and mask rows and a constant alpha.
 pub fn paint_rgba_span(
@@ -412,7 +566,13 @@ pub fn paint_rgba_span(
     let row = dst.row_mut(y, x);
     let len = (src.len() / 4).min(row.len() / n);
     let ca = alpha as u32;
-    for i in 0..len {
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if blend == BlendMode::Normal && cov.is_none() && (n == 3 || n == 4) && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2.
+        done = unsafe { over_avx2(row, n, &src[..len * 4], mask, alpha) };
+    }
+    for i in done..len {
         let s = &src[i * 4..i * 4 + 4];
         let mut k = ca;
         if let Some(c) = cov {
@@ -637,6 +797,27 @@ pub fn composite(dst: &mut Pixmap, src: &Pixmap, alpha: u8, mask: Option<&Pixmap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gray_becomes_colours() {
+        for len in [0, 1, 4, 5, 6, 7, 8, 9, 31, 64] {
+            let gray: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+            for n in [3, 4] {
+                let mut out = vec![9u8; len * n];
+                gray_as_rgb(&gray, &mut out, n);
+                assert!(out.chunks_exact(n).zip(&gray).all(|(o, &v)| o == &[v, v, v, 255][..n]), "{len} {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_painted_box() {
+        let mut p = Pixmap::new(IRect::new(-5, 3, 60, 40), 4, true);
+        assert!(p.painted().is_empty());
+        p.row_mut(10, 7)[3] = 1;
+        p.row_mut(30, -2)[..4].copy_from_slice(&[9; 4]);
+        assert_eq!(p.painted(), IRect::new(3, 7, 13, 28));
+    }
 
     #[test]
     fn mul255_exact_edges() {

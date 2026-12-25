@@ -493,7 +493,7 @@ mod tests {
         r.reset(IRect::new(-50, -50, 150, 150));
         stroke_path(path, st, &Matrix::IDENTITY, 0.1, &mut |poly| r.add_polygon(poly));
         let mut t = 0f32;
-        r.render(FillRule::NonZero, &mut |_, _, c| t += c.iter().map(|&v| v as f32 / 255.0).sum::<f32>());
+        r.render(FillRule::NonZero, &mut |_, _, c| t += c.cov.iter().map(|&v| v as f32 / 255.0).sum::<f32>());
         t
     }
 

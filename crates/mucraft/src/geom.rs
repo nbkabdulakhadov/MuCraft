@@ -261,7 +261,7 @@ impl Rect {
 }
 
 /// Integer pixel rectangle, half-open: [x0, x1) x [y0, y1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct IRect {
     pub x0: i32,
     pub y0: i32,

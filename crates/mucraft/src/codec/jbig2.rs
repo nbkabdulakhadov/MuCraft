@@ -474,8 +474,11 @@ struct Line {
 
 #[derive(Clone)]
 struct HuffTable {
-    /// (code, length, line)
+    /// (code, length, line), the shorter codes first; those of a length
+    /// follow each other.
     codes: Vec<(u32, u8, Line)>,
+    /// Of each length: its first code and where that is in `codes`.
+    first: Vec<(u32, usize)>,
 }
 
 fn build_table(lines: &[Line]) -> HuffTable {
@@ -487,9 +490,11 @@ fn build_table(lines: &[Line]) -> HuffTable {
     count[0] = 0;
     let mut first = vec![0u32; maxlen + 2];
     let mut codes = Vec::new();
+    let mut starts = vec![(0, 0); maxlen + 1];
     for len in 1..=maxlen {
         first[len] = (first[len - 1] + count[len - 1]) << 1;
         let mut cur = first[len];
+        starts[len] = (cur, codes.len());
         for l in lines {
             if l.preflen as usize == len {
                 codes.push((cur, len as u8, *l));
@@ -497,7 +502,7 @@ fn build_table(lines: &[Line]) -> HuffTable {
             }
         }
     }
-    HuffTable { codes }
+    HuffTable { codes, first: starts }
 }
 
 fn std_table(n: u8) -> HuffTable {
@@ -623,11 +628,10 @@ impl HuffTable {
         loop {
             code = (code << 1) | br.bit()?;
             len += 1;
-            if len > 32 {
-                return None;
-            }
-            for &(c, l, line) in &self.codes {
-                if l == len && c == code {
+            let &(first, at) = self.first.get(len as usize)?;
+            let found = code.checked_sub(first).and_then(|k| self.codes.get(at + k as usize));
+            if let Some(&(_, l, line)) = found {
+                if l == len {
                     return Some(match line.kind {
                         3 => None,
                         1 => Some(line.low.wrapping_sub(br.bits(32)? as i32)),

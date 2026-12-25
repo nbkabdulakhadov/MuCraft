@@ -36,6 +36,8 @@ pub enum Function {
         domain: Vec<(f32, f32)>,
         range: Vec<(f32, f32)>,
         code: Arc<Vec<PsOp>>,
+        /// The same, when it is simple.
+        straight: Option<Straight>,
     },
     /// Array of single-output functions (allowed for shadings).
     Array(Vec<Arc<Function>>),
@@ -124,7 +126,12 @@ impl Function {
                 let maxv = if bps >= 32 { u32::MAX as f64 } else { ((1u64 << bps) - 1) as f64 };
                 let mut samples = Vec::with_capacity(total);
                 let mut bitpos = 0usize;
-                for _ in 0..total {
+                let whole = bps as usize / 8;
+                if bps % 8 == 0 {
+                    samples.extend(data.chunks_exact(whole).take(total).map(|b| (b.iter().fold(0u64, |v, &b| v << 8 | b as u64) as f64 / maxv) as f32));
+                    bitpos = samples.len() * bps as usize;
+                }
+                for _ in samples.len()..total {
                     let mut v: u64 = 0;
                     for _ in 0..bps {
                         let byte = data.get(bitpos >> 3).copied().unwrap_or(0);
@@ -170,11 +177,16 @@ impl Function {
                 if range.is_empty() {
                     return None;
                 }
-                Function::PostScript { domain, range, code: Arc::new(code) }
+                Function::calculator(domain, range, code)
             }
             _ => return None,
         };
         Some(Arc::new(f))
+    }
+
+    fn calculator(domain: Vec<(f32, f32)>, range: Vec<(f32, f32)>, code: Vec<PsOp>) -> Function {
+        let straight = Straight::of(&code, domain.len(), range.len());
+        Function::PostScript { domain, range, code: Arc::new(code), straight }
     }
 
     /// Evaluates; `out` must have room for `outputs()` values.
@@ -256,7 +268,8 @@ impl Function {
                 let t = if hi != lo { e0 + (x - lo) * (e1 - e0) / (hi - lo) } else { e0 };
                 funcs[i].eval(&[t], out);
             }
-            Function::PostScript { domain, range, code } => {
+            Function::PostScript { domain, range, straight: Some(s), .. } => s.eval(domain, range, input, out),
+            Function::PostScript { domain, range, code, .. } => {
                 let mut stack: Vec<PsVal> = Vec::with_capacity(32);
                 for (i, d) in domain.iter().enumerate() {
                     let x = input.get(i).copied().unwrap_or(0.0).clamp(d.0.min(d.1), d.0.max(d.1));
@@ -319,6 +332,50 @@ const OPS: &[&[u8]] = &[
     b"le", b"lt", b"ne", b"not", b"or", b"true", b"xor", b"copy", b"dup", b"exch", b"index", b"pop", b"roll",
 ];
 
+/// The places of the names in [`OPS`].
+mod op {
+    pub const ABS: u8 = 0;
+    pub const ADD: u8 = 1;
+    pub const ATAN: u8 = 2;
+    pub const CEILING: u8 = 3;
+    pub const COS: u8 = 4;
+    pub const CVI: u8 = 5;
+    pub const CVR: u8 = 6;
+    pub const DIV: u8 = 7;
+    pub const EXP: u8 = 8;
+    pub const FLOOR: u8 = 9;
+    pub const IDIV: u8 = 10;
+    pub const LN: u8 = 11;
+    pub const LOG: u8 = 12;
+    pub const MOD: u8 = 13;
+    pub const MUL: u8 = 14;
+    pub const NEG: u8 = 15;
+    pub const ROUND: u8 = 16;
+    pub const SIN: u8 = 17;
+    pub const SQRT: u8 = 18;
+    pub const SUB: u8 = 19;
+    pub const TRUNCATE: u8 = 20;
+    pub const AND: u8 = 21;
+    pub const BITSHIFT: u8 = 22;
+    pub const EQ: u8 = 23;
+    pub const FALSE: u8 = 24;
+    pub const GE: u8 = 25;
+    pub const GT: u8 = 26;
+    pub const LE: u8 = 27;
+    pub const LT: u8 = 28;
+    pub const NE: u8 = 29;
+    pub const NOT: u8 = 30;
+    pub const OR: u8 = 31;
+    pub const TRUE: u8 = 32;
+    pub const XOR: u8 = 33;
+    pub const COPY: u8 = 34;
+    pub const DUP: u8 = 35;
+    pub const EXCH: u8 = 36;
+    pub const INDEX: u8 = 37;
+    pub const POP: u8 = 38;
+    pub const ROLL: u8 = 39;
+}
+
 fn parse_ps(data: &[u8]) -> Option<Vec<PsOp>> {
     let mut lex = Lexer::new(data);
     if lex.next_token() != Token::BraceOpen {
@@ -359,6 +416,142 @@ fn parse_block(lex: &mut Lexer<'_>, depth: u32) -> Option<Vec<PsOp>> {
     }
 }
 
+/// A calculator that only does arithmetic, always the same: what is on its
+/// stack is known beforehand, so moving it about takes no time.
+#[derive(Debug, Clone)]
+pub struct Straight {
+    /// The first values: room for the inputs, then constants.
+    first: Vec<f64>,
+    /// What gives each of the next values: an operator, of one or two earlier
+    /// ones.
+    steps: Vec<(u8, u8, u8)>,
+    out: Vec<u8>,
+}
+
+impl Straight {
+    /// Values there may be.
+    const MOST: usize = 128;
+
+    fn of(code: &[PsOp], inputs: usize, outputs: usize) -> Option<Straight> {
+        let mut first = vec![0.0; inputs];
+        first.extend(code.iter().filter_map(|o| if let PsOp::Push(v) = o { Some(v.num()) } else { None }));
+        if first.len() > Self::MOST {
+            return None;
+        }
+        let mut constant = inputs;
+        let mut steps: Vec<(u8, u8, u8)> = Vec::new();
+        let mut st: Vec<usize> = (0..inputs).collect();
+        for op in code {
+            let PsOp::Op(op) = op else {
+                let PsOp::Push(PsVal::Int(_) | PsVal::Real(_)) = op else { return None };
+                st.push(constant);
+                constant += 1;
+                continue;
+            };
+            // A number of values, which has to be written in the code.
+            let mut count = || {
+                let i = st.pop()?;
+                (inputs..first.len()).contains(&i).then(|| first[i])
+            };
+            match *op {
+                op::ADD | op::SUB | op::MUL | op::DIV | op::EXP | op::ATAN => {
+                    let (b, a) = (st.pop()?, st.pop()?);
+                    st.push(first.len() + steps.len());
+                    steps.push((*op, a as u8, b as u8));
+                }
+                op::ABS | op::NEG | op::CEILING | op::FLOOR | op::ROUND | op::TRUNCATE | op::CVI | op::SQRT | op::SIN | op::COS | op::LN | op::LOG => {
+                    let a = st.pop()?;
+                    st.push(first.len() + steps.len());
+                    steps.push((*op, a as u8, 0));
+                }
+                op::CVR => _ = st.last()?,
+                op::DUP => st.push(*st.last()?),
+                op::POP => _ = st.pop()?,
+                op::EXCH => {
+                    let (b, a) = (st.pop()?, st.pop()?);
+                    st.extend([b, a]);
+                }
+                op::COPY => {
+                    let n = count()?.max(0.0) as usize;
+                    let from = st.len().checked_sub(n)?;
+                    st.extend_from_within(from..);
+                }
+                op::INDEX => {
+                    let n = count()?.max(0.0) as usize;
+                    st.push(st[st.len().checked_sub(n + 1)?]);
+                }
+                op::ROLL => {
+                    let (j, n) = (count()? as i64, count()?.max(0.0) as usize);
+                    let from = st.len().checked_sub(n)?;
+                    if n > 0 {
+                        st[from..].rotate_right(j.rem_euclid(n as i64) as usize);
+                    }
+                }
+                _ => return None,
+            }
+            if first.len() + steps.len() > Self::MOST || st.len() > 1000 {
+                return None;
+            }
+        }
+        // Only what the result needs is worked out.
+        let out = st.split_off(st.len().checked_sub(outputs)?);
+        let mut used = [false; Self::MOST];
+        out.iter().for_each(|&i| used[i] = true);
+        for (k, s) in steps.iter().enumerate().rev().filter(|(k, _)| *k + first.len() < Self::MOST) {
+            if used[k + first.len()] {
+                (used[s.1 as usize], used[s.2 as usize]) = (true, true);
+            }
+        }
+        let mut now = [0u8; Self::MOST];
+        let mut kept = Vec::new();
+        for (k, s) in steps.iter().enumerate() {
+            if used[k + first.len()] {
+                now[k + first.len()] = (first.len() + kept.len()) as u8;
+                let at = |i: u8| if (i as usize) < first.len() { i } else { now[i as usize] };
+                kept.push((s.0, at(s.1), at(s.2)));
+            }
+        }
+        let out = out.iter().map(|&i| if i < first.len() { i as u8 } else { now[i] }).collect();
+        Some(Straight { first, steps: kept, out })
+    }
+
+    fn eval(&self, domain: &[(f32, f32)], range: &[(f32, f32)], input: &[f32], out: &mut [f32]) {
+        let mut v = [0f64; Self::MOST];
+        v[..self.first.len()].copy_from_slice(&self.first);
+        for (i, (v, d)) in v.iter_mut().zip(domain).enumerate() {
+            *v = input.get(i).copied().unwrap_or(0.0).clamp(d.0.min(d.1), d.0.max(d.1)) as f64;
+        }
+        for (k, &(op, a, b)) in self.steps.iter().enumerate() {
+            let (a, b) = (v[a as usize % Self::MOST], v[b as usize % Self::MOST]);
+            v[(self.first.len() + k) % Self::MOST] = match op {
+                op::ADD => a + b,
+                op::SUB => a - b,
+                op::MUL => a * b,
+                op::DIV => if b != 0.0 { a / b } else { 0.0 },
+                op::EXP => a.powf(b),
+                op::ATAN => {
+                    let d = a.atan2(b).to_degrees();
+                    if d < 0.0 { d + 360.0 } else { d }
+                }
+                op::ABS => a.abs(),
+                op::NEG => -a,
+                op::CEILING => a.ceil(),
+                op::FLOOR => a.floor(),
+                op::ROUND => (a + 0.5).floor(),
+                op::TRUNCATE | op::CVI => a.trunc(),
+                op::SQRT => a.max(0.0).sqrt(),
+                op::SIN => a.to_radians().sin(),
+                op::COS => a.to_radians().cos(),
+                op::LN => if a > 0.0 { a.ln() } else { 0.0 },
+                _ => if a > 0.0 { a.log10() } else { 0.0 },
+            };
+        }
+        for ((o, &i), r) in out.iter_mut().zip(&self.out).zip(range) {
+            *o = (v[i as usize % Self::MOST] as f32).clamp(r.0.min(r.1), r.0.max(r.1));
+        }
+    }
+}
+
 fn run_ps(code: &[PsOp], st: &mut Vec<PsVal>, depth: u32) {
     if depth > 32 {
         return;
@@ -388,50 +581,50 @@ fn run_ps(code: &[PsOp], st: &mut Vec<PsVal>, depth: u32) {
                 }
             }
             PsOp::Op(i) => {
-                let name = OPS[*i as usize];
+                let name = *i;
                 match name {
-                    b"abs" => {
+                    op::ABS => {
                         let v = pop!();
                         st.push(match v {
                             PsVal::Int(i) => PsVal::Int(i.wrapping_abs()),
                             v => PsVal::Real(v.num().abs()),
                         });
                     }
-                    b"neg" => {
+                    op::NEG => {
                         let v = pop!();
                         st.push(match v {
                             PsVal::Int(i) => PsVal::Int(i.wrapping_neg()),
                             v => PsVal::Real(-v.num()),
                         });
                     }
-                    b"add" | b"sub" | b"mul" => {
+                    op::ADD | op::SUB | op::MUL => {
                         let b = pop!();
                         let a = pop!();
                         st.push(match (a, b) {
                             (PsVal::Int(x), PsVal::Int(y)) => PsVal::Int(match name {
-                                b"add" => x.wrapping_add(y),
-                                b"sub" => x.wrapping_sub(y),
+                                op::ADD => x.wrapping_add(y),
+                                op::SUB => x.wrapping_sub(y),
                                 _ => x.wrapping_mul(y),
                             }),
                             _ => PsVal::Real(match name {
-                                b"add" => a.num() + b.num(),
-                                b"sub" => a.num() - b.num(),
+                                op::ADD => a.num() + b.num(),
+                                op::SUB => a.num() - b.num(),
                                 _ => a.num() * b.num(),
                             }),
                         });
                     }
-                    b"div" => {
+                    op::DIV => {
                         let b = pop!().num();
                         let a = pop!().num();
                         st.push(PsVal::Real(if b != 0.0 { a / b } else { 0.0 }));
                     }
-                    b"idiv" | b"mod" => {
+                    op::IDIV | op::MOD => {
                         let b = pop!().num() as i64;
                         let a = pop!().num() as i64;
-                        let v = if b == 0 { 0 } else if name == b"idiv" { a.wrapping_div(b) } else { a.wrapping_rem(b) };
+                        let v = if b == 0 { 0 } else if name == op::IDIV { a.wrapping_div(b) } else { a.wrapping_rem(b) };
                         st.push(PsVal::Int(v));
                     }
-                    b"atan" => {
+                    op::ATAN => {
                         let den = pop!().num();
                         let num = pop!().num();
                         let mut a = num.atan2(den).to_degrees();
@@ -440,124 +633,124 @@ fn run_ps(code: &[PsOp], st: &mut Vec<PsVal>, depth: u32) {
                         }
                         st.push(PsVal::Real(a));
                     }
-                    b"ceiling" | b"floor" | b"round" | b"truncate" => {
+                    op::CEILING | op::FLOOR | op::ROUND | op::TRUNCATE => {
                         let v = pop!();
                         st.push(match v {
                             PsVal::Int(i) => PsVal::Int(i),
                             v => {
                                 let x = v.num();
                                 PsVal::Real(match name {
-                                    b"ceiling" => x.ceil(),
-                                    b"floor" => x.floor(),
-                                    b"round" => (x + 0.5).floor(),
+                                    op::CEILING => x.ceil(),
+                                    op::FLOOR => x.floor(),
+                                    op::ROUND => (x + 0.5).floor(),
                                     _ => x.trunc(),
                                 })
                             }
                         });
                     }
-                    b"cos" => {
+                    op::COS => {
                         let v = pop!().num();
                         st.push(PsVal::Real(v.to_radians().cos()));
                     }
-                    b"sin" => {
+                    op::SIN => {
                         let v = pop!().num();
                         st.push(PsVal::Real(v.to_radians().sin()));
                     }
-                    b"sqrt" => {
+                    op::SQRT => {
                         let v = pop!().num();
                         st.push(PsVal::Real(v.max(0.0).sqrt()));
                     }
-                    b"exp" => {
+                    op::EXP => {
                         let e = pop!().num();
                         let b = pop!().num();
                         st.push(PsVal::Real(b.powf(e)));
                     }
-                    b"ln" => {
+                    op::LN => {
                         let v = pop!().num();
                         st.push(PsVal::Real(if v > 0.0 { v.ln() } else { 0.0 }));
                     }
-                    b"log" => {
+                    op::LOG => {
                         let v = pop!().num();
                         st.push(PsVal::Real(if v > 0.0 { v.log10() } else { 0.0 }));
                     }
-                    b"cvi" => {
+                    op::CVI => {
                         let v = pop!().num();
                         st.push(PsVal::Int(v.trunc() as i64));
                     }
-                    b"cvr" => {
+                    op::CVR => {
                         let v = pop!().num();
                         st.push(PsVal::Real(v));
                     }
-                    b"and" | b"or" | b"xor" => {
+                    op::AND | op::OR | op::XOR => {
                         let b = pop!();
                         let a = pop!();
                         st.push(match (a, b) {
                             (PsVal::Bool(x), PsVal::Bool(y)) => PsVal::Bool(match name {
-                                b"and" => x && y,
-                                b"or" => x || y,
+                                op::AND => x && y,
+                                op::OR => x || y,
                                 _ => x ^ y,
                             }),
                             (x, y) => {
                                 let (x, y) = (x.num() as i64, y.num() as i64);
                                 PsVal::Int(match name {
-                                    b"and" => x & y,
-                                    b"or" => x | y,
+                                    op::AND => x & y,
+                                    op::OR => x | y,
                                     _ => x ^ y,
                                 })
                             }
                         });
                     }
-                    b"not" => {
+                    op::NOT => {
                         let v = pop!();
                         st.push(match v {
                             PsVal::Bool(b) => PsVal::Bool(!b),
                             v => PsVal::Int(!(v.num() as i64)),
                         });
                     }
-                    b"bitshift" => {
+                    op::BITSHIFT => {
                         let s = pop!().num() as i64;
                         let v = pop!().num() as i64;
                         st.push(PsVal::Int(if s >= 0 { v.wrapping_shl(s as u32) } else { v.wrapping_shr((-s) as u32) }));
                     }
-                    b"eq" | b"ne" | b"ge" | b"gt" | b"le" | b"lt" => {
+                    op::EQ | op::NE | op::GE | op::GT | op::LE | op::LT => {
                         let b = pop!();
                         let a = pop!();
                         let r = match (a, b) {
                             (PsVal::Bool(x), PsVal::Bool(y)) => match name {
-                                b"eq" => x == y,
-                                b"ne" => x != y,
+                                op::EQ => x == y,
+                                op::NE => x != y,
                                 _ => false,
                             },
                             _ => {
                                 let (x, y) = (a.num(), b.num());
                                 match name {
-                                    b"eq" => x == y,
-                                    b"ne" => x != y,
-                                    b"ge" => x >= y,
-                                    b"gt" => x > y,
-                                    b"le" => x <= y,
+                                    op::EQ => x == y,
+                                    op::NE => x != y,
+                                    op::GE => x >= y,
+                                    op::GT => x > y,
+                                    op::LE => x <= y,
                                     _ => x < y,
                                 }
                             }
                         };
                         st.push(PsVal::Bool(r));
                     }
-                    b"true" => st.push(PsVal::Bool(true)),
-                    b"false" => st.push(PsVal::Bool(false)),
-                    b"dup" => {
+                    op::TRUE => st.push(PsVal::Bool(true)),
+                    op::FALSE => st.push(PsVal::Bool(false)),
+                    op::DUP => {
                         let v = *st.last().unwrap_or(&PsVal::Int(0));
                         st.push(v);
                     }
-                    b"pop" => {
+                    op::POP => {
                         st.pop();
                     }
-                    b"exch" => {
+                    op::EXCH => {
                         let n = st.len();
                         if n >= 2 {
                             st.swap(n - 1, n - 2);
                         }
                     }
-                    b"copy" => {
+                    op::COPY => {
                         let n = pop!().num().max(0.0) as usize;
                         let len = st.len();
                         if n <= len {
@@ -567,7 +760,7 @@ fn run_ps(code: &[PsOp], st: &mut Vec<PsVal>, depth: u32) {
                             }
                         }
                     }
-                    b"index" => {
+                    op::INDEX => {
                         let n = pop!().num().max(0.0) as usize;
                         let len = st.len();
                         if n < len {
@@ -575,7 +768,7 @@ fn run_ps(code: &[PsOp], st: &mut Vec<PsVal>, depth: u32) {
                             st.push(v);
                         }
                     }
-                    b"roll" => {
+                    op::ROLL => {
                         let j = pop!().num() as i64;
                         let n = pop!().num().max(0.0) as usize;
                         let len = st.len();
@@ -599,11 +792,36 @@ mod tests {
     #[test]
     fn ps_calc() {
         let code = parse_ps(b"{ 2 copy mul 3 1 roll add exch dup 0.5 gt { pop 1 } { } ifelse }").unwrap();
-        let f = Function::PostScript { domain: vec![(0.0, 1.0), (0.0, 1.0)], range: vec![(0.0, 10.0), (0.0, 10.0)], code: Arc::new(code) };
+        let f = Function::calculator(vec![(0.0, 1.0), (0.0, 1.0)], vec![(0.0, 10.0), (0.0, 10.0)], code);
         let mut out = [0f32; 2];
         f.eval(&[0.5, 0.25], &mut out);
         // stack after: (a+b)=0.75, a*b=0.125 -> exch -> 0.75 0.125 ; 0.125 > 0.5 false -> keep
         assert!((out[0] - 0.75).abs() < 1e-6 && (out[1] - 0.125).abs() < 1e-6, "{out:?}");
+    }
+
+    #[test]
+    fn a_calculator_without_branches() {
+        let codes = [
+            &b"{ 1 exch 1 exch 1 exch dup 1 exch sub exch 5 -1 roll 1 exch sub 5 1 roll 4 -1 roll 1 exch sub 4 1 roll 3 -1 roll 1 exch sub 3 1 roll 2 -1 roll 1 exch sub exch pop }"[..],
+            b"{ 2 index 0.3 mul 2 copy exch div 5 1 roll add neg abs 3 copy sqrt exch 7 cvi 2.5 atan mul }",
+            b"{ dup floor exch 0.4 exp ceiling }",
+            b"{ pop 0.5 -3 truncate 4 ln }",
+        ];
+        for code in codes {
+            let of = |c: &[u8]| Function::calculator(vec![(0.0, 1.0); 3], vec![(-9.0, 9.0); 4], parse_ps(c).unwrap());
+            let quick = of(code);
+            let Function::PostScript { domain, range, code, straight: Some(s) } = &quick else { panic!("not without branches") };
+            assert!(s.steps.len() < code.len());
+            let slow = Function::PostScript { domain: domain.clone(), range: range.clone(), code: code.clone(), straight: None };
+            for x in [[0.0, 0.0, 0.0], [0.25, 0.5, 1.0], [0.9, 0.1, 0.3], [2.0, -1.0, 0.7]] {
+                let (mut a, mut b) = ([0f32; 4], [0f32; 4]);
+                quick.eval(&x, &mut a);
+                slow.eval(&x, &mut b);
+                assert_eq!(a, b, "{x:?}");
+            }
+        }
+        assert!(Straight::of(&parse_ps(b"{ dup 0.5 gt { pop 1 } if }").unwrap(), 1, 1).is_none());
+        assert!(Straight::of(&parse_ps(b"{ add }").unwrap(), 1, 1).is_none());
     }
 
     #[test]

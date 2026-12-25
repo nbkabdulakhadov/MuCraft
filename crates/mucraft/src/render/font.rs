@@ -13,11 +13,12 @@ use crate::font::glyphlist;
 use crate::font::outline::OutlineSink;
 use crate::font::sfnt::SfntFont;
 use crate::font::type1::Type1Font;
-use crate::geom::Matrix;
+use crate::geom::{Matrix, Rect};
 use crate::pdf::document::Document;
-use crate::pdf::object::{Dict, Object};
+use crate::pdf::object::{Dict, ObjRef, Object};
 use crate::raster::path::Path;
 use crate::util::letters::Letters;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -135,7 +136,7 @@ impl FontProgram {
             FontProgram::Sfnt(s) => s.advance_width(gid.min(65535) as u16).map(|v| v as f32),
             FontProgram::OpenTypeCff(s, c) => s.advance_width(gid.min(65535) as u16).map(|v| v as f32).or_else(|| c.advance_width(gid.min(65535) as u16)),
             FontProgram::Cff(c) => c.advance_width(gid.min(65535) as u16),
-            FontProgram::Type1(t) => t.font.glyph_name(gid).and_then(|n| t.font.advance_width(n)),
+            FontProgram::Type1(t) => t.font.advance_width_of(gid),
         }
     }
 
@@ -218,6 +219,90 @@ pub struct Type3Font {
     pub resources: Option<Arc<Dict>>,
     pub matrix: Matrix,
     pub names: Vec<Option<String>>,
+    /// The programs of the glyphs read so far.
+    procs: Mutex<HashMap<u32, Option<Arc<GlyphProc>>>>,
+}
+
+/// The program of a Type 3 glyph.
+pub struct GlyphProc {
+    pub id: Option<ObjRef>,
+    pub content: Vec<u8>,
+    /// It may show text of its own.
+    pub shows_text: bool,
+    /// The box it says to be in, where it only fills shapes (with one
+    /// colour, that of the text) and those are all there is to it.
+    pub shape: Option<Rect>,
+}
+
+impl Type3Font {
+    pub fn glyph(&self, doc: &Document, code: u32) -> Option<Arc<GlyphProc>> {
+        if let Some(p) = self.procs.lock().unwrap().get(&code) {
+            return p.clone();
+        }
+        let read = || {
+            let o = self.char_procs.get(self.names.get(code as usize)?.as_ref()?.as_bytes())?;
+            let content = doc.decode_stream(doc.resolve(o).as_stream()?).ok()?;
+            let has = |w: &[u8]| content.windows(w.len()).any(|c| c == w);
+            let shape = only_fills(&content);
+            let shows_text = shape.is_none() && (has(b"Tj") || has(b"TJ") || has(b"Do") || has(b"'") || has(b"\""));
+            Some(Arc::new(GlyphProc { id: o.as_ref(), shows_text, shape, content }))
+        };
+        let p = read();
+        self.procs.lock().unwrap().insert(code, p.clone());
+        p
+    }
+}
+
+/// The box that `d1` gives, of a glyph program that only fills paths and
+/// stencils in the colour it is shown in.
+fn only_fills(content: &[u8]) -> Option<Rect> {
+    let words = |c: &[u8]| -> Vec<Vec<u8>> { c.split(|b| b.is_ascii_whitespace() || matches!(b, b'[' | b']' | 0)).filter(|w| !w.is_empty()).map(|w| w.to_vec()).collect() };
+    let place = |w: &[u8]| content.windows(w.len() + 1).position(|c| c[..w.len()] == *w && c[w.len()].is_ascii_whitespace());
+    let end = place(b"d1")?;
+    let v: Vec<f32> = words(&content[..end]).iter().map(|w| std::str::from_utf8(w).ok()?.parse().ok()).collect::<Option<_>>()?;
+    let rest = &content[end + 2..];
+    let find = |w: &[u8; 4]| rest.windows(4).position(|c| c[0].is_ascii_whitespace() && c[1..3] == w[1..3] && (c[3].is_ascii_whitespace() || c[3] == b'/'));
+    let (before, after) = match find(b" BI ") {
+        Some(b) => {
+            let e = rest.windows(3).rposition(|c| c[0].is_ascii_whitespace() && c[1..] == *b"EI").filter(|e| *e > b)?;
+            let id = rest[b..e].windows(3).position(|c| c == b"ID " || c == b"ID\n" || c == b"ID\r")?;
+            let d = &rest[b..b + id];
+            let mask = d.windows(3).any(|c| c == b"/IM") || d.windows(10).any(|c| c == b"/ImageMask");
+            (&rest[..b], if mask { &rest[e + 3..] } else { return None })
+        }
+        None => (rest, &rest[..0]),
+    };
+    let known = |w: &Vec<u8>| {
+        matches!(&w[..], b"q" | b"Q" | b"cm" | b"w" | b"J" | b"j" | b"M" | b"d" | b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re" | b"f" | b"F" | b"f*" | b"n" | b"W" | b"W*" | b"i") || std::str::from_utf8(w).is_ok_and(|w| w.parse::<f32>().is_ok())
+    };
+    if v.len() != 6 || !words(before).iter().chain(&words(after)).all(known) {
+        return None;
+    }
+    let said = Rect::from_corners(v[2], v[3], v[4], v[5]);
+    // Without a change of coordinates or a picture, the box of the paths.
+    let own = (after.is_empty() && !words(before).iter().any(|w| w == b"cm")).then(|| path_box(&words(before))).flatten();
+    let r = own.unwrap_or(said);
+    (r.width() > 0.0 && r.height() > 0.0 && r.width().is_finite() && r.height().is_finite()).then_some(r)
+}
+
+/// The box of the points of the paths that operators make of their numbers.
+fn path_box(words: &[Vec<u8>]) -> Option<Rect> {
+    let (mut r, mut nums) = (Rect::new(f32::MAX, f32::MAX, f32::MIN, f32::MIN), Vec::new());
+    for w in words {
+        if let Some(v) = std::str::from_utf8(w).ok().and_then(|w| w.parse::<f32>().ok()) {
+            nums.push(v);
+            continue;
+        }
+        let points: &[f32] = match (&w[..], nums.len()) {
+            (b"m" | b"l", 2) | (b"c", 6) | (b"v" | b"y", 4) => &nums,
+            (b"re", 4) => &[nums[0], nums[1], nums[0] + nums[2], nums[1] + nums[3]],
+            (b"m" | b"l" | b"c" | b"v" | b"y" | b"re", _) => return None,
+            _ => &[],
+        };
+        points.chunks_exact(2).for_each(|p| r.include_point(p[0], p[1]));
+        nums.clear();
+    }
+    (!r.is_empty()).then_some(r)
 }
 
 struct CidWidths {
@@ -276,6 +361,9 @@ pub struct PdfFont {
     pub flags: u32,
     code_to_gid: Vec<u32>,
     widths: Vec<f32>,
+    /// How wide what `widths` does not say is, and whether it is so even
+    /// when the glyph has a width of its own.
+    missing_width: (bool, f32),
     names: Vec<Option<String>>,
     /// What the codes of one byte stand for, as far as it was asked for.
     said: OnceLock<Box<[OnceLock<Option<Letters>>]>>,
@@ -283,8 +371,9 @@ pub struct PdfFont {
     to_unicode: Option<Arc<CMap>>,
     pub type3: Option<Type3Font>,
     outlines: Mutex<crate::util::FxHashMap<u32, Option<Arc<Path>>>>,
-    /// Horizontal glyph scale per code to match /Widths (substituted fonts).
-    hscale: Vec<f32>,
+    /// How wide the glyphs of codes are in the font itself, as far as it was
+    /// asked for (fonts of one byte).
+    own_widths: Box<[OnceLock<Option<f32>>]>,
     /// What glyphs stand for that are more than one character.
     clusters: Mutex<Vec<Arc<str>>>,
 }
@@ -352,7 +441,8 @@ impl PdfFont {
             to_unicode: None,
             type3: None,
             outlines: Mutex::default(),
-            hscale: Vec::new(),
+            missing_width: (false, 0.0),
+            own_widths: Box::default(),
             clusters: Mutex::default(),
             said: OnceLock::new(),
         }
@@ -566,7 +656,7 @@ impl PdfFont {
             }
         }
         // Widths (1/1000 em).
-        let mut widths = vec![f32::NAN; 256];
+        let mut widths = vec![f32::NAN; 256]; // "not a number": not said
         let first = doc.dict_get_int(d, b"FirstChar").unwrap_or(0).clamp(0, 255) as usize;
         let missing = fd.as_ref().and_then(|f| doc.dict_get_f32(f, b"MissingWidth")).unwrap_or(f32::NAN);
         if let Some(w) = doc.dict_get(d, b"Widths").as_array() {
@@ -578,23 +668,6 @@ impl PdfFont {
         }
         let has_widths = doc.dict_get(d, b"Widths").as_array().is_some_and(|w| !w.is_empty());
         let pm = program.as_ref().map(|p| p.matrix()).unwrap_or(Matrix::scale(0.001, 0.001));
-        let mut hscale = vec![1.0f32; 256];
-        for code in 0..256 {
-            let prog_w = natural_width(&program, &fallback, code_to_gid[code]);
-            if widths[code].is_nan() {
-                widths[code] = if fd.is_some() && has_widths {
-                    if missing.is_nan() { 0.0 } else { missing }
-                } else {
-                    prog_w.unwrap_or(if missing.is_nan() { 0.0 } else { missing })
-                };
-            } else if !embedded {
-                if let Some(pw) = prog_w {
-                    if pw > 0.0 && widths[code] > 0.0 {
-                        hscale[code] = (widths[code] / pw).clamp(0.5, 2.0);
-                    }
-                }
-            }
-        }
         let to_unicode = load_to_unicode(doc, d);
         Some(PdfFont {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -614,7 +687,8 @@ impl PdfFont {
             to_unicode,
             type3: None,
             outlines: Mutex::new(Default::default()),
-            hscale,
+            missing_width: (fd.is_some() && has_widths, if missing.is_nan() { 0.0 } else { missing }),
+            own_widths: (0..256).map(|_| OnceLock::new()).collect(),
             clusters: Mutex::default(),
             said: OnceLock::new(),
         })
@@ -670,9 +744,10 @@ impl PdfFont {
             names: names.clone(),
             cid: None,
             to_unicode,
-            type3: Some(Type3Font { char_procs, resources, matrix, names }),
+            type3: Some(Type3Font { char_procs, resources, matrix, names, procs: Mutex::default() }),
             outlines: Mutex::new(Default::default()),
-            hscale: vec![1.0; 256],
+            missing_width: (false, 0.0),
+            own_widths: Box::default(),
             clusters: Mutex::default(),
             said: OnceLock::new(),
         })
@@ -817,7 +892,8 @@ impl PdfFont {
             to_unicode,
             type3: None,
             outlines: Mutex::new(Default::default()),
-            hscale: Vec::new(),
+            missing_width: (false, 0.0),
+            own_widths: Box::default(),
             clusters: Mutex::default(),
             said: OnceLock::new(),
         })
@@ -896,7 +972,13 @@ impl PdfFont {
     /// Horizontal advance (or vertical displacement for wmode 1) in em units.
     pub fn advance(&self, code: u32, len: usize) -> f32 {
         match &self.cid {
-            None => self.widths.get(code as usize).copied().unwrap_or(0.0) / 1000.0,
+            None => match self.widths.get(code as usize) {
+                Some(w) if w.is_nan() => {
+                    let (always, missing) = self.missing_width;
+                    self.own_width(code).filter(|_| !always).unwrap_or(missing) / 1000.0
+                }
+                w => w.copied().unwrap_or(0.0) / 1000.0,
+            },
             Some(c) => {
                 let cid = self.cid_of(code, len);
                 if self.wmode == 1 {
@@ -905,6 +987,10 @@ impl PdfFont {
                 cid_width(&c.widths, cid) / 1000.0
             }
         }
+    }
+
+    fn own_width(&self, code: u32) -> Option<f32> {
+        *self.own_widths.get(code as usize)?.get_or_init(|| natural_width(&self.program, &self.fallback, *self.code_to_gid.get(code as usize)?))
     }
 
     /// Vertical metrics for wmode 1: (w1y, vx, vy) in 1/1000 em.
@@ -937,7 +1023,11 @@ impl PdfFont {
     /// is as wide as the one it stands for.
     pub fn hscale(&self, code: u32, gid: u32, advance: f32) -> f32 {
         match &self.cid {
-            None => self.hscale.get(code as usize).copied().unwrap_or(1.0),
+            None if self.embedded => 1.0,
+            None => match (self.widths.get(code as usize), self.own_width(code)) {
+                (Some(w), Some(own)) if *w > 0.0 && own > 0.0 => (w / own).clamp(0.5, 2.0),
+                _ => 1.0,
+            },
             Some(c) if c.order.is_some() && advance > 0.0 => match natural_width(&self.program, &self.fallback, gid) {
                 Some(w) if w > 0.0 => (advance * 1000.0 / w).clamp(0.5, 2.0),
                 _ => 1.0,

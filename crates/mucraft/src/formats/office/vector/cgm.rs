@@ -1001,7 +1001,7 @@ impl Run<'_> {
             }
         }
         let Some(page) = &mut self.page else { return };
-        let image = Image { w: nx as u32, h: ny as u32, n: 3, gray: false, data: Arc::new(px), interpolate: false, file: None };
+        let image = Image { w: nx as u32, h: ny as u32, n: 3, gray: false, data: Arc::new(px), interpolate: false, file: None, extra: None };
         // Rows go from the first corner to the third, and on to the second.
         let m = Matrix::new((r.0 - p.0) as f32, (r.1 - p.1) as f32, (q.0 - r.0) as f32, (q.1 - r.1) as f32, p.0 as f32, p.1 as f32);
         page.k.image(image, m.concat(&page.m));

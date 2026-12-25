@@ -443,7 +443,7 @@ impl Run<'_> {
                 });
             }
         }
-        let image = Image { w: w as u32, h: h as u32, n: 3, gray: false, data: Arc::new(out), interpolate: false, file: None };
+        let image = Image { w: w as u32, h: h as u32, n: 3, gray: false, data: Arc::new(out), interpolate: false, file: None, extra: None };
         self.k.image(image, Self::over(&o, r));
     }
 

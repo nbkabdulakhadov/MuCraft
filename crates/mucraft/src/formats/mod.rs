@@ -515,7 +515,7 @@ pub fn image_from_pixels(w: u32, h: u32, channels: u8, px: Vec<u8>) -> Image {
             px
         }
     };
-    Image { w, h, n: if channels % 2 == 0 { 4 } else { channels }, gray: channels == 1, data: Arc::new(data), interpolate: true, file: None }
+    Image { w, h, n: if channels % 2 == 0 { 4 } else { channels }, gray: channels == 1, data: Arc::new(data), interpolate: true, file: None, extra: None }
 }
 
 /// A glyph of a given size with its origin at `(x, y)`, where y points down.

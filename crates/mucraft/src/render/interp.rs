@@ -3,9 +3,11 @@
 use super::colorspace::ColorSpace;
 use super::draw::{DrawDevice, CELL_SAMPLES};
 use super::device::{Device, GlyphPos, Ink, Paint, PaintState, TextRun};
-use super::font::PdfFont;
+use super::cache::{GlyphBitmap, GlyphKey};
+use super::font::{GlyphProc, PdfFont};
 use super::function::Function;
 use super::image::Image;
+use super::sample::fitted;
 use super::shading::Shading;
 use crate::geom::{IRect, Matrix, Rect};
 use crate::pdf::document::Document;
@@ -15,7 +17,7 @@ use crate::pdf::parser::parse_dict_body;
 use crate::raster::path::Path;
 use crate::raster::pixmap::{BlendMode, Pixmap};
 use crate::raster::stroke::{LineCap, LineJoin, StrokeState};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -252,7 +254,15 @@ pub struct Interp<'a> {
     in_text: bool,
     /// The device simulates overprint: paints carry their inks.
     sim: bool,
+    /// Pictures of pattern cells, and the bytes they take.
+    pictures: HashMap<CellKey, Arc<Pixmap>>,
+    picture_bytes: usize,
 }
+
+/// What a picture of a pattern cell depends on: the pattern, the first four
+/// numbers of its matrix, the part of a pixel it begins at and the colour it
+/// is painted in.
+type CellKey = (ObjRef, [u32; 4], usize, Option<[u8; 3]>);
 
 const MAX_DEPTH: u32 = 32;
 /// Forms that each draw the next many times come to more than anyone waits
@@ -313,6 +323,8 @@ impl<'a> Interp<'a> {
             steps: 0,
             in_text: false,
             sim,
+            pictures: HashMap::new(),
+            picture_bytes: 0,
         }
     }
 
@@ -438,7 +450,14 @@ impl<'a> Interp<'a> {
             caches.fonts.lock().unwrap().insert(r, f.clone());
             return f;
         }
-        PdfFont::load(self.doc, obj)
+        let mut written = Vec::new();
+        crate::pdf::writer::write_obj(&mut written, obj);
+        if let Some(f) = caches.written_fonts.lock().unwrap().get(&written) {
+            return f.clone();
+        }
+        let f = PdfFont::load(self.doc, obj);
+        caches.written_fonts.lock().unwrap().insert(written, f.clone());
+        f
     }
 
     // ------------------------------------------------------------------
@@ -644,7 +663,7 @@ impl<'a> Interp<'a> {
         let color = if stroke { self.gs.stroke_rgb } else { self.gs.fill_rgb };
         let uncolored = paint_type == 2;
         self.forms.extend(id);
-        self.cells(&bbox, (xs, ys), pctm, area, uncolored.then_some(color.unwrap_or([0, 0, 0])), stroke, &content, res.as_ref());
+        self.cells(id, &bbox, (xs, ys), pctm, area, uncolored.then_some(color.unwrap_or([0, 0, 0])), stroke, &content, res.as_ref());
         if id.is_some() {
             self.forms.pop();
         }
@@ -652,9 +671,11 @@ impl<'a> Interp<'a> {
 
     /// Paints the cells of a pattern over `area`.
     #[allow(clippy::too_many_arguments)]
-    fn cells(&mut self, bbox: &Rect, (xs, ys): (f32, f32), pctm: Matrix, area: Rect, color: Option<[u8; 3]>, stroke: bool, content: &[u8], res: Option<&Arc<Dict>>) {
+    fn cells(&mut self, id: Option<ObjRef>, bbox: &Rect, (xs, ys): (f32, f32), pctm: Matrix, area: Rect, color: Option<[u8; 3]>, stroke: bool, content: &[u8], res: Option<&Arc<Dict>>) {
         let Some(inv) = pctm.invert() else { return };
-        if self.small_cells(bbox, xs, ys, &pctm, area, color, stroke, content, res) {
+        // Pictures of cells have no inks of their own.
+        let pictures = self.dev.paints_cells() && !(self.sim && (self.gs.op_fill || self.gs.op_stroke || res.is_some_and(|r| resources_overprint(self.doc, r, &mut HashSet::new(), 0))));
+        if pictures && self.small_cells(bbox, xs, ys, &pctm, area, color, stroke, content, res) {
             return;
         }
         let r = inv.transform_rect(&area);
@@ -680,25 +701,26 @@ impl<'a> Interp<'a> {
         }
         self.depth += 1;
         let saved_base = self.base_ctm;
-        for j in j0..=j1 {
-            for i in i0..=i1 {
-                let m = Matrix::translate(i as f32 * xs, j as f32 * ys).concat(&pctm);
-                self.save();
-                self.gs.ctm = m;
-                self.base_ctm = m;
-                self.gs.fill_alpha = if stroke { self.gs.stroke_alpha } else { self.gs.fill_alpha };
-                self.gs.fill_pat = None;
-                self.gs.stroke_pat = None;
-                let prev_forced = self.forced_color;
-                self.cell_color(color);
-                let mut clip = Path::new();
-                clip.rect(bbox.x0, bbox.y0, bbox.width(), bbox.height());
-                self.dev.clip_path(&clip, false, &m);
-                self.gs.clip_depth += 1;
-                self.run(content, res);
-                self.forced_color = prev_forced;
-                self.restore();
-            }
+        let mut places: Vec<Matrix> = (j0..=j1).flat_map(|j| (i0..=i1).map(move |i| Matrix::translate(i as f32 * xs, j as f32 * ys).concat(&pctm))).collect();
+        if pictures && self.same_cells(id, bbox, &places, area, color, content, res) {
+            places.clear();
+        }
+        for m in places {
+            self.save();
+            self.gs.ctm = m;
+            self.base_ctm = m;
+            self.gs.fill_alpha = if stroke { self.gs.stroke_alpha } else { self.gs.fill_alpha };
+            self.gs.fill_pat = None;
+            self.gs.stroke_pat = None;
+            let prev_forced = self.forced_color;
+            self.cell_color(color);
+            let mut clip = Path::new();
+            clip.rect(bbox.x0, bbox.y0, bbox.width(), bbox.height());
+            self.dev.clip_path(&clip, false, &m);
+            self.gs.clip_depth += 1;
+            self.run(content, res);
+            self.forced_color = prev_forced;
+            self.restore();
         }
         self.base_ctm = saved_base;
         self.depth -= 1;
@@ -731,7 +753,7 @@ impl<'a> Interp<'a> {
         let touch = |size: f32, step: f32| (size - step).abs() <= step * 1e-3;
         let (w, h) = (xs * pctm.a.hypot(pctm.b), ys * pctm.c.hypot(pctm.d));
         let level = pctm.b.abs().max(pctm.c.abs()) < 1e-6 || pctm.a.abs().max(pctm.d.abs()) < 1e-6;
-        if !self.dev.paints_cells() || !level || !touch(bbox.width(), xs) || !touch(bbox.height(), ys) || !(w <= SMALL && h <= SMALL) {
+        if !level || !touch(bbox.width(), xs) || !touch(bbox.height(), ys) || !(w <= SMALL && h <= SMALL) {
             return false;
         }
         let (pw, ph) = ((w * CELL_SAMPLES).ceil().max(8.0), (h * CELL_SAMPLES).ceil().max(8.0));
@@ -1201,18 +1223,35 @@ impl<'a> Interp<'a> {
             return;
         }
         let want = ((ctm.a * ctm.a + ctm.b * ctm.b).sqrt(), (ctm.c * ctm.c + ctm.d * ctm.d).sqrt());
-        let iw = self.doc.dict_get_int(&s.dict, b"Width").unwrap_or(0) as f32;
-        let ih = self.doc.dict_get_int(&s.dict, b"Height").unwrap_or(0) as f32;
-        let reduced = want.0 * 10.0 <= iw && want.1 * 10.0 <= ih;
-        let bilevel = self.doc.dict_get(&s.dict, b"ImageMask").as_bool() == Some(true) || self.doc.dict_get_int(&s.dict, b"BitsPerComponent") == Some(1);
-        let large = super::image::large_shrink(iw as usize, ih as usize, want);
-        let want_arg = if reduced || bilevel || large != (1, 1) { want } else { (0.0, 0.0) };
-        // What the decoded image depends on besides the object.
-        let scale = if bilevel {
-            let (fx, fy) = super::image::bilevel_shrink(iw as usize, ih as usize, want);
-            (fx << 16 | fy << 1) as u32
+        let samples = self.dev.takes_samples();
+        // `scale` is what the decoded image depends on besides the object.
+        let (want_arg, scale) = if samples {
+            // How often its pixels go into those of the device, and the
+            // size it has when that is all that is known. Where they go
+            // into them without a rest, that many are one.
+            let (w, h) = Image::full_size(self.doc, &s.dict);
+            let room = fitted(&ctm).unwrap_or(want);
+            let f = |n: f32, want: f32| (n / want.max(1e-3) * 1.01).floor().clamp(1.0, 255.0);
+            let (fx, fy) = (f(w, room.0), f(h, room.1));
+            let exact = fitted(&ctm).is_some() && (w / fx - room.0).abs() < 0.1 && (h / fy - room.1).abs() < 0.1;
+            ((w / fx * 0.999, h / fy * 0.999), 1 << 31 | (exact as u32) << 16 | (fx as u32) << 8 | fy as u32)
         } else {
-            (large.0 << 16 | large.1 << 1) as u32 | reduced as u32
+            let iw = self.doc.dict_get_int(&s.dict, b"Width").unwrap_or(0) as f32;
+            let ih = self.doc.dict_get_int(&s.dict, b"Height").unwrap_or(0) as f32;
+            let reduced = want.0 * 10.0 <= iw && want.1 * 10.0 <= ih;
+            let bilevel = self.doc.dict_get(&s.dict, b"ImageMask").as_bool() == Some(true) || self.doc.dict_get_int(&s.dict, b"BitsPerComponent") == Some(1);
+            let large = super::image::large_shrink(iw as usize, ih as usize, want);
+            let scale = if bilevel {
+                let (fx, fy) = super::image::bilevel_shrink(iw as usize, ih as usize, want);
+                (fx << 16 | fy << 1) as u32
+            } else {
+                (large.0 << 16 | large.1 << 1) as u32 | reduced as u32
+            };
+            (if reduced || bilevel || large != (1, 1) { want } else { (0.0, 0.0) }, scale)
+        };
+        let load = || {
+            let res = res.map(|r| &**r);
+            if samples { Image::load_samples(self.doc, s, res, want_arg, scale >> 16 & 1 == 1) } else { Image::load(self.doc, s, res, want_arg) }.map(Arc::new)
         };
         let caches = &self.doc.inner.resources;
         let img = match id {
@@ -1222,8 +1261,8 @@ impl<'a> Interp<'a> {
                 match hit {
                     Some(i) => i,
                     None => {
-                        let i = Image::load(self.doc, s, res.map(|r| &**r), want_arg).map(Arc::new);
-                        let sz = i.as_ref().map(|i| i.data.len()).unwrap_or(0);
+                        let i = load();
+                        let sz = i.as_ref().map_or(0, |i| i.bytes());
                         let mut total = caches.image_bytes.lock().unwrap();
                         let mut map = caches.images.lock().unwrap();
                         if *total + sz > super::cache::IMAGE_CACHE_LIMIT {
@@ -1236,7 +1275,7 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
-            None => Image::load(self.doc, s, res.map(|r| &**r), want_arg).map(Arc::new),
+            None => load(),
         };
         let Some(img) = img else { return };
         self.paint_image(&img);
@@ -1483,34 +1522,30 @@ impl<'a> Interp<'a> {
             let w = font.advance(code, 1);
             let trm = Matrix::new(size * th, 0.0, 0.0, size, 0.0, self.gs.rise).concat(&self.tm).concat(&self.gs.ctm);
             glyphs.push(GlyphPos { code, gid: code, len: 1, trm, adv: w });
-            if self.hidden == 0 && self.gs.mode != 3 && self.gs.mode != 7 && self.depth < MAX_DEPTH {
-                if let Some(Some(name)) = t3.names.get(code as usize) {
-                    let id = t3.char_procs.get(name.as_bytes()).and_then(|p| p.as_ref());
-                    if let Some(proc) = t3.char_procs.get(name.as_bytes()).filter(|_| id.is_none_or(|r| !self.forms.contains(&r))).map(|p| self.doc.resolve(p)) {
-                        if let Some(ps) = proc.as_stream() {
-                            if let Ok(content) = self.doc.decode_stream(ps) {
-                                let gres = t3.resources.clone().or_else(|| res.cloned());
-                                self.save();
-                                self.gs.ctm = t3.matrix.concat(&trm);
-                                let saved_base = self.base_ctm;
-                                self.base_ctm = self.gs.ctm;
-                                let prev_forced = self.forced_color;
-                                let saved_text = (self.tm, self.tlm);
-                                self.depth += 1;
-                                self.forms.extend(id);
-                                self.run(&content, gres.as_ref());
-                                if id.is_some() {
-                                    self.forms.pop();
-                                }
-                                self.depth -= 1;
-                                self.tm = saved_text.0;
-                                self.tlm = saved_text.1;
-                                self.forced_color = prev_forced;
-                                self.base_ctm = saved_base;
-                                self.restore();
-                            }
-                        }
+            let drawn = self.hidden == 0 && self.gs.mode != 3 && self.gs.mode != 7 && self.depth < MAX_DEPTH;
+            let proc = if drawn { t3.glyph(self.doc, code) } else { None };
+            if let Some(p) = proc.filter(|p| (p.shows_text || self.dev.wants_graphics()) && p.id.is_none_or(|r| !self.forms.contains(&r))) {
+                let gres = t3.resources.clone().or_else(|| res.cloned());
+                let m = t3.matrix.concat(&trm);
+                if !self.type3_shape(font.id, code, &p, &m, gres.as_ref()) {
+                    self.save();
+                    self.gs.ctm = m;
+                    let saved_base = self.base_ctm;
+                    self.base_ctm = self.gs.ctm;
+                    let prev_forced = self.forced_color;
+                    let saved_text = (self.tm, self.tlm);
+                    self.depth += 1;
+                    self.forms.extend(p.id);
+                    self.run(&p.content, gres.as_ref());
+                    if p.id.is_some() {
+                        self.forms.pop();
                     }
+                    self.depth -= 1;
+                    self.tm = saved_text.0;
+                    self.tlm = saved_text.1;
+                    self.forced_color = prev_forced;
+                    self.base_ctm = saved_base;
+                    self.restore();
                 }
             }
             let ws = if code == 32 { self.gs.tw } else { 0.0 };
@@ -1521,6 +1556,139 @@ impl<'a> Interp<'a> {
         if self.hidden == 0 {
             self.dev.ignore_text(&run);
         }
+    }
+}
+
+impl Interp<'_> {
+    /// Paints a Type 3 glyph from the picture of its shape, which is made
+    /// when it is first shown at this size and part of a pixel (in
+    /// quarters). Returns whether it is such a glyph.
+    fn type3_shape(&mut self, font: usize, code: u32, p: &GlyphProc, m: &Matrix, res: Option<&Arc<Dict>>) -> bool {
+        const LARGEST: f32 = 256.0;
+        let Some(shape) = p.shape.filter(|_| self.dev.paints_cells() && (self.gs.fill_pat.is_none() || self.forced_color)) else { return false };
+        let Some(ps) = self.solid(false) else { return true };
+        // How far the glyph is from its origin, in units of its own.
+        let far = shape.x0.abs().max(shape.x1.abs()).max(shape.y0.abs()).max(shape.y1.abs());
+        let own = Matrix::new(m.a * far, m.b * far, m.c * far, m.d * far, m.e, m.f);
+        let size = own.a.hypot(own.b).max(own.c.hypot(own.d));
+        if !(size > 0.0 && size <= LARGEST && m.e.abs() < 1e6 && m.f.abs() < 1e6) {
+            return false;
+        }
+        let (e, f) = (m.e + 0.125, m.f + 0.125);
+        let part = |v: f32| ((v - v.floor()) * 4.0) as u8 & 3;
+        let key = GlyphKey { font, gid: code, m: [own.a, own.b, own.c, own.d].map(|v| (v * 256.0).round() as i32), sub: (part(e), part(f)) };
+        let shard = self.doc.inner.resources.glyph_shard(&key);
+        let known = shard.lock().unwrap().get(&key);
+        let bitmap = known.unwrap_or_else(|| {
+            let of = |i: usize| key.m[i] as f32 / 256.0 / far;
+            let at = Matrix::new(of(0), of(1), of(2), of(3), key.sub.0 as f32 / 4.0, key.sub.1 as f32 / 4.0);
+            let b = at.transform_rect(&shape);
+            let mut draw = |room: f32| {
+                let r = Rect::new(b.x0 - room, b.y0 - room, b.x1 + room, b.y1 + room).round_out();
+                let mut dev = DrawDevice::new(Pixmap::new(r, 4, true), None);
+                let mut glyph = Interp::new(self.doc, &mut dev, at, self.oc.clone());
+                glyph.depth = self.depth + 1;
+                glyph.steps = self.steps;
+                glyph.cell_color(Some([0; 3]));
+                glyph.run(&p.content, res);
+                self.steps = glyph.steps;
+                // Only what is painted, and what the painting reads past the end.
+                let pix = dev.finish();
+                let to = pix.painted();
+                (r, pix, to)
+            };
+            // The box may be too small: there is more room when what is
+            // painted comes to its edge.
+            let (mut r, mut pix, mut to) = draw(2.0);
+            if !to.is_empty() && (to.x0 == 0 || to.y0 == 0 || to.x1 == r.width() || to.y1 == r.height()) {
+                (r, pix, to) = draw(size / 4.0 + 2.0);
+            }
+            let w = r.width() as usize;
+            let bitmap = (!to.is_empty()).then(|| {
+                let mut data: Vec<u8> = (to.y0..to.y1).flat_map(|y| pix.data[(y as usize * w + to.x0 as usize) * 4..][..to.width() as usize * 4].chunks_exact(4).map(|p| p[3])).collect();
+                data.extend([0; 8]);
+                Arc::new(GlyphBitmap { x: r.x0 + to.x0, y: r.y0 + to.y0, w: to.width(), h: to.height(), data })
+            });
+            shard.lock().unwrap().insert(key, bitmap.clone());
+            bitmap
+        });
+        if let Some(b) = bitmap {
+            self.dev.fill_shape(&b, e.floor() as i32, f.floor() as i32, &ps);
+        }
+        true
+    }
+
+    /// Paints the cells of a pattern from pictures of one, as many as there
+    /// are parts of a pixel (in quarters) that cells begin at. Returns
+    /// whether that is no more work than drawing them one by one.
+    #[allow(clippy::too_many_arguments)]
+    fn same_cells(&mut self, id: Option<ObjRef>, bbox: &Rect, places: &[Matrix], area: Rect, color: Option<[u8; 3]>, content: &[u8], res: Option<&Arc<Dict>>) -> bool {
+        const MOST_BYTES: usize = 16 << 20;
+        let Some(first) = places.first() else { return true };
+        if res.is_some_and(|r| uses_blend_modes(self.doc, r)) {
+            return false;
+        }
+        let level = (first.b == 0.0 && first.c == 0.0) || (first.a == 0.0 && first.d == 0.0);
+        let part = |v: f32| ((v + 0.125 - (v + 0.125).floor()) * 4.0) as usize & 3;
+        let all = area.round_out();
+        // Only those that are in the area.
+        let places: Vec<&Matrix> = places.iter().filter(|m| !m.transform_rect(bbox).round_out().intersect(&all).is_empty()).collect();
+        let kind = |m: &Matrix| part(m.f) * 4 + part(m.e);
+        let turn = [first.a, first.b, first.c, first.d];
+        let key = |k: usize| id.map(|id| (id, turn.map(f32::to_bits), k, color));
+        let mut pictures: [Option<Arc<Pixmap>>; 16] = std::array::from_fn(|k| self.pictures.get(&key(k)?).cloned());
+        let mut wanted = [false; 16];
+        places.iter().for_each(|m| wanted[kind(m)] = true);
+        let new = (0..16).filter(|&k| wanted[k] && pictures[k].is_none()).count();
+        let at = |k: usize| Matrix::new(first.a, first.b, first.c, first.d, (k % 4) as f32 / 4.0, (k / 4) as f32 / 4.0);
+        // A pixel more on each side: cells end where their own place says.
+        let room = |k: usize| {
+            let b = at(k).transform_rect(bbox).round_out();
+            IRect::new(b.x0 - 1, b.y0 - 1, b.x1 + 1, b.y1 + 1)
+        };
+        let size = room(0);
+        let pixels = size.width() as i64 * size.height() as i64;
+        if new > places.len() || pixels * new as i64 > (all.width() as i64 * all.height() as i64).clamp(1 << 10, 1 << 24) * 2 {
+            return false;
+        }
+        for m in places {
+            let k = kind(m);
+            if pictures[k].is_none() {
+                let mut dev = DrawDevice::new(Pixmap::new(room(k), 4, true), Some(&self.doc.inner.resources));
+                let mut cell = Interp::new(self.doc, &mut dev, at(k), self.oc.clone());
+                cell.depth = self.depth;
+                cell.forms.clone_from(&self.forms);
+                cell.steps = self.steps;
+                cell.cell_color(color);
+                if !level {
+                    let mut clip = Path::new();
+                    clip.rect(bbox.x0, bbox.y0, bbox.width(), bbox.height());
+                    cell.dev.clip_path(&clip, false, &at(k));
+                }
+                cell.run(content, res);
+                self.steps = cell.steps;
+                let picture = Arc::new(dev.finish());
+                if let Some(key) = key(k) {
+                    self.picture_bytes += picture.data.len();
+                    if self.picture_bytes > MOST_BYTES {
+                        self.pictures.clear();
+                        self.picture_bytes = picture.data.len();
+                    }
+                    self.pictures.insert(key, picture.clone());
+                }
+                pictures[k] = Some(picture);
+            }
+            let Some(picture) = &pictures[k] else { continue };
+            let (x, y) = ((m.e + 0.125).floor() as i32, (m.f + 0.125).floor() as i32);
+            let clip = if level {
+                let b = m.transform_rect(bbox);
+                IRect::new(b.x0.round() as i32, b.y0.round() as i32, b.x1.round() as i32, b.y1.round() as i32).intersect(&all)
+            } else {
+                all
+            };
+            self.dev.fill_cell(picture, x + picture.x, y + picture.y, clip);
+        }
+        true
     }
 }
 
@@ -1681,49 +1849,52 @@ fn uses_blend_modes(doc: &Document, res: &Dict) -> bool {
     found
 }
 
-/// Whether a page (or a form XObject or annotation appearance it uses)
-/// turns overprinting on.
-pub fn page_uses_overprint(page: &crate::pdf::page::Page) -> bool {
-    let doc = &page.doc;
-    let mut seen: HashSet<ObjRef> = HashSet::new();
-    fn scan(doc: &Document, res: &Dict, seen: &mut HashSet<ObjRef>, depth: u32) -> bool {
-        if depth > 8 {
-            return false;
+/// Whether resources, or those of what they name, turn overprinting on.
+fn resources_overprint(doc: &Document, res: &Dict, seen: &mut HashSet<ObjRef>, depth: u32) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    if let Some(gd) = doc.dict_get(res, b"ExtGState").as_dict() {
+        for (_, v) in gd.iter() {
+            let d = doc.resolve(v);
+            if let Some(d) = d.as_dict() {
+                if doc.dict_get(d, b"OP").as_bool() == Some(true) || doc.dict_get(d, b"op").as_bool() == Some(true) {
+                    return true;
+                }
+            }
         }
-        if let Some(gd) = doc.dict_get(res, b"ExtGState").as_dict() {
-            for (_, v) in gd.iter() {
-                let d = doc.resolve(v);
-                if let Some(d) = d.as_dict() {
-                    if doc.dict_get(d, b"OP").as_bool() == Some(true) || doc.dict_get(d, b"op").as_bool() == Some(true) {
+    }
+    for cat in [&b"XObject"[..], b"Pattern"] {
+        if let Some(xd) = doc.dict_get(res, cat).as_dict() {
+            for (_, v) in xd.iter() {
+                if let Some(r) = v.as_ref() {
+                    if !seen.insert(r) {
+                        continue;
+                    }
+                }
+                let o = doc.resolve(v);
+                let dict = match &o {
+                    Object::Stream(s) => Some(&s.dict),
+                    Object::Dict(d) => Some(&**d),
+                    _ => None,
+                };
+                if let Some(sub) = dict.and_then(|d| doc.dict_get(d, b"Resources").as_dict_arc()) {
+                    if resources_overprint(doc, &sub, seen, depth + 1) {
                         return true;
                     }
                 }
             }
         }
-        for cat in [&b"XObject"[..], b"Pattern"] {
-            if let Some(xd) = doc.dict_get(res, cat).as_dict() {
-                for (_, v) in xd.iter() {
-                    if let Some(r) = v.as_ref() {
-                        if !seen.insert(r) {
-                            continue;
-                        }
-                    }
-                    let o = doc.resolve(v);
-                    let dict = match &o {
-                        Object::Stream(s) => Some(&s.dict),
-                        Object::Dict(d) => Some(&**d),
-                        _ => None,
-                    };
-                    if let Some(sub) = dict.and_then(|d| doc.dict_get(d, b"Resources").as_dict_arc()) {
-                        if scan(doc, &sub, seen, depth + 1) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
     }
+    false
+}
+
+/// Whether a page (or a form XObject or annotation appearance it uses)
+/// turns overprinting on.
+pub fn page_uses_overprint(page: &crate::pdf::page::Page) -> bool {
+    let doc = &page.doc;
+    let mut seen: HashSet<ObjRef> = HashSet::new();
+    let scan = resources_overprint;
     if let Some(res) = page.resources() {
         if scan(doc, &res, &mut seen, 0) {
             return true;

@@ -128,7 +128,7 @@ fn apply_one(
         b"CCITTFaxDecode" => ccitt::decode(&data, &ccitt_params(params)).0,
         b"DCTDecode" => {
             let ct = params.as_ref().and_then(|d| d.get_int(b"ColorTransform")).map(|v| v != 0);
-            let img = jpeg::decode(&data, &jpeg::DecodeOptions { color_transform: ct, scale_denom: 1 })
+            let img = jpeg::decode(&data, &jpeg::DecodeOptions { color_transform: ct, scale_denom: 1, height: None })
                 .map_err(|e| Error::Other(format!("DCTDecode: {}", e.0)))?;
             img.data
         }

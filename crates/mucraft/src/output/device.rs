@@ -473,7 +473,7 @@ impl<'a> PdfDevice<'a> {
                         let at = |i: usize, j: usize| {
                             let (x, y) = (x0 + (x1 - x0) * i as f32 / N as f32, y0 + (y1 - y0) * j as f32 / N as f32);
                             let p = matrix.transform_xy(x, y);
-                            (p.0, p.1, s.eval_xy(x, y))
+                            (p.0, p.1, s.eval_xy(x, y).map(|v| (v * 255.0 + 0.5) as u8))
                         };
                         (0..N * N)
                             .flat_map(|k| {

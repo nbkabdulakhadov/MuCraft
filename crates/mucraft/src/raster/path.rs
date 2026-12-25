@@ -11,7 +11,7 @@ pub enum Verb {
     Close,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Path {
     pub verbs: Vec<Verb>,
     pub pts: Vec<Point>,
@@ -118,35 +118,25 @@ impl Path {
         self.close();
     }
 
-    /// If the path is a single axis-aligned rectangle, returns it.
+    /// If the path is a single axis-aligned rectangle, returns it: four
+    /// corners, closed or not, the first point said again or not. Moves
+    /// after it draw nothing.
     pub fn as_rect(&self) -> Option<Rect> {
-        let v = &self.verbs;
-        let p = &self.pts;
-        let ok = match v.len() {
-            4 => v[0] == Verb::Move && v[1] == Verb::Line && v[2] == Verb::Line && v[3] == Verb::Line,
-            5 => {
-                v[0] == Verb::Move
-                    && v[1] == Verb::Line
-                    && v[2] == Verb::Line
-                    && v[3] == Verb::Line
-                    && (v[4] == Verb::Close || (v[4] == Verb::Line && p.len() == 5 && p[4] == p[0]))
-            }
-            6 => {
-                v[0] == Verb::Move
-                    && v[1] == Verb::Line
-                    && v[2] == Verb::Line
-                    && v[3] == Verb::Line
-                    && v[4] == Verb::Line
-                    && v[5] == Verb::Close
-                    && p.len() == 5
-                    && p[4] == p[0]
-            }
-            _ => false,
-        };
-        if !ok || p.len() < 4 {
+        let (mut v, mut p) = (&self.verbs[..], &self.pts[..]);
+        while let ([rest @ .., Verb::Move], [pts @ .., _]) = (v, p) {
+            (v, p) = (rest, pts);
+        }
+        if let [rest @ .., Verb::Close] = v {
+            v = rest;
+        }
+        let lines = v.len().wrapping_sub(1);
+        if !(3..=5).contains(&lines) || v[0] != Verb::Move || p.len() != v.len() || v[1..].iter().any(|v| *v != Verb::Line) {
             return None;
         }
-        let (a, b, c, d) = (p[0], p[1], p[2], p[3]);
+        while p.len() > 4 && p[p.len() - 1] == p[0] {
+            p = &p[..p.len() - 1];
+        }
+        let [a, b, c, d] = *p else { return None };
         let horiz_first = a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x;
         let vert_first = a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y;
         if horiz_first || vert_first {
@@ -379,6 +369,18 @@ mod tests {
         let mut p = Path::new();
         p.rect(1.0, 2.0, 3.0, 4.0);
         assert_eq!(p.as_rect(), Some(Rect::new(1.0, 2.0, 4.0, 6.0)));
+        // The first corner said again, and a move after the end.
+        let mut p = Path::new();
+        p.move_to(1.0, 2.0);
+        for (x, y) in [(1.0, 6.0), (4.0, 6.0), (4.0, 2.0), (1.0, 2.0)] {
+            p.line_to(x, y);
+        }
+        assert_eq!(p.as_rect(), Some(Rect::new(1.0, 2.0, 4.0, 6.0)));
+        p.close();
+        p.move_to(9.0, 9.0);
+        assert_eq!(p.as_rect(), Some(Rect::new(1.0, 2.0, 4.0, 6.0)));
+        p.line_to(10.0, 9.0);
+        assert_eq!(p.as_rect(), None);
     }
 
     #[test]

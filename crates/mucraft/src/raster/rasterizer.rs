@@ -4,6 +4,10 @@
 //! contributes to the right of itself; a running prefix sum along each row
 //! then yields exact area coverage. Non-zero winding is approximated by
 //! clamping |sum| to 1 (exact away from edges), even-odd by folding the sum.
+//!
+//! Rows remember which blocks of cells have a deposit: between them the sum,
+//! and so the coverage, stays the same. Large shapes are done in bands of
+//! rows, so that the cells stay in the processor's cache.
 
 use super::path::Path;
 use crate::geom::{IRect, Matrix};
@@ -14,43 +18,49 @@ pub enum FillRule {
     EvenOdd,
 }
 
+/// Cells of a block.
+const BLOCK: usize = 16;
+/// Shapes with more cells than this are done in bands that have about
+/// `BAND` of them.
+const LARGE: usize = 1 << 20;
+const BAND: usize = 1 << 18;
+/// Runs of full coverage from this length on are told apart.
+const RUN: usize = 32;
+
+/// The coverage of pixels that follow each other in a row.
+pub struct Cover<'a> {
+    pub cov: &'a [u8],
+    /// All of them are covered fully.
+    pub full: bool,
+}
+
+#[derive(Default)]
 pub struct Rasterizer {
+    /// Cells of the rows of the shape, or of one band.
     acc: Vec<f32>,
     /// Width of the accumulation rows (bbox width + 2 guard cells).
     stride: usize,
     w: usize,
+    /// Rows of the shape, or of a band.
     h: usize,
     pub bbox: IRect,
-    /// Per-row touched column range.
-    row_min: Vec<u32>,
-    row_max: Vec<u32>,
+    /// For each row a bit for each of its blocks, in `words` numbers.
+    marks: Vec<u64>,
+    words: usize,
     y_min: usize,
     y_max: usize,
-    any: bool,
     cov: Vec<u8>,
-}
-
-impl Default for Rasterizer {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// Bytes of 255.
+    full: Vec<u8>,
+    /// The lines that touch each band of a large shape, and how many bands
+    /// there are (0: the shape is not large).
+    bands: Vec<Vec<[f32; 4]>>,
+    count: usize,
 }
 
 impl Rasterizer {
     pub fn new() -> Self {
-        Rasterizer {
-            acc: Vec::new(),
-            stride: 0,
-            w: 0,
-            h: 0,
-            bbox: IRect::EMPTY,
-            row_min: Vec::new(),
-            row_max: Vec::new(),
-            y_min: usize::MAX,
-            y_max: 0,
-            any: false,
-            cov: Vec::new(),
-        }
+        Self::default()
     }
 
     /// Prepares for rasterizing into the device rectangle `bbox`.
@@ -59,18 +69,26 @@ impl Rasterizer {
         self.w = bbox.width().max(0) as usize;
         self.h = bbox.height().max(0) as usize;
         self.stride = self.w + 2;
+        self.words = self.stride.div_ceil(BLOCK * 64);
+        self.count = 0;
+        if self.stride * self.h > LARGE {
+            let rows = (BAND / self.stride).max(1);
+            self.count = self.h.div_ceil(rows);
+            self.h = rows;
+            if self.bands.len() < self.count {
+                self.bands.resize_with(self.count, Vec::new);
+            }
+        }
+        // Both are kept zeroed between uses.
         let need = self.stride * self.h;
         if self.acc.len() < need {
-            // Buffer is kept zeroed between uses; growing appends zeros.
-            self.acc.resize(need, 0.0);
+            self.acc = vec![0.0; need];
         }
-        if self.row_min.len() < self.h {
-            self.row_min.resize(self.h, u32::MAX);
-            self.row_max.resize(self.h, 0);
+        if self.marks.len() < self.words * self.h {
+            self.marks.resize(self.words * self.h, 0);
         }
         self.y_min = usize::MAX;
         self.y_max = 0;
-        self.any = false;
     }
 
     /// Adds a path transformed by `m` (device space).
@@ -114,12 +132,25 @@ impl Rasterizer {
 
     /// Adds a line in bbox-relative coordinates.
     pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
-        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) || y0 == y1 {
             return;
         }
-        if y0 == y1 {
+        if self.count == 0 {
+            return self.deposit(x0, y0, x1, y1);
+        }
+        let (top, end) = (y0.min(y1), y0.max(y1));
+        if end <= 0.0 || x0.min(x1) >= self.w as f32 {
             return;
         }
+        let first = (top.max(0.0) as usize) / self.h;
+        let last = (end.ceil() as usize - 1) / self.h;
+        for b in self.bands[..self.count].iter_mut().take(last + 1).skip(first) {
+            b.push([x0, y0, x1, y1]);
+        }
+    }
+
+    /// Adds a line to the cells.
+    fn deposit(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
         let (dir, x0, y0, x1, y1) = if y0 < y1 { (1.0f32, x0, y0, x1, y1) } else { (-1.0f32, x1, y1, x0, y0) };
         let h = self.h as f32;
         if y1 <= 0.0 || y0 >= h {
@@ -174,24 +205,20 @@ impl Rasterizer {
         self.seg(x0, y0, x1, y1, dir);
     }
 
+    /// Notes a deposit in the cells from `xa` to `xb` of a row.
     #[inline]
     fn touch(&mut self, y: usize, xa: usize, xb: usize) {
-        if !self.any {
-            self.any = true;
-        }
-        if y < self.y_min {
-            self.y_min = y;
-        }
-        if y > self.y_max {
-            self.y_max = y;
-        }
-        let rmin = &mut self.row_min[y];
-        if (xa as u32) < *rmin {
-            *rmin = xa as u32;
-        }
-        let rmax = &mut self.row_max[y];
-        if (xb as u32) > *rmax {
-            *rmax = xb as u32;
+        self.y_min = self.y_min.min(y);
+        self.y_max = self.y_max.max(y);
+        let (a, b) = (xa / BLOCK, xb / BLOCK);
+        let row = &mut self.marks[y * self.words..(y + 1) * self.words];
+        let (from, to) = (!0u64 << (a % 64), !0u64 >> (63 - b % 64));
+        if a / 64 == b / 64 {
+            row[a / 64] |= from & to;
+        } else {
+            row[a / 64] |= from;
+            row[a / 64 + 1..b / 64].fill(!0);
+            row[b / 64] |= to;
         }
     }
 
@@ -270,87 +297,115 @@ impl Rasterizer {
         }
     }
 
-    /// Converts accumulated areas to coverage and calls
-    /// `span(y, x, coverage)` (device coordinates) for each row with ink.
-    /// Leaves the accumulation buffer zeroed.
-    pub fn render(&mut self, rule: FillRule, span: &mut dyn FnMut(i32, i32, &[u8])) {
-        if !self.any {
+    /// Converts accumulated areas to coverage and calls `span(y, x, coverage)`
+    /// (device coordinates) for the parts of rows that have some, from left to
+    /// right. Leaves the accumulation buffer zeroed.
+    pub fn render(&mut self, rule: FillRule, span: &mut dyn FnMut(i32, i32, Cover)) {
+        if self.cov.len() < self.stride + BLOCK {
+            self.cov.resize(self.stride + BLOCK, 0);
+            self.full.resize(self.stride + BLOCK, 255);
+        }
+        if self.count == 0 {
+            return self.rows(rule, self.bbox.y0, span);
+        }
+        for b in 0..self.count {
+            let mut lines = std::mem::take(&mut self.bands[b]);
+            let top = (b * self.h) as f32;
+            for [x0, y0, x1, y1] in lines.drain(..) {
+                self.deposit(x0, y0 - top, x1, y1 - top);
+            }
+            self.bands[b] = lines;
+            // The last band may be longer than the shape.
+            self.rows(rule, self.bbox.y0 + (b * self.h) as i32, span);
+        }
+    }
+
+    /// The rows that are in the cells, of which the first is `top`.
+    fn rows(&mut self, rule: FillRule, top: i32, span: &mut dyn FnMut(i32, i32, Cover)) {
+        if self.y_min == usize::MAX {
             return;
         }
-        let w = self.w;
-        let stride = self.stride;
-        if self.cov.len() < w {
-            self.cov.resize(w, 0);
-        }
-        let y_end = self.y_max.min(self.h.saturating_sub(1));
-        for y in self.y_min..=y_end {
-            let rmin = self.row_min[y] as usize;
-            if rmin == u32::MAX as usize {
+        let (w, words, left) = (self.w, self.words, self.bbox.x0);
+        for y in self.y_min..=self.y_max.min(self.h - 1) {
+            let device = y as i32 + top;
+            if device >= self.bbox.y1 {
+                self.marks[y * words..(y + 1) * words].fill(0);
+                self.acc[y * self.stride..(y + 1) * self.stride].fill(0.0);
                 continue;
             }
-            let rmax = (self.row_max[y] as usize).min(stride - 1);
-            self.row_min[y] = u32::MAX;
-            self.row_max[y] = 0;
-            let base = y * stride;
-            let row = &mut self.acc[base..base + stride];
+            let row = &mut self.acc[y * self.stride..(y + 1) * self.stride];
+            let (cov, full) = (&mut self.cov[..], &self.full[..]);
+            // Without what is not covered at both ends.
+            let mut emit = |cov: &[u8], x: usize, full: bool| {
+                let Some(a) = cov.iter().position(|c| *c != 0) else { return };
+                let b = cov.iter().rposition(|c| *c != 0).unwrap_or(a);
+                span(device, (x + a) as i32 + left, Cover { cov: &cov[a..=b], full });
+            };
             let mut sum = 0f32;
-            let start = rmin.min(w);
-            let mut first_ink = usize::MAX;
-            let mut last_ink = 0usize;
-            let end = (rmax + 1).min(w);
-            let cov = &mut self.cov;
-            for x in start..end {
-                sum += row[x];
-                row[x] = 0.0;
+            // What is in `cov` and was not given away yet.
+            let (mut from, mut at) = (0, 0);
+            // The coverage stays the same from `at` to `to`.
+            let mut gap = |cov: &mut [u8], at: &mut usize, to: usize, sum: f32| {
+                if to <= *at {
+                    return;
+                }
                 let c = coverage(sum, rule);
-                cov[x] = c;
-                if c != 0 {
-                    if first_ink == usize::MAX {
-                        first_ink = x;
+                if c != 0 && (c != 255 || to - *at < RUN) {
+                    cov[*at..to].fill(c);
+                } else {
+                    emit(&cov[from..*at], from, false);
+                    if c != 0 {
+                        emit(&full[*at..to], *at, true);
                     }
-                    last_ink = x;
+                    from = to;
+                }
+                *at = to;
+            };
+            for k in 0..words {
+                let mut m = std::mem::take(&mut self.marks[y * words + k]);
+                while m != 0 {
+                    let x = (k * 64 + m.trailing_zeros() as usize) * BLOCK;
+                    m &= m - 1;
+                    gap(cov, &mut at, x.min(w), sum);
+                    let mut sums = [0f32; BLOCK];
+                    let cells = &mut row[x..(x + BLOCK).min(self.stride)];
+                    for (s, c) in sums.iter_mut().zip(cells) {
+                        sum += std::mem::take(c);
+                        *s = sum;
+                    }
+                    covers(&sums, rule, (&mut cov[x..x + BLOCK]).try_into().unwrap());
+                    at = (x + BLOCK).min(w);
                 }
             }
-            // Clear guard cells beyond w.
-            for c in row.iter_mut().take(rmax + 1).skip(end) {
-                *c = 0.0;
-            }
-            // After the last touched cell the running sum (and coverage) stays constant.
-            let tail_cov = if end > start { cov[end - 1] } else { 0 };
-            if tail_cov != 0 && end < w {
-                for c in &mut cov[end..w] {
-                    *c = tail_cov;
-                }
-                if first_ink == usize::MAX {
-                    first_ink = end;
-                }
-                last_ink = w - 1;
-            }
-            if first_ink != usize::MAX {
-                span(y as i32 + self.bbox.y0, first_ink as i32 + self.bbox.x0, &cov[first_ink..=last_ink]);
-            }
+            gap(cov, &mut at, w, sum);
+            emit(&cov[from..at], from, false);
         }
-        self.any = false;
         self.y_min = usize::MAX;
         self.y_max = 0;
     }
 }
 
-#[inline]
+/// The coverage of a pixel with this area.
+#[inline(always)]
 fn coverage(sum: f32, rule: FillRule) -> u8 {
     let a = sum.abs();
     let c = match rule {
         FillRule::NonZero => a.min(1.0),
         FillRule::EvenOdd => {
-            let f = a % 2.0;
-            if f > 1.0 {
-                2.0 - f
-            } else {
-                f
-            }
+            let f = a - 2.0 * (a * 0.5) as i32 as f32;
+            f.min(2.0 - f)
         }
     };
     (c * 255.0 + 0.5) as u8
+}
+
+/// The coverage of a block.
+#[inline]
+fn covers(sums: &[f32; BLOCK], rule: FillRule, out: &mut [u8; BLOCK]) {
+    match rule {
+        FillRule::NonZero => out.iter_mut().zip(sums).for_each(|(o, s)| *o = coverage(*s, FillRule::NonZero)),
+        FillRule::EvenOdd => out.iter_mut().zip(sums).for_each(|(o, s)| *o = coverage(*s, FillRule::EvenOdd)),
+    }
 }
 
 #[cfg(test)]
@@ -359,7 +414,7 @@ mod tests {
 
     fn total(r: &mut Rasterizer, rule: FillRule) -> f32 {
         let mut t = 0f32;
-        r.render(rule, &mut |_, _, c| t += c.iter().map(|&v| v as f32 / 255.0).sum::<f32>());
+        r.render(rule, &mut |_, _, c| t += c.cov.iter().map(|&v| v as f32 / 255.0).sum::<f32>());
         t
     }
 
@@ -409,7 +464,7 @@ mod tests {
             let mut rows = 0;
             r.render(FillRule::NonZero, &mut |y, x, c| {
                 let middle = if y1 > y0 { y - 40 } else { 60 - y };
-                assert!((x - middle).abs() <= 2 && c.len() <= 3, "row {y}: from {x}, {} wide", c.len());
+                assert!((x - middle).abs() <= 2 && c.cov.len() <= 3, "row {y}: from {x}, {} wide", c.cov.len());
                 rows += 1;
             });
             assert!((20..=22).contains(&rows), "{rows}");

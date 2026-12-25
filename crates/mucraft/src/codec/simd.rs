@@ -180,14 +180,14 @@ fn idct8(v: [F4; 8]) -> [F4; 8] {
 
 /// 8×8 float AAN inverse DCT of `input` dequantised by `q` (prescaled,
 /// including 1/8) into `out` (row-major).
-pub fn idct8x8(input: &[i32; 64], q: &[f32; 64], out: &mut [f32; 64]) {
+pub fn idct8x8(input: &[i16; 64], q: &[f32; 64], out: &mut [f32; 64]) {
     // Columns, four at a time: vector r holds row r of four columns.
     let mut half = [[F4::splat(0.0); 8]; 2];
     for h in 0..2 {
         let mut v = [F4::splat(0.0); 8];
         for r in 0..8 {
             let o = r * 8 + h * 4;
-            v[r] = F4::from_i32(&input[o..o + 4]) * F4::load(&q[o..o + 4]);
+            v[r] = F4::from_i32(&[input[o], input[o + 1], input[o + 2], input[o + 3]].map(|v| v as i32)) * F4::load(&q[o..o + 4]);
         }
         half[h] = idct8(v);
     }
@@ -244,7 +244,7 @@ pub fn store8x8(ws: &[f32; 64], level: f32, maxv: i32, shift: u32, dst: &mut [u8
 
 /// [`idct8x8`] then [`store8x8`] in one step (AVX2 when the CPU has it,
 /// with the same arithmetic, so the same result).
-pub fn idct8x8_store(input: &[i32; 64], q: &[f32; 64], level: f32, maxv: i32, shift: u32, dst: &mut [u8], stride: usize) {
+pub fn idct8x8_store(input: &[i16; 64], q: &[f32; 64], level: f32, maxv: i32, shift: u32, dst: &mut [u8], stride: usize) {
     #[cfg(target_arch = "x86_64")]
     if shift == 0 && maxv == 255 && dst.len() >= 7 * stride + 8 && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 is present; the 8 rows of 8 at `stride` are in `dst`.
@@ -255,6 +255,30 @@ pub fn idct8x8_store(input: &[i32; 64], q: &[f32; 64], level: f32, maxv: i32, sh
     idct8x8(input, q, &mut ws);
     store8x8(&ws, level, maxv, shift, dst, stride);
 }
+
+/// The means of 2 x 2 samples of what [`idct8x8`] gives, with `level`:
+/// a block of 4 x 4. Two samples of a wave have the mean of one that is as
+/// much lower as `q` is prescaled, taken in their middle; there the fast
+/// waves of a block look like the slow ones.
+pub fn idct4x4(input: &[i16; 64], q: &[f32; 64], level: f32) -> [[f32; 4]; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is present.
+        return unsafe { avx2::idct4x4(input, q, level) };
+    }
+    let four = |b: [f32; 8]| {
+        let b = [b[0], b[1] - b[7], b[2] - b[6], b[3] - b[5]];
+        let (e0, e1) = (b[0] + b[2] * HALF[1], b[0] - b[2] * HALF[1]);
+        let (o0, o1) = (b[1] * HALF[0] + b[3] * HALF[2], b[1] * HALF[2] - b[3] * HALF[0]);
+        [e0 + o0, e1 + o1, e1 - o1, e0 - o0]
+    };
+    let rows: [[f32; 4]; 8] = std::array::from_fn(|r| four(std::array::from_fn(|c| input[r * 8 + c] as f32 * q[r * 8 + c])));
+    let columns: [[f32; 4]; 4] = std::array::from_fn(|c| four(rows.map(|r| r[c])));
+    std::array::from_fn(|y| std::array::from_fn(|x| columns[x][y] + level))
+}
+
+/// The cosines of 1, 2 and 3 eighths of a half turn.
+const HALF: [f32; 3] = [0.923_879_5, std::f32::consts::FRAC_1_SQRT_2, 0.382_683_43];
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
@@ -320,15 +344,56 @@ mod avx2 {
         ]
     }
 
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn row(input: &[i16; 64], q: &[f32; 64], r: usize) -> __m256 {
+        // SAFETY: there are eight rows of eight in both.
+        unsafe {
+            let c = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_loadu_si128(input[r * 8..r * 8 + 8].as_ptr() as *const __m128i)));
+            _mm256_mul_ps(c, _mm256_loadu_ps(q[r * 8..r * 8 + 8].as_ptr()))
+        }
+    }
+
+    /// See `super::idct4x4`.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn idct4x4(input: &[i16; 64], q: &[f32; 64], level: f32) -> [[f32; 4]; 4] {
+        unsafe {
+            let of = |r| row(input, q, r);
+            let pair = |a, b| _mm256_sub_ps(of(a), of(b));
+            let (b0, b1, b2, b3) = (of(0), pair(1, 7), pair(2, 6), pair(3, 5));
+            let [c1, c2, c3] = super::HALF.map(|c| _mm256_set1_ps(c));
+            let (add, sub, mul) = (_mm256_add_ps, _mm256_sub_ps, _mm256_mul_ps);
+            let k = mul(b2, c2);
+            let (e0, e1) = (add(b0, k), sub(b0, k));
+            let (o0, o1) = (add(mul(b1, c1), mul(b3, c3)), sub(mul(b1, c3), mul(b3, c1)));
+            // Each of these rows: its first half, less the other backwards.
+            let keep = _mm_castsi128_ps(_mm_setr_epi32(0, -1, -1, -1));
+            let fold = |r: __m256| {
+                let other = _mm256_extractf128_ps::<1>(r);
+                _mm_sub_ps(_mm256_castps256_ps128(r), _mm_and_ps(_mm_shuffle_ps::<0b01_10_11_00>(other, other), keep))
+            };
+            let (mut b0, mut b1, mut b2, mut b3) = (fold(add(e0, o0)), fold(add(e1, o1)), fold(sub(e1, o1)), fold(sub(e0, o0)));
+            _MM_TRANSPOSE4_PS(&mut b0, &mut b1, &mut b2, &mut b3);
+            let [c1, c2, c3] = super::HALF.map(|c| _mm_set1_ps(c));
+            let (add, sub, mul) = (_mm_add_ps, _mm_sub_ps, _mm_mul_ps);
+            let k = mul(b2, c2);
+            let b0 = add(b0, _mm_set1_ps(level));
+            let (e0, e1) = (add(b0, k), sub(b0, k));
+            let (o0, o1) = (add(mul(b1, c1), mul(b3, c3)), sub(mul(b1, c3), mul(b3, c1)));
+            let mut out = (add(e0, o0), add(e1, o1), sub(e1, o1), sub(e0, o0));
+            _MM_TRANSPOSE4_PS(&mut out.0, &mut out.1, &mut out.2, &mut out.3);
+            std::mem::transmute([out.0, out.1, out.2, out.3])
+        }
+    }
+
     /// Columns (each vector a row of eight), transpose, rows, transpose
     /// back, then round, clamp to bytes and store; 8-bit samples only.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn idct8x8_store(input: &[i32; 64], q: &[f32; 64], level: f32, dst: &mut [u8], stride: usize) {
+    pub unsafe fn idct8x8_store(input: &[i16; 64], q: &[f32; 64], level: f32, dst: &mut [u8], stride: usize) {
         unsafe {
             let mut v = [_mm256_setzero_ps(); 8];
             for (r, v) in v.iter_mut().enumerate() {
-                let c = _mm256_cvtepi32_ps(_mm256_loadu_si256(input.as_ptr().add(r * 8) as *const __m256i));
-                *v = _mm256_mul_ps(c, _mm256_loadu_ps(q.as_ptr().add(r * 8)));
+                *v = row(input, q, r);
             }
             let rows = transpose(idct8(transpose(idct8(v))));
             let lv = _mm256_set1_ps(level);
@@ -554,9 +619,9 @@ mod tests {
     #[test]
     fn idct_matches_reference() {
         // A reference separable IDCT in f64.
-        let mut input = [0i32; 64];
+        let mut input = [0i16; 64];
         for (i, v) in input.iter_mut().enumerate() {
-            *v = ((i * 37 + 11) % 23) as i32 - 11;
+            *v = ((i * 37 + 11) % 23) as i16 - 11;
         }
         // AAN prescale: q = 1/8 · a(u) a(v) with a(0)=1, a(k)=cos(kπ/16)·√2.
         let a = |k: usize| if k == 0 { 1.0 } else { (k as f64 * std::f64::consts::PI / 16.0).cos() * std::f64::consts::SQRT_2 };
@@ -580,6 +645,24 @@ mod tests {
                 }
                 s /= 4.0;
                 assert!((out[y * 8 + x] as f64 - s).abs() < 1e-3, "({x},{y}) {} vs {s}", out[y * 8 + x]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_of_half_the_size() {
+        for only in [None, Some(0), Some(4), Some(7), Some(9), Some(37), Some(63)] {
+            let input: [i16; 64] = std::array::from_fn(|i| if only.is_none_or(|k| k == i) { (i * 37 % 41) as i16 * 9 - 170 } else { 0 });
+            let a = |k: usize| if k == 0 { 1.0 } else { (k as f32 * std::f32::consts::PI / 16.0).cos() * std::f32::consts::SQRT_2 };
+            let q: [f32; 64] = std::array::from_fn(|i| a(i / 8) * a(i % 8) / 8.0);
+            let mut all = [0f32; 64];
+            idct8x8(&input, &q, &mut all);
+            for (y, row) in idct4x4(&input, &q, 128.0).iter().enumerate() {
+                for (x, v) in row.iter().enumerate() {
+                    let i = y * 16 + x * 2;
+                    let mean = (all[i] + all[i + 1] + all[i + 8] + all[i + 9]) / 4.0 + 128.0;
+                    assert!((v - mean).abs() < 0.01, "{only:?} ({x}, {y}): {v}, not {mean}");
+                }
             }
         }
     }

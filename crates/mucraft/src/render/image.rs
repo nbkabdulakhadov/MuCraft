@@ -1,12 +1,15 @@
 //! Image XObjects and inline images (ISO 32000-1 §8.9): decoding, colour
 //! conversion, stencil / colour-key / soft masks.
 
-use super::colorspace::{cmyk8_to_rgb8, ColorSpace};
+use super::colorspace::ColorSpace;
+use super::icc::{default_cmyk, IccTransform};
+use super::sample::premultiply;
 use crate::codec::{ccitt, jbig2, jpeg, jpx, par_bands};
 use crate::pdf::document::Document;
 use crate::pdf::object::{Dict, Object, Stream};
 use crate::pdf::stream::{self, ImageCodec};
-use std::collections::HashMap;
+use crate::util::wide;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// A decoded image ready for painting.
@@ -23,6 +26,76 @@ pub struct Image {
     pub interpolate: bool,
     /// The image file it was decoded from, where that can be used instead.
     pub file: Option<Arc<Vec<u8>>>,
+    /// What `data` lacks yet to be as said above. Only images for devices
+    /// that take samples have it.
+    pub extra: Option<Arc<Extra>>,
+}
+
+/// What stands between the samples of an image and its colours.
+pub struct Extra {
+    /// What the samples, of `n` bytes a pixel, are.
+    pub colors: Colors,
+    /// Gray levels that say how opaque the image is, at their own size.
+    pub mask: Option<Image>,
+}
+
+/// What samples are.
+pub enum Colors {
+    /// Colours already.
+    Own,
+    /// Numbers of these.
+    Table(Box<[[u8; 3]; 256]>),
+    /// Colours of a profile.
+    Icc(Arc<IccTransform>),
+    /// Bits, those of each row from a byte of their own on: what clear and
+    /// set ones are, of which the first `n` bytes (one or three) count.
+    Bits { two: [[u8; 3]; 2], n: usize },
+}
+
+impl Colors {
+    /// The colours of samples of `n` bytes a pixel, three bytes each; as
+    /// they are where they need no change.
+    pub fn of(&self, px: &[u8], n: usize, out: &mut [u8]) {
+        match self {
+            Colors::Own => out[..px.len()].copy_from_slice(px),
+            Colors::Table(t) => {
+                for (o, &v) in out.chunks_exact_mut(3).zip(px) {
+                    o.copy_from_slice(&t[v as usize]);
+                }
+            }
+            Colors::Icc(t) => t.row(px, n, out),
+            Colors::Bits { two, n } => spread(px, 0..out.len() / n, two, *n, out),
+        }
+    }
+}
+
+/// What the bits `cols` of a row are, `n` bytes each.
+pub(super) fn spread(bits: &[u8], cols: std::ops::Range<usize>, two: &[[u8; 3]; 2], n: usize, out: &mut [u8]) {
+    /// All bits of a byte where a bit is set, in the order of the pixels.
+    static WIDE: [u64; 256] = {
+        let mut t = [0; 256];
+        let mut i = 0;
+        while i < 256 * 8 {
+            if i / 8 >> (7 - i % 8) & 1 == 1 {
+                t[i / 8] |= 0xFF << (8 * (i % 8));
+            }
+            i += 1;
+        }
+        t
+    };
+    let bit = |i: usize| (bits[i / 8] >> (7 - i % 8) & 1) as usize;
+    if n == 3 {
+        out.as_chunks_mut::<3>().0.iter_mut().zip(cols).for_each(|(o, i)| *o = two[bit(i)]);
+        return;
+    }
+    let head = (cols.start.next_multiple_of(8) - cols.start).min(cols.len());
+    let (first, rest) = out[..cols.len()].split_at_mut(head);
+    first.iter_mut().zip(cols.start..).for_each(|(o, i)| *o = two[bit(i)][0]);
+    let (whole, last) = rest.as_chunks_mut::<8>();
+    let at = (cols.start + head) / 8;
+    let (clear, change) = (u64::from_ne_bytes([two[0][0]; 8]), u64::from_ne_bytes([two[0][0] ^ two[1][0]; 8]));
+    whole.iter_mut().zip(&bits[at..]).for_each(|(o, b)| *o = (clear ^ WIDE[*b as usize] & change).to_le_bytes());
+    last.iter_mut().zip(cols.end - cols.end % 8..).for_each(|(o, i)| *o = two[bit(i)][0]);
 }
 
 impl std::fmt::Debug for Image {
@@ -35,6 +108,58 @@ impl Image {
     /// To be painted with the current colour.
     pub fn is_stencil(&self) -> bool {
         self.n == 1 && !self.gray
+    }
+
+    /// The memory its pixels take.
+    pub fn bytes(&self) -> usize {
+        self.data.len() + self.extra.as_ref().and_then(|e| e.mask.as_ref()).map_or(0, |m| m.data.len())
+    }
+
+    fn new(w: usize, h: usize, n: usize, gray: bool, data: Vec<u8>, interpolate: bool) -> Image {
+        Image { w: w as u32, h: h as u32, n: n as u8, gray, data: Arc::new(data), interpolate, file: None, extra: None }
+    }
+
+    /// One of bits, of which clear and set ones are `two`; rows that there
+    /// are not are clear.
+    fn of_bits(mut bits: Vec<u8>, w: usize, h: usize, two: [[u8; 3]; 2], interpolate: bool) -> Image {
+        bits.resize(w.div_ceil(8) * h, 0);
+        let n = if two.iter().all(|c| c[0] == c[1] && c[1] == c[2]) { 1 } else { 3 };
+        Image { extra: Some(Arc::new(Extra { colors: Colors::Bits { two, n }, mask: None })), ..Image::new(w, h, 1, true, bits, interpolate) }
+    }
+
+    /// With what `data` lacks worked in: opaque colours, or premultiplied
+    /// ones as large as the larger of the image and its mask, but for each
+    /// of them no larger than `want` needs.
+    fn whole(self, want: (f32, f32)) -> Image {
+        let Some(extra) = self.extra.clone() else { return self };
+        let (mut w, mut h, n) = (self.w as usize, self.h as usize, self.n as usize);
+        let (mut px, n) = match &extra.colors {
+            Colors::Own => (Cow::Borrowed(&self.data[..]), n),
+            Colors::Bits { two, n } => {
+                let (row, mut px) = (w.div_ceil(8), vec![0u8; w * h * n]);
+                par_bands(&mut px, w * n, (1usize << 16).div_ceil(w.max(1)), |first, band| {
+                    band.chunks_exact_mut(w * n).zip(self.data[first * row..].chunks_exact(row)).for_each(|(o, bits)| spread(bits, 0..w, two, *n, o));
+                });
+                (Cow::Owned(px), *n)
+            }
+            c => {
+                let mut rgb = vec![0u8; w * h * 3];
+                par_bands(&mut rgb, 3, 1 << 15, |first, band| c.of(&self.data[first * n..first * n + band.len() / 3 * n], n, band));
+                (Cow::Owned(rgb), 3)
+            }
+        };
+        let Some(m) = extra.mask.clone().map(|m| m.whole((0.0, 0.0))) else { return Image { n: n as u8, gray: n == 1 && self.gray, data: Arc::new(px.into_owned()), extra: None, ..self } };
+        // Scans have pictures of few pixels behind masks of many: what is
+        // shown has as many as it has room for.
+        let (mw, mh) = (m.w as usize, m.h as usize);
+        let room = |m: usize, want: f32, own: usize| own.max(if want > 0.0 { m.min(want.ceil() as usize) } else { m });
+        let (tw, th) = (room(mw, want.0, w), room(mh, want.1, h));
+        if (tw, th) != (w, h) {
+            px = Cow::Owned(resize(&px, w, h, tw, th, n));
+            (w, h) = (tw, th);
+        }
+        let a = if (mw, mh) == (w, h) { Cow::Borrowed(&m.data[..]) } else { Cow::Owned(resize(&m.data, mw, mh, w, h, 1)) };
+        Image { extra: None, ..Image::new(w, h, 4, false, with_alpha(&px, n, &a), self.interpolate) }
     }
 }
 
@@ -158,6 +283,46 @@ fn shrink_n<const N: usize>(px: &[u8], w: usize, fx: usize, fy: usize, out: &mut
     }
 }
 
+wide! {
+    /// Adds one digit of binary numbers to another, one number for each bit;
+    /// what is to be added to the next digit is left in `carry`.
+    fn add_bits(digit: &mut [u8], carry: &mut [u8]) {
+        for (d, c) in digit.iter_mut().zip(carry) {
+            (*d, *c) = (*d ^ *c, *d & *c);
+        }
+    }
+}
+
+/// Adds the set bits of each `fx` bits of `line`, times two to the `k`, to
+/// `acc`. Eight more bytes are read than have bits.
+fn windows(line: &[u8], fx: usize, k: u32, acc: &mut [u16]) {
+    #[inline(always)]
+    fn go(line: &[u8], fx: usize, k: u32, acc: &mut [u16]) {
+        for (x, o) in acc.iter_mut().enumerate() {
+            let (mut bit, mut left, mut sum) = (x * fx, fx, 0);
+            while left > 0 {
+                let n = left.min(56);
+                let Some(word) = line.get(bit / 8..).and_then(|l| l.first_chunk()) else { break };
+                sum += (u64::from_be_bytes(*word) << (bit % 8) >> (64 - n)).count_ones();
+                (bit, left) = (bit + n, left - n);
+            }
+            *o += (sum << k) as u16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "popcnt,bmi2")]
+        fn quick(line: &[u8], fx: usize, k: u32, acc: &mut [u16]) {
+            go(line, fx, k, acc);
+        }
+        if std::arch::is_x86_feature_detected!("popcnt") && std::arch::is_x86_feature_detected!("bmi2") {
+            // SAFETY: the processor has both.
+            return unsafe { quick(line, fx, k, acc) };
+        }
+    }
+    go(line, fx, k, acc);
+}
+
 /// The set bits in each block of `fx` x `fy` pixels (at most 2^16) of a
 /// packed bitmap: calls `f(row of blocks, counts, its pixels)` on all cores.
 fn count_bits<const N: usize>(data: &[u8], w: usize, h: usize, fx: usize, fy: usize, f: &(dyn Fn(usize, &[u16], &mut [u8]) + Sync)) -> Vec<u8> {
@@ -184,7 +349,10 @@ fn count_bits<const N: usize>(data: &[u8], w: usize, h: usize, fx: usize, fy: us
         let mut line = vec![0u8; stride + 8];
         let mut acc = vec![0u16; ow];
         // Counts of a few rows at a time fit in bytes.
-        let mut small = vec![0u8; stride * 8];
+        let mut small = vec![0u8; if matches!(fx, 1 | 2 | 4) { stride * 8 } else { 0 }];
+        // Or in bits: how often each pixel is set in up to 63 rows, as the
+        // digits of the number, the ones first.
+        let mut digits = vec![0u8; if matches!(fx, 1 | 2 | 4) { 0 } else { line.len() * 6 }];
         for (k, out) in band.chunks_exact_mut(ow * N).enumerate() {
             let rows = (first + k) * fy..((first + k + 1) * fy).min(h);
             acc.fill(0);
@@ -219,16 +387,16 @@ fn count_bits<const N: usize>(data: &[u8], w: usize, h: usize, fx: usize, fy: us
                             o[1] += c[2] + c[3];
                         }
                     }
-                    3..=56 => {
-                        for (x, o) in acc.iter_mut().enumerate() {
-                            let bit = x * fx;
-                            let word = u64::from_be_bytes(line[bit / 8..bit / 8 + 8].try_into().unwrap());
-                            *o += (word << (bit % 8) >> (64 - fx)).count_ones() as u16;
-                        }
-                    }
                     _ => {
-                        for (x, o) in acc.iter_mut().enumerate() {
-                            *o += (x * fx..((x + 1) * fx).min(w)).map(|b| (line[b / 8] >> (7 - b % 8) & 1) as u16).sum::<u16>();
+                        let count = n % 63 + 1;
+                        for digit in digits.chunks_exact_mut(line.len()).take(count.ilog2() as usize + 1) {
+                            add_bits(digit, &mut line);
+                        }
+                        if count == 63 || y + 1 == rows.end {
+                            for (k, digit) in digits.chunks_exact_mut(line.len()).enumerate().take(count.ilog2() as usize + 1) {
+                                windows(digit, fx, k as u32, &mut acc);
+                                digit.fill(0);
+                            }
                         }
                     }
                 }
@@ -246,7 +414,7 @@ fn count_bits<const N: usize>(data: &[u8], w: usize, h: usize, fx: usize, fy: us
 
 /// A packed bitmap averaged down by `fx` x `fy`, with `c[0]` and `c[1]` the
 /// colours of its clear and set bits.
-fn shrink_bits<const N: usize>(data: &[u8], w: usize, h: usize, fx: usize, fy: usize, c: [[u8; N]; 2]) -> (Vec<u8>, usize, usize) {
+pub(super) fn shrink_bits<const N: usize>(data: &[u8], w: usize, h: usize, fx: usize, fy: usize, c: [[u8; N]; 2]) -> (Vec<u8>, usize, usize) {
     let (ow, oh) = (w.div_ceil(fx), h.div_ceil(fy));
     // The colours for every count out of `n`.
     let mix = |n: usize| -> Vec<[u8; N]> {
@@ -291,7 +459,7 @@ struct Raw {
     jpx_alpha: Option<Vec<u8>>,
 }
 
-fn decode_raw(doc: &Document, d: &Dict, data: Vec<u8>, codec: Option<ImageCodec>, is_mask: bool, want: (f32, f32)) -> Option<Raw> {
+fn decode_raw(doc: &Document, d: &Dict, data: Vec<u8>, codec: Option<ImageCodec>, is_mask: bool, want: (f32, f32), enough: f32) -> Option<Raw> {
     let mut w = doc.resolve(&get_any(doc, d, &[b"Width", b"W"])).as_int().unwrap_or(0).max(0) as usize;
     let mut h = doc.resolve(&get_any(doc, d, &[b"Height", b"H"])).as_int().unwrap_or(0).max(0) as usize;
     let mut bpc = if is_mask { 1 } else { get_any(doc, d, &[b"BitsPerComponent", b"BPC"]).as_int().unwrap_or(8) as u32 };
@@ -300,27 +468,29 @@ fn decode_raw(doc: &Document, d: &Dict, data: Vec<u8>, codec: Option<ImageCodec>
     }
     match codec {
         Some(ImageCodec::Dct { color_transform }) => {
-            let info = jpeg::read_info(&data).ok();
+            let info = jpeg::read_info(&data).ok().map(|mut i| {
+                if i.height == 0xFFFF && h > 0 {
+                    i.height = i.height.min(h as u32);
+                }
+                i
+            });
             let mut denom = 1u8;
             if let Some(i) = &info {
                 if want.0 > 0.0 && (i.width as f32 / 8.0) >= want.0 * 1.25 && (i.height as f32 / 8.0) >= want.1 * 1.25 {
                     denom = 8;
+                } else if want.0 > 0.0 {
+                    let fits = |d: u8| i.width as f32 / d as f32 >= want.0 * enough && i.height as f32 / d as f32 >= want.1 * enough;
+                    denom = [8, 4, 2, 1].into_iter().find(|&d| fits(d)).unwrap_or(1);
                 }
             }
-            let img = match jpeg::decode(&data, &jpeg::DecodeOptions { color_transform, scale_denom: denom }) {
+            let img = match jpeg::decode(&data, &jpeg::DecodeOptions { color_transform, scale_denom: denom, height: u16::try_from(h).ok() }) {
                 Ok(i) => i,
                 Err(e) => {
                     doc.warn(format!("an image said to be JPEG is none: {}", e.0));
                     return None;
                 }
             };
-            let (jw, mut jh, comps, mut samples) = (img.width as usize, img.height as usize, img.components as usize, img.data);
-            // The greatest height there is stands for one not known when the
-            // file was begun.
-            if denom == 1 && jh == 0xFFFF && h > 0 && h < jh {
-                jh = h;
-                samples.truncate(jw * jh * comps);
-            }
+            let (jw, jh, comps, samples) = (img.width as usize, img.height as usize, img.components as usize, img.data);
             Some(Raw {
                 w: jw,
                 h: jh,
@@ -333,7 +503,9 @@ fn decode_raw(doc: &Document, d: &Dict, data: Vec<u8>, codec: Option<ImageCodec>
             })
         }
         Some(ImageCodec::Jpx) => {
-            let img = match jpx::decode(&data, &jpx::JpxOptions::default()) {
+            let fits = |r: u8| want.0 > 0.0 && (w >> r) as f32 >= want.0 * enough && (h >> r) as f32 >= want.1 * enough;
+            let reduce = (1..=5).rev().find(|&r| fits(r)).unwrap_or(0);
+            let img = match jpx::decode(&data, &jpx::JpxOptions { reduce }) {
                 Ok(i) => i,
                 Err(e) => {
                     doc.warn(format!("an image said to be JPEG 2000 is none: {}", e.0));
@@ -402,7 +574,7 @@ pub(crate) fn samples(doc: &Document, s: &Stream) -> Option<Samples> {
     let (data, codec) = stream::decode(doc, s, true).ok()?;
     let d = &s.dict;
     let jpeg = matches!(codec, Some(ImageCodec::Dct { .. }));
-    let mut raw = decode_raw(doc, d, data, codec, false, (0.0, 0.0))?;
+    let mut raw = decode_raw(doc, d, data, codec, false, (0.0, 0.0), f32::INFINITY)?;
     if raw.jpx_alpha.is_some() || (raw.w as u64) * (raw.h as u64) > MAX_SAMPLES {
         return None;
     }
@@ -446,17 +618,41 @@ impl Image {
     /// Loads an image XObject. `want` is its approximate device size (for
     /// reduced-resolution decoding), `res` resources for named colour spaces.
     pub fn load(doc: &Document, s: &Stream, res: Option<&Dict>, want: (f32, f32)) -> Option<Image> {
-        if let Some(img) = Self::load_large(doc, s, &s.dict, res, want, 0) {
+        Self::load_as(doc, s, res, want, Goal::Whole).map(|i| i.whole(want))
+    }
+
+    /// The samples of an image XObject, averaged down where the device has
+    /// far fewer pixels, and what makes colours of them. With `exact` a
+    /// whole number of them is a pixel of the device.
+    pub fn load_samples(doc: &Document, s: &Stream, res: Option<&Dict>, want: (f32, f32), exact: bool) -> Option<Image> {
+        Self::load_as(doc, s, res, want, Goal::Samples { exact })
+    }
+
+    fn load_as(doc: &Document, s: &Stream, res: Option<&Dict>, want: (f32, f32), goal: Goal) -> Option<Image> {
+        if let Some(img) = Self::load_large(doc, s, &s.dict, res, want, goal) {
             return Some(img);
         }
         let (data, codec) = stream::decode(doc, s, true).ok()?;
-        Self::build(doc, &s.dict, data, codec, res, want, 0)
+        Self::build(doc, &s.dict, data, codec, res, want, goal)
+    }
+
+    /// The size of an image, or of its mask where that is larger.
+    pub fn full_size(doc: &Document, d: &Dict) -> (f32, f32) {
+        let of = |d: &Dict| [b"Width".as_slice(), b"Height"].map(|k| doc.dict_get_int(d, k).unwrap_or(0).max(0) as f32);
+        let mut size = of(d);
+        for k in [b"SMask".as_slice(), b"Mask"] {
+            if let Object::Stream(m) = doc.dict_get(d, k) {
+                let m = of(&m.dict);
+                size = [size[0].max(m[0]), size[1].max(m[1])];
+            }
+        }
+        size.into()
     }
 
     /// A large image averaged down as its rows are read, never holding all
     /// of them. None where it is not large, drawn at its size or a picture
     /// of a codec. `d` stands for the dictionary of `s`.
-    fn load_large(doc: &Document, s: &Stream, d: &Dict, res: Option<&Dict>, want: (f32, f32), depth: u32) -> Option<Image> {
+    fn load_large(doc: &Document, s: &Stream, d: &Dict, res: Option<&Dict>, want: (f32, f32), goal: Goal) -> Option<Image> {
         let size = |k: &[u8]| doc.dict_get_int(d, k).unwrap_or(0).max(0) as usize;
         let (w, h) = (size(b"Width"), size(b"Height"));
         let (fx, fy) = large_shrink(w, h, want);
@@ -478,7 +674,7 @@ impl Image {
             let mut d = d.clone();
             d.set(b"Width", Object::Int(w as i64));
             d.set(b"Height", Object::Int(rows as i64));
-            Self::build(doc, &d, data, None, res, (0.0, 0.0), 1)
+            Self::build(doc, &d, data, None, res, (0.0, 0.0), Goal::Mask).map(|i| i.whole((0.0, 0.0)))
         };
         let (tw, th) = (w.div_ceil(fx), h.div_ceil(fy));
         let mut out: Vec<u8> = Vec::new();
@@ -514,30 +710,45 @@ impl Image {
             let zero = band(vec![0; (comps * bpc).div_ceil(8)], 1, 1)?;
             out.extend(zero.data.iter().copied().cycle().take(full - out.len()));
         }
-        let img = Image { w: tw as u32, h: th as u32, n, gray, data: Arc::new(out), interpolate, file: None };
-        if depth > 0 {
-            return Some(img);
-        }
-        let (mask, stencil) = match (doc.dict_get(d, b"SMask"), doc.dict_get(d, b"Mask")) {
-            (Object::Stream(m), _) => (m, false),
-            (_, Object::Stream(m)) => (m, true),
-            _ => return Some(img),
+        let img = Image::new(tw, th, n as usize, gray, out, interpolate);
+        Some(img.masked(doc, d, want, goal, None))
+    }
+
+    /// With the mask that its dictionary has, or this one.
+    fn masked(self, doc: &Document, d: &Dict, want: (f32, f32), goal: Goal, own: Option<Image>) -> Image {
+        // The mask is averaged down by itself, or then to the size of all.
+        let size = if matches!(goal, Goal::Samples { .. }) || self.w as u64 * self.h as u64 > LARGE { want } else { (0.0, 0.0) };
+        let mask = match (d.get_nn(b"SMask").map(|o| doc.resolve(o)), d.get_nn(b"Mask").map(|o| doc.resolve(o))) {
+            _ if goal == Goal::Mask => None,
+            (Some(Object::Stream(m)), _) => load_alpha(doc, &m, false, size, goal),
+            (None, Some(Object::Stream(m))) => load_alpha(doc, &m, true, size, goal),
+            _ => None,
         };
-        let Some((mw, mh, m)) = load_alpha(doc, &mask, stencil, want) else { return Some(img) };
-        let a = resize(&m, mw, mh, tw, th, 1);
-        Some(Image { n: 4, gray: false, data: Arc::new(with_alpha(&img.data, n as usize, &a)), ..img })
+        let Some(m) = mask.or(own) else { return self };
+        let colors = match self.extra.and_then(Arc::into_inner) {
+            Some(e) => e.colors,
+            None => Colors::Own,
+        };
+        Image { extra: Some(Arc::new(Extra { colors, mask: Some(m) })), ..self }
     }
 
     /// Inline image (dict with abbreviated keys + undecoded data).
     pub fn load_inline(doc: &Document, d: &Dict, raw: Vec<u8>, res: Option<&Dict>) -> Option<Image> {
         let (data, codec) = stream::decode_with_dict(doc, d, raw, true).ok()?;
-        Self::build(doc, d, data, codec, res, (0.0, 0.0), 0)
+        Self::build(doc, d, data, codec, res, (0.0, 0.0), Goal::Whole).map(|i| i.whole((0.0, 0.0)))
     }
 
-    fn build(doc: &Document, d: &Dict, data: Vec<u8>, codec: Option<ImageCodec>, res: Option<&Dict>, want: (f32, f32), depth: u32) -> Option<Image> {
+    fn build(doc: &Document, d: &Dict, data: Vec<u8>, codec: Option<ImageCodec>, res: Option<&Dict>, want: (f32, f32), goal: Goal) -> Option<Image> {
         let is_mask = get_any(doc, d, &[b"ImageMask", b"IM"]).as_bool().unwrap_or(false);
         let interpolate = get_any(doc, d, &[b"Interpolate", b"I"]).as_bool().unwrap_or(false);
-        let mut raw = decode_raw(doc, d, data, codec, is_mask, want)?;
+        // A picture may lose half its pixels each way where two and more are
+        // left for one of the device, or just one.
+        let enough = match goal {
+            Goal::Samples { exact: true } => 0.98,
+            Goal::Whole => f32::INFINITY,
+            _ => 1.96,
+        };
+        let mut raw = decode_raw(doc, d, data, codec, is_mask, want, enough)?;
         let decode_arr: Option<Vec<f32>> = get_any(doc, d, &[b"Decode", b"D"]).as_array().map(|a| a.iter().map(|x| doc.resolve(x).as_f32().unwrap_or(0.0)).collect());
         // Bilevel ones that are averaged down are never unpacked.
         let (fx, fy) = if raw.packed && raw.bpc == 1 { bilevel_shrink(raw.w, raw.h, want) } else { (1, 1) };
@@ -550,13 +761,15 @@ impl Image {
             let (fx, fy) = bilevel_shrink(raw.w, raw.h, want);
             if raw.packed && fx * fy > 1 {
                 let (alpha, w, h) = shrink_bits(&raw.samples, raw.w, raw.h, fx, fy, [[clear], [set]]);
-                return Some(Image { w: w as u32, h: h as u32, n: 1, gray: false, data: Arc::new(alpha), interpolate, file: None });
+                return Some(Image::new(w, h, 1, false, alpha, interpolate));
             }
             if raw.packed {
-                raw.samples = unpack(std::mem::take(&mut raw.samples), raw.w, raw.h, 1, 1);
+                let img = Image::of_bits(raw.samples, raw.w, raw.h, [[clear; 3], [set; 3]], interpolate);
+                let img = Image { gray: false, ..img };
+                return Some(if goal == Goal::Whole { img.whole((0.0, 0.0)) } else { img });
             }
-            let alpha: Vec<u8> = raw.samples.iter().map(|&s| if s == 0 { clear } else { set }).collect();
-            return Some(Image { w: raw.w as u32, h: raw.h as u32, n: 1, gray: false, data: Arc::new(alpha), interpolate, file: None });
+            let alpha = raw.samples.iter().map(|&s| if s == 0 { clear } else { set }).collect();
+            return Some(Image::new(raw.w, raw.h, 1, false, alpha, interpolate));
         }
         // Colour space.
         let cs_obj = get_any(doc, d, &[b"ColorSpace", b"CS"]);
@@ -594,12 +807,17 @@ impl Image {
         }
         let shrink = match bilevel_shrink(raw.w, raw.h, want) {
             (1, 1) => None,
-            f => (raw.packed && raw.bpc == 1 && ncomp == 1 && d.get_nn(b"SMask").is_none() && d.get_nn(b"Mask").is_none()).then_some(f),
+            f => (raw.packed && raw.bpc == 1 && ncomp == 1 && (matches!(goal, Goal::Samples { .. }) || d.get_nn(b"SMask").is_none() && d.get_nn(b"Mask").is_none())).then_some(f),
         };
         if shrink.is_none() && raw.w as u64 * raw.h as u64 > MAX_SAMPLES {
             return None;
         }
-        if raw.packed && shrink.is_none() {
+        let keys = if d.get_nn(b"SMask").is_none() { d.get_nn(b"Mask").map(|o| doc.resolve(o)) } else { None };
+        let keys = keys.as_ref().and_then(|m| m.as_array());
+        let shrink = shrink.filter(|_| keys.is_none());
+        // Bits are unpacked to gray levels at once further down.
+        let bits = raw.packed && raw.bpc == 1 && ncomp == 1 && keys.is_none();
+        if raw.packed && shrink.is_none() && !bits {
             raw.samples = unpack(std::mem::take(&mut raw.samples), raw.w, raw.h, ncomp, raw.bpc);
         }
         let (w, h) = (raw.w, raw.h);
@@ -620,204 +838,144 @@ impl Image {
                 cs.table_1d(decode[0], maxv)
             }
         };
-        if let Some((fx, fy)) = shrink {
+        if bits {
             let t = table_1();
-            if t.iter().all(|c| c[0] == c[1] && c[1] == c[2]) {
-                let (px, w, h) = shrink_bits(&raw.samples, w, h, fx, fy, [[t[0][0]], [t[1][0]]]);
-                return Some(Image { w: w as u32, h: h as u32, n: 1, gray: true, data: Arc::new(px), interpolate, file: None });
-            }
-            let (rgb, w, h) = shrink_bits(&raw.samples, w, h, fx, fy, [t[0], t[1]]);
-            return Some(Image { w: w as u32, h: h as u32, n: 3, gray: false, data: Arc::new(rgb), interpolate, file: None });
-        }
-        // The raw samples are looked at again for a colour key.
-        let keyed = d.get_nn(b"SMask").is_none() && matches!(d.get_nn(b"Mask").map(|o| doc.resolve(o)), Some(Object::Array(_)));
-        let mut take = || if keyed { raw.samples.clone() } else { std::mem::take(&mut raw.samples) };
-        // Converts all pixels, on all cores.
-        let convert = |s: &[u8], f: &(dyn Fn(&[u8], &mut [u8]) + Sync)| {
-            let mut rgb = vec![0u8; npix * 3];
-            par_bands(&mut rgb, 3, 1 << 15, |first, band| f(&s[first * ncomp..], band));
-            rgb
-        };
-        let mut gray = false;
-        let rgb = match (&*cs, default_decode && maxv == 255) {
-            (ColorSpace::Rgb, true) => {
-                let mut v = take();
-                v.resize(npix * 3, 0);
-                v
-            }
-            (ColorSpace::Gray, true) => {
-                gray = true;
-                let mut v = take();
-                v.resize(npix, 0);
-                v
-            }
-            (ColorSpace::Cmyk, true) => convert(&raw.samples, &|s, out| {
-                for (o, p) in out.chunks_exact_mut(3).zip(s.chunks_exact(4)) {
-                    o.copy_from_slice(&cmyk8_to_rgb8(p[0], p[1], p[2], p[3]));
+            let gray = t.iter().all(|c| c[0] == c[1] && c[1] == c[2]);
+            let img = match shrink {
+                Some((fx, fy)) if gray => {
+                    let (px, w, h) = shrink_bits(&raw.samples, w, h, fx, fy, [[t[0][0]], [t[1][0]]]);
+                    Image::new(w, h, 1, true, px, interpolate)
                 }
-            }),
+                Some((fx, fy)) => {
+                    let (rgb, w, h) = shrink_bits(&raw.samples, w, h, fx, fy, [t[0], t[1]]);
+                    Image::new(w, h, 3, false, rgb, interpolate)
+                }
+                None => Image::of_bits(raw.samples, w, h, [t[0], t[1]], interpolate),
+            };
+            return Some(img.masked(doc, d, want, goal, None));
+        }
+        raw.samples.resize(npix * ncomp, 0);
+        // What a colour key leaves out.
+        let mut alpha: Option<Vec<u8>> = raw.jpx_alpha.filter(|a| a.len() == npix);
+        if let Some(ranges) = keys {
+            let r: Vec<u32> = ranges.iter().map(|x| doc.resolve(x).as_int().unwrap_or(0).max(0) as u32).collect();
+            if r.len() >= 2 * ncomp {
+                let shift = if bpc == 16 { 8 } else { 0 };
+                let within: Vec<(u32, u32)> = r.chunks_exact(2).take(ncomp).map(|r| (r[0] >> shift, r[1] >> shift)).collect();
+                alpha = Some(raw.samples.chunks_exact(ncomp).map(|px| if px.iter().zip(&within).all(|(&v, r)| (r.0..=r.1).contains(&(v as u32))) { 0 } else { 255 }).collect());
+            }
+        }
+        let mut plain = default_decode && maxv == 255;
+        if !plain && matches!((&*cs, ncomp), (ColorSpace::Rgb | ColorSpace::Icc { .. }, 3) | (ColorSpace::Cmyk | ColorSpace::Icc { .. }, 4)) {
+            // What the numbers stand for, as if they were plain bytes.
+            let tables: Vec<[u8; 256]> = (0..ncomp)
+                .map(|k| {
+                    let (d0, d1) = decode[k.min(decode.len() - 1)];
+                    std::array::from_fn(|v| ((d0 + (v as f32).min(maxv as f32) * (d1 - d0) / maxv as f32) * 255.0).round().clamp(0.0, 255.0) as u8)
+                })
+                .collect();
+            par_bands(&mut raw.samples, ncomp, 1 << 16, |_, band| band.chunks_exact_mut(ncomp).for_each(|px| px.iter_mut().zip(&tables).for_each(|(v, t)| *v = t[*v as usize])));
+            plain = true;
+        }
+        let (px, n, colors) = match &*cs {
+            ColorSpace::Rgb if plain => (raw.samples, 3, Colors::Own),
+            ColorSpace::Icc { t, .. } if plain && ncomp == 3 && t.is_srgb() => (raw.samples, 3, Colors::Own),
+            ColorSpace::Gray if plain => (raw.samples, 1, Colors::Own),
+            ColorSpace::Cmyk if plain => (raw.samples, 4, Colors::Icc(default_cmyk().clone())),
+            ColorSpace::Icc { t, .. } if plain && matches!(ncomp, 3 | 4) => (raw.samples, ncomp, Colors::Icc(t.clone())),
             _ if ncomp == 1 => {
                 // Single component (Gray / Indexed / Separation, any bpc): table.
-                let mut table = [[0u8; 3]; 256];
                 let t = table_1();
-                for (v, c) in table.iter_mut().enumerate() {
-                    *c = t[v.min(maxv as usize)];
-                }
+                let table: Box<[[u8; 3]; 256]> = Box::new(std::array::from_fn(|v| t[v.min(maxv as usize)]));
                 if table.iter().all(|c| c[0] == c[1] && c[1] == c[2]) {
-                    gray = true;
-                    let mut v = take();
-                    v.resize(npix, 0);
-                    par_bands(&mut v, 1, 1 << 17, |_, band| band.iter_mut().for_each(|v| *v = table[*v as usize][0]));
-                    v
+                    let mut v = raw.samples;
+                    if (0..=255).any(|v| table[v as usize][0] != v) {
+                        par_bands(&mut v, 1, 1 << 17, |_, band| band.iter_mut().for_each(|v| *v = table[*v as usize][0]));
+                    }
+                    (v, 1, Colors::Own)
                 } else {
-                    convert(&raw.samples, &|s, out| {
-                        for (o, &v) in out.chunks_exact_mut(3).zip(s) {
-                            o.copy_from_slice(&table[v as usize]);
-                        }
-                    })
+                    (raw.samples, 1, Colors::Table(table))
                 }
             }
-            (ColorSpace::Icc { t, .. }, true) => convert(&raw.samples, &|s, out| {
-                for (o, p) in out.chunks_exact_mut(3).zip(s.chunks_exact(ncomp)) {
-                    o.copy_from_slice(&t.to_rgb8(p));
-                }
-            }),
             _ => {
-                // General: per pixel with memoisation.
+                // General: pixel by pixel; what was worked out last is kept
+                // at a place that the samples say.
+                const PLACES: usize = 1 << 13;
                 let s = &raw.samples;
                 let mut rgb = vec![0u8; npix * 3];
-                let mut memo: HashMap<[u8; 8], [u8; 3]> = HashMap::new();
-                let mut comps = [0f32; 32];
-                for i in 0..npix {
-                    let px = &s[i * ncomp..i * ncomp + ncomp];
-                    let mut key = [0u8; 8];
-                    let keyed = ncomp <= 8;
-                    if keyed {
-                        key[..ncomp].copy_from_slice(px);
-                        if let Some(c) = memo.get(&key) {
-                            rgb[i * 3..i * 3 + 3].copy_from_slice(c);
+                par_bands(&mut rgb, 3, 1 << 15, |first, band| {
+                    let mut kept = vec![(0u64, [0u8; 3], false); if ncomp <= 8 { PLACES } else { 1 }];
+                    let mut comps = [0f32; 32];
+                    for (out, px) in band.as_chunks_mut::<3>().0.iter_mut().zip(s[first * ncomp..].chunks_exact(ncomp)) {
+                        let key = px.iter().take(8).fold(0, |k, v| k << 8 | *v as u64);
+                        let place = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 51) as usize & (kept.len() - 1);
+                        let (k, c, known) = kept[place];
+                        if known && k == key && ncomp <= 8 {
+                            *out = c;
                             continue;
                         }
-                    }
-                    for k in 0..ncomp.min(32) {
-                        let (d0, d1) = decode[k.min(decode.len() - 1)];
-                        comps[k] = d0 + px[k] as f32 * (d1 - d0) / maxv as f32;
-                    }
-                    let c = cs.to_rgb8(&comps[..ncomp]);
-                    if keyed && memo.len() < 65536 {
-                        memo.insert(key, c);
-                    }
-                    rgb[i * 3..i * 3 + 3].copy_from_slice(&c);
-                }
-                rgb
-            }
-        };
-        let s = &raw.samples;
-        // Alpha from masks.
-        let mut alpha: Option<Vec<u8>> = raw.jpx_alpha.filter(|a| a.len() == npix);
-        let (mut rgb, mut w, mut h) = (rgb, w, h);
-        // Scans have pictures of few pixels behind masks of many: what is
-        // shown has as many as it has room for.
-        let mut fit = |mask: (usize, usize, Vec<u8>)| {
-            let (mw, mh, m) = mask;
-            let room = |m: usize, want: f32, own: usize| own.max(if want > 0.0 { m.min(want.ceil() as usize) } else { m });
-            let (tw, th) = (room(mw, want.0, w), room(mh, want.1, h));
-            if (tw, th) != (w, h) {
-                rgb = resize(&rgb, w, h, tw, th, if gray { 1 } else { 3 });
-                (w, h) = (tw, th);
-            }
-            resize(&m, mw, mh, tw, th, 1)
-        };
-        if let Some(sm) = d.get_nn(b"SMask").map(|o| doc.resolve(o)) {
-            if let (Some(ss), true) = (sm.as_stream(), depth == 0) {
-                if let Some(a) = load_alpha(doc, ss, false, (0.0, 0.0)) {
-                    alpha = Some(fit(a));
-                }
-            }
-        } else if let Some(m) = d.get_nn(b"Mask").map(|o| doc.resolve(o)) {
-            match &m {
-                Object::Stream(ms) if depth == 0 => {
-                    if let Some(a) = load_alpha(doc, ms, true, (0.0, 0.0)) {
-                        alpha = Some(fit(a));
-                    }
-                }
-                Object::Array(ranges) => {
-                    let r: Vec<u32> = ranges.iter().map(|x| doc.resolve(x).as_int().unwrap_or(0).max(0) as u32).collect();
-                    if r.len() >= 2 * ncomp {
-                        let mut a = vec![255u8; npix];
-                        for i in 0..npix {
-                            let px = &s[i * ncomp..i * ncomp + ncomp];
-                            let shift = if bpc == 16 { 8 } else { 0 };
-                            let inside = (0..ncomp).all(|k| {
-                                let v = px[k] as u32;
-                                let (lo, hi) = (r[2 * k] >> shift, r[2 * k + 1] >> shift);
-                                v >= lo && v <= hi
-                            });
-                            if inside {
-                                a[i] = 0;
-                            }
+                        for (k, c) in comps.iter_mut().enumerate().take(ncomp) {
+                            let (d0, d1) = decode[k.min(decode.len() - 1)];
+                            *c = d0 + px[k] as f32 * (d1 - d0) / maxv as f32;
                         }
-                        alpha = Some(a);
+                        *out = cs.to_rgb8(&comps[..ncomp.min(32)]);
+                        kept[place] = (key, *out, true);
                     }
-                }
-                _ => {}
+                });
+                (rgb, 3, Colors::Own)
             }
+        };
+        let mut img = Image::new(w, h, n, n == 1, px, interpolate);
+        if !matches!(colors, Colors::Own) {
+            img.extra = Some(Arc::new(Extra { colors, mask: None }));
         }
-        match alpha {
-            None => Some(Image { w: w as u32, h: h as u32, n: if gray { 1 } else { 3 }, gray, data: Arc::new(rgb), interpolate, file: None }),
-            Some(a) => {
-                let out = with_alpha(&rgb, if gray { 1 } else { 3 }, &a);
-                Some(Image { w: w as u32, h: h as u32, n: 4, gray: false, data: Arc::new(out), interpolate, file: None })
-            }
-        }
+        Some(img.masked(doc, d, want, goal, alpha.map(|a| Image::new(w, h, 1, true, a, interpolate))))
     }
+}
+
+/// What an image is decoded for.
+#[derive(Clone, Copy, PartialEq)]
+enum Goal {
+    /// To be [`whole`](Image::whole).
+    Whole,
+    /// To be drawn from its samples.
+    Samples { exact: bool },
+    /// As the mask of another, or a part: without one of its own.
+    Mask,
 }
 
 /// Pixels of `n` bytes (of gray, or of colours) as premultiplied RGBA with
 /// these opacities.
 fn with_alpha(px: &[u8], n: usize, a: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; a.len() * 4];
-    par_bands(&mut out, 4, 1 << 16, |first, band| {
-        for ((o, p), &al) in band.chunks_exact_mut(4).zip(px[first * n..].chunks_exact(n)).zip(&a[first..]) {
-            for k in 0..3 {
-                o[k] = ((p[k % n] as u32 * al as u32 + 127) / 255) as u8;
-            }
-            o[3] = al;
-        }
-    });
+    par_bands(&mut out, 4, 1 << 16, |first, band| premultiply(&px[first * n..], n, &a[first..first + band.len() / 4], band));
     out
 }
 
-/// Decodes a soft mask (gray image -> alpha) or stencil mask: its size and
-/// opacities. Large ones are averaged down where `want`, the device size of
-/// the image, is known.
-fn load_alpha(doc: &Document, s: &Stream, stencil: bool, want: (f32, f32)) -> Option<(usize, usize, Vec<u8>)> {
-    let d = &s.dict;
-    let a = if stencil || doc.dict_get(d, b"ImageMask").as_bool().unwrap_or(false) {
-        let (data, codec) = stream::decode(doc, s, true).ok()?;
-        let img = Image::build(doc, d, data, codec, None, want, 1)?;
-        // Stencil: 255 = paint -> opaque.
-        (img.w as usize, img.h as usize, img.data.to_vec())
-    } else {
-        let mut dd = d.clone();
-        dd.set(b"ColorSpace", Object::name(b"DeviceGray"));
-        dd.remove(b"SMask");
-        dd.remove(b"Mask");
-        let img = match Image::load_large(doc, s, &dd, None, want, 1) {
-            Some(i) => i,
-            None => {
-                let (data, codec) = stream::decode(doc, s, true).ok()?;
-                Image::build(doc, &dd, data, codec, None, want, 1)?
-            }
-        };
-        let g: Vec<u8> = match img.n {
-            3 => img.data.chunks_exact(3).map(|p| p[0]).collect(),
-            4 => img.data.chunks_exact(4).map(|p| p[0]).collect(),
-            _ => img.data.to_vec(),
-        };
-        (img.w as usize, img.h as usize, g)
+/// Decodes a soft mask or stencil mask: gray levels that are opacities.
+/// Those of far more pixels than `want`, the device size of the image, are
+/// averaged down where it is known; bits stay so where the image is to be
+/// drawn from its samples.
+fn load_alpha(doc: &Document, s: &Stream, stencil: bool, want: (f32, f32), goal: Goal) -> Option<Image> {
+    let mut d = s.dict.clone();
+    if !stencil && !doc.dict_get(&d, b"ImageMask").as_bool().unwrap_or(false) {
+        d.set(b"ColorSpace", Object::name(b"DeviceGray"));
+        d.remove(b"SMask");
+        d.remove(b"Mask");
+        if let Some(i) = Image::load_large(doc, s, &d, None, want, Goal::Mask) {
+            return Some(i);
+        }
+    }
+    let (data, codec) = stream::decode(doc, s, true).ok()?;
+    // Stencil: 255 = paint -> opaque.
+    let img = Image::build(doc, &d, data, codec, None, want, Goal::Mask)?;
+    let bits = matches!(goal, Goal::Samples { .. }) && img.extra.as_ref().is_some_and(|e| matches!(e.colors, Colors::Bits { n: 1, .. }));
+    let img = if bits { img } else { img.whole((0.0, 0.0)) };
+    let img = match img.n {
+        1 => img,
+        n => Image { n: 1, data: Arc::new(img.data.chunks_exact(n as usize).map(|p| p[0]).collect()), ..img },
     };
-    (a.0 > 0 && a.1 > 0).then_some(a)
+    (img.w > 0 && img.h > 0).then_some(Image { gray: true, ..img })
 }
 
 /// Pixels of `n` bytes at another size: the mean of those that become one,

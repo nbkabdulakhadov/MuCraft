@@ -4,14 +4,16 @@
 use super::cache::{DocCaches, GlyphBitmap, GlyphKey};
 use super::device::{CmykConv, Device, Ink, Paint, PaintState, TextRun};
 use super::image::Image;
-use super::sample::{grid_fit, Sampler};
+use super::sample::{grid_fit, Sampler, Scratch};
 use super::shading::{ShadeKind, Shading};
 use crate::codec::par_bands;
 use crate::geom::{IRect, Matrix, Rect};
 use crate::raster::path::Path;
-use crate::raster::pixmap::{composite, fill_opaque, mul255, paint_bitmap, paint_rgba_span, paint_solid_span, BlendMode, Pixmap};
-use crate::raster::rasterizer::{FillRule, Rasterizer};
+use crate::raster::pixmap::{composite, fill_opaque, gray_as_rgb, mul255, paint_bitmap, paint_rgba_span, paint_solid_span, with_opaque, BlendMode, Pixmap};
+use crate::raster::rasterizer::{Cover, FillRule, Rasterizer};
 use crate::raster::stroke::{stroke_path, StrokeState};
+use crate::util::wide;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 const TOL: f32 = 0.25;
@@ -22,6 +24,22 @@ struct Clip {
     scissor: IRect,
     /// Alpha mask covering exactly `scissor`.
     mask: Option<Arc<Pixmap>>,
+}
+
+impl Clip {
+    fn is(&self, other: &Clip) -> bool {
+        self.scissor == other.scissor && self.mask.as_ref().map(Arc::as_ptr) == other.mask.as_ref().map(Arc::as_ptr)
+    }
+}
+
+/// The last clip that a path made: drawings clip many shapes that follow
+/// each other to the same one.
+struct LastClip {
+    path: Path,
+    even_odd: bool,
+    ctm: Matrix,
+    under: Clip,
+    made: Clip,
 }
 
 enum LayerKind {
@@ -164,6 +182,7 @@ fn span_rgba(layer: &mut Layer, y: i32, x: i32, src: &[u8], mask: Option<&[u8]>,
     let mut srow = layer.shape.as_mut().map(|p| p.row_mut(y, x));
     let mut grow = layer.galpha.as_mut().map(|p| p.row_mut(y, x));
     let mut irow = layer.ink.as_mut().map(|p| p.row_mut(y, x));
+    let mut last = ([0; 3], rgb_to_ink([0; 3]));
     for i in 0..src.len() / 4 {
         let sa = src[i * 4 + 3] as u32;
         let s = mask.map_or(sa, |m| mul255(sa, m[i] as u32));
@@ -179,7 +198,11 @@ fn span_rgba(layer: &mut Layer, y: i32, x: i32, src: &[u8], mask: Option<&[u8]>,
         }
         if let Some(r) = irow.as_mut() {
             let un = |c: u8| ((c as u32 * 255 + sa / 2) / sa).min(255) as u8;
-            let ink = Ink { replace: rgb_to_ink([un(src[i * 4]), un(src[i * 4 + 1]), un(src[i * 4 + 2])]), mask: 0xF, mix: None };
+            let rgb = if sa == 255 { [src[i * 4], src[i * 4 + 1], src[i * 4 + 2]] } else { [un(src[i * 4]), un(src[i * 4 + 1]), un(src[i * 4 + 2])] };
+            if last.0 != rgb {
+                last = (rgb, rgb_to_ink(rgb));
+            }
+            let ink = Ink { replace: last.1, mask: 0xF, mix: None };
             let old: [u8; 4] = r[i * 4..i * 4 + 4].try_into().unwrap();
             r[i * 4..i * 4 + 4].copy_from_slice(&ink.apply(old, a));
         }
@@ -191,18 +214,14 @@ fn copy_rgba(src: &Pixmap, r: IRect) -> Pixmap {
     let mut out = Pixmap::new(r, 4, true);
     let rr = r.intersect(&src.rect());
     for y in rr.y0..rr.y1 {
-        let s = src.row(y, rr.x0);
-        let d = out.row_mut(y, rr.x0);
-        for i in 0..rr.width() as usize {
-            match (src.n, src.alpha) {
-                (4, true) => d[i * 4..i * 4 + 4].copy_from_slice(&s[i * 4..i * 4 + 4]),
-                (3, _) => {
-                    d[i * 4..i * 4 + 3].copy_from_slice(&s[i * 3..i * 3 + 3]);
-                    d[i * 4 + 3] = 255;
-                }
-                (1, true) => d[i * 4 + 3] = s[i],
-                _ => {}
-            }
+        let w = rr.width() as usize;
+        let s = &src.row(y, rr.x0)[..w * src.n];
+        let d = &mut out.row_mut(y, rr.x0)[..w * 4];
+        match (src.n, src.alpha) {
+            (4, true) => d.copy_from_slice(s),
+            (3, _) => with_opaque(s, d),
+            (1, true) => d.chunks_exact_mut(4).zip(s).for_each(|(d, &a)| d[3] = a),
+            _ => {}
         }
     }
     out
@@ -223,6 +242,7 @@ fn copy_plane(src: &Pixmap, r: IRect) -> Pixmap {
 pub struct DrawDevice<'a> {
     layers: Vec<Layer>,
     clips: Vec<Clip>,
+    last_clip: Option<LastClip>,
     rast: Rasterizer,
     caches: Option<&'a DocCaches>,
     cov: Vec<u8>,
@@ -242,6 +262,7 @@ impl<'a> DrawDevice<'a> {
         DrawDevice {
             layers: vec![Layer::new(pix, LayerKind::Base)],
             clips: vec![Clip { scissor: r, mask: None }],
+            last_clip: None,
             rast: Rasterizer::new(),
             caches,
             cov: Vec::new(),
@@ -259,10 +280,14 @@ impl<'a> DrawDevice<'a> {
     }
 
     /// Starts a knockout element when the current layer is a knockout group.
-    fn ko_begin(&mut self, area: Rect) -> bool {
+    fn ko_begin(&mut self, area: Rect, alpha: f32, blend: BlendMode) -> bool {
         let top = self.layers.last().unwrap();
         let LayerKind::Group { knockout: true, initial, .. } = &top.kind else { return false };
-        let r = area.round_out().intersect(&top.pix.rect());
+        // What is opaque hides the elements below it as it is.
+        if alpha >= 1.0 && blend == BlendMode::Normal && top.ink.is_none() {
+            return false;
+        }
+        let r = area.round_out().intersect(&self.scissor());
         let r = if r.is_empty() { IRect::new(0, 0, 0, 0) } else { r };
         let pix = match initial.as_ref().and_then(|i| i.0.as_ref()) {
             Some(ip) => copy_rgba(ip, r),
@@ -367,7 +392,8 @@ impl<'a> DrawDevice<'a> {
         let clip = self.clips.last().unwrap().clone();
         let cx = Cx { conv: self.sim.as_deref(), ink: self.cur_ink };
         let layer = self.layers.last_mut().unwrap();
-        self.rast.render(rule, &mut |y, x, cov| {
+        let direct = a8 == 255 && blend == BlendMode::Normal && clip.mask.is_none() && layer.pix.n >= 3 && layer.shape.is_none() && layer.galpha.is_none() && layer.ink.is_none();
+        self.rast.render(rule, &mut |y, x, Cover { cov, full }| {
             if y < sc.y0 || y >= sc.y1 {
                 return;
             }
@@ -375,6 +401,10 @@ impl<'a> DrawDevice<'a> {
             let x1 = (x + cov.len() as i32).min(sc.x1);
             if x0 >= x1 {
                 return;
+            }
+            if full && direct {
+                let n = layer.pix.n;
+                return fill_opaque(layer.pix.row_mut(y, x0), n, (x1 - x0) as usize, rgb);
             }
             let c = &cov[(x0 - x) as usize..(x1 - x) as usize];
             let m = clip.mask.as_ref().map(|m| &m.row(y, x0)[..c.len()]);
@@ -393,7 +423,7 @@ impl<'a> DrawDevice<'a> {
             return;
         }
         let mut m = Pixmap::new(sc, 1, true);
-        self.rast.render(rule, &mut |y, x, cov| {
+        self.rast.render(rule, &mut |y, x, Cover { cov, full }| {
             if y < sc.y0 || y >= sc.y1 {
                 return;
             }
@@ -405,16 +435,18 @@ impl<'a> DrawDevice<'a> {
             let row = m.row_mut(y, x0);
             let c = &cov[(x0 - x) as usize..(x1 - x) as usize];
             match &prev.mask {
+                Some(pm) if full => row[..c.len()].copy_from_slice(&pm.row(y, x0)[..c.len()]),
                 Some(pm) => {
-                    let pr = pm.row(y, x0);
-                    for i in 0..c.len() {
-                        row[i] = mul255(c[i] as u32, pr[i] as u32) as u8;
+                    for ((o, c), p) in row.iter_mut().zip(c).zip(pm.row(y, x0)) {
+                        *o = mul255(*c as u32, *p as u32) as u8;
                     }
                 }
                 None => row[..c.len()].copy_from_slice(c),
             }
         });
-        self.push_clip(Clip { scissor: sc, mask: Some(Arc::new(m)) });
+        // One that covers everything is the scissor alone.
+        let mask = if m.data.iter().all(|&v| v == 255) { None } else { Some(Arc::new(m)) };
+        self.push_clip(Clip { scissor: sc, mask });
     }
 
     /// Anti-aliased axis-aligned rectangle fill (device space).
@@ -521,7 +553,7 @@ impl<'a> DrawDevice<'a> {
         let h = bb.height();
         // With what paint_bitmap() reads past the last row.
         let mut data = vec![0u8; (w * h) as usize + 8];
-        self.rast.render(FillRule::NonZero, &mut |y, x, cov| {
+        self.rast.render(FillRule::NonZero, &mut |y, x, Cover { cov, .. }| {
             let off = ((y - bb.y0) * w + (x - bb.x0)) as usize;
             data[off..off + cov.len()].copy_from_slice(cov);
         });
@@ -561,96 +593,44 @@ impl<'a> DrawDevice<'a> {
         let mut row = vec![0u8; aw * 4];
         // What shows where the shading itself paints nothing.
         let back = sh.background.map_or([0; 4], |c| [c[0], c[1], c[2], 255]);
+        // The colours along the way of a gradient, and then that.
+        let lut: Vec<[u8; 4]> = sh.lut.iter().map(|c| [c[0], c[1], c[2], 255]).chain([back]).collect();
+        // A pixel to the right, and the middle of the first of a row.
+        let (ax, ay) = (inv.a, inv.b);
+        let start = |y: i32| inv.transform_xy(area.x0 as f32 + 0.5, y as f32 + 0.5);
+        let mut at = vec![NOWHERE; aw];
         match &sh.kind {
             ShadeKind::Axial { coords, extend } => {
                 let (x0, y0, x1, y1) = (coords[0], coords[1], coords[2], coords[3]);
-                let dx = x1 - x0;
-                let dy = y1 - y0;
+                let (dx, dy) = (x1 - x0, y1 - y0);
                 let dd = dx * dx + dy * dy;
-                if dd <= 0.0 || sh.lut.is_empty() {
+                if dd <= 0.0 || sh.lut.len() < 256 {
                     return;
                 }
+                let step = (ax * dx + ay * dy) / dd;
+                let mut last = f32::NAN;
                 for y in area.y0..area.y1 {
-                    let mut any = back[3] != 0;
-                    for i in 0..aw {
-                        let (px, py) = inv.transform_xy(area.x0 as f32 + i as f32 + 0.5, y as f32 + 0.5);
-                        let mut t = ((px - x0) * dx + (py - y0) * dy) / dd;
-                        let o = &mut row[i * 4..i * 4 + 4];
-                        if t < 0.0 {
-                            if !extend.0 {
-                                o.copy_from_slice(&back);
-                                continue;
-                            }
-                            t = 0.0;
-                        } else if t > 1.0 {
-                            if !extend.1 {
-                                o.copy_from_slice(&back);
-                                continue;
-                            }
-                            t = 1.0;
-                        }
-                        let c = sh.lut[(t * 255.0 + 0.5) as usize];
-                        o.copy_from_slice(&[c[0], c[1], c[2], 255]);
-                        any = true;
+                    let (px, py) = start(y);
+                    let t = ((px - x0) * dx + (py - y0) * dy) / dd;
+                    // Along the page every row is like the one before.
+                    if t != last {
+                        axial_row(&mut at, t, step, *extend);
+                        row.as_chunks_mut::<4>().0.iter_mut().zip(&at).for_each(|(o, &i)| *o = lut[i as usize]);
+                        last = t;
                     }
-                    if any {
+                    if back[3] != 0 || at.iter().any(|&i| i != NOWHERE) {
                         f(self, y, area.x0, &row);
                     }
                 }
             }
             ShadeKind::Radial { coords, extend } => {
-                if sh.lut.is_empty() {
+                if sh.lut.len() < 256 {
                     return;
                 }
-                let (cx0, cy0, r0, cx1, cy1, r1) = (coords[0], coords[1], coords[2], coords[3], coords[4], coords[5]);
-                let cdx = cx1 - cx0;
-                let cdy = cy1 - cy0;
-                let dr = r1 - r0;
-                let a = cdx * cdx + cdy * cdy - dr * dr;
                 for y in area.y0..area.y1 {
-                    let mut any = back[3] != 0;
-                    for i in 0..aw {
-                        let (px, py) = inv.transform_xy(area.x0 as f32 + i as f32 + 0.5, y as f32 + 0.5);
-                        let pdx = px - cx0;
-                        let pdy = py - cy0;
-                        let b = pdx * cdx + pdy * cdy + r0 * dr;
-                        let c = pdx * pdx + pdy * pdy - r0 * r0;
-                        let o = &mut row[i * 4..i * 4 + 4];
-                        let mut cands = [f32::NAN; 2];
-                        if a.abs() < 1e-6 {
-                            if b.abs() > 1e-9 {
-                                cands[0] = c / (2.0 * b);
-                            }
-                        } else {
-                            let disc = b * b - a * c;
-                            if disc >= 0.0 {
-                                let sq = disc.sqrt();
-                                let s1 = (b + sq) / a;
-                                let s2 = (b - sq) / a;
-                                cands = [s1.max(s2), s1.min(s2)];
-                            }
-                        }
-                        let mut found = None;
-                        for s in cands {
-                            if s.is_nan() || r0 + s * dr < 0.0 {
-                                continue;
-                            }
-                            if (s > 1.0 && !extend.1) || (s < 0.0 && !extend.0) {
-                                continue;
-                            }
-                            found = Some(s.clamp(0.0, 1.0));
-                            break;
-                        }
-                        match found {
-                            Some(t) => {
-                                let col = sh.lut[(t * 255.0 + 0.5) as usize];
-                                o.copy_from_slice(&[col[0], col[1], col[2], 255]);
-                                any = true;
-                            }
-                            None => o.copy_from_slice(&back),
-                        }
-                    }
-                    if any {
+                    radial_row(&mut at, start(y), (ax, ay), coords, *extend);
+                    if back[3] != 0 || at.iter().any(|&i| i != NOWHERE) {
+                        row.as_chunks_mut::<4>().0.iter_mut().zip(&at).for_each(|(o, &i)| *o = lut[i as usize]);
                         f(self, y, area.x0, &row);
                     }
                 }
@@ -658,22 +638,54 @@ impl<'a> DrawDevice<'a> {
             ShadeKind::Function { domain, matrix } => {
                 let Some(minv) = matrix.invert() else { return };
                 let full = inv.concat(&minv);
-                for y in area.y0..area.y1 {
-                    let mut any = back[3] != 0;
-                    for i in 0..aw {
-                        let (u, v) = full.transform_xy(area.x0 as f32 + i as f32 + 0.5, y as f32 + 0.5);
-                        let o = &mut row[i * 4..i * 4 + 4];
-                        if u >= domain[0].min(domain[1]) && u <= domain[0].max(domain[1]) && v >= domain[2].min(domain[3]) && v <= domain[2].max(domain[3]) {
-                            let c = sh.eval_xy(u, v);
-                            o.copy_from_slice(&[c[0], c[1], c[2], 255]);
-                            any = true;
-                        } else {
-                            o.copy_from_slice(&back);
+                let (u0, u1, v0, v1) = (domain[0].min(domain[1]), domain[0].max(domain[1]), domain[2].min(domain[3]), domain[2].max(domain[3]));
+                // The colour at a place in the device, and whether there is one.
+                let color = |x: f32, y: f32| -> Option<[f32; 3]> {
+                    let (u, v) = full.transform_xy(x, y);
+                    (u >= u0 && u <= u1 && v >= v0 && v <= v1).then(|| sh.eval_xy(u, v).map(|c| c * 255.0))
+                };
+                // Squares of SQUARE pixels: where the colours at the corners
+                // tell those at five places inside, they tell all.
+                const SQUARE: usize = 8;
+                let bytes = |c: [f32; 3]| [(c[0] + 0.5) as u8, (c[1] + 0.5) as u8, (c[2] + 0.5) as u8, 255];
+                let across = aw.div_ceil(SQUARE);
+                let corners = |y: i32| -> Vec<Option<[f32; 3]>> { (0..=across).map(|i| color((area.x0 + (i * SQUARE) as i32) as f32, y as f32)).collect() };
+                let mut top = corners(area.y0);
+                let mut buf = vec![0u8; aw * 4 * SQUARE];
+                for y in (area.y0..area.y1).step_by(SQUARE) {
+                    let bottom = corners(y + SQUARE as i32);
+                    let rows = SQUARE.min((area.y1 - y) as usize);
+                    for i in 0..across {
+                        let x = i * SQUARE;
+                        let left = (area.x0 + x as i32) as f32;
+                        let smooth = match (top[i], top[i + 1], bottom[i], bottom[i + 1]) {
+                            (Some(a), Some(b), Some(c), Some(d)) => {
+                                let mix = move |u: f32, v: f32| -> [f32; 3] { std::array::from_fn(|k| (a[k] * (1.0 - u) + b[k] * u) * (1.0 - v) + (c[k] * (1.0 - u) + d[k] * u) * v) };
+                                let near = |u: f32, v: f32| {
+                                    let m = mix(u, v);
+                                    color(left + u * SQUARE as f32, y as f32 + v * SQUARE as f32).is_some_and(|c| (0..3).all(|k| (c[k] - m[k]).abs() <= 1.0))
+                                };
+                                [(0.5, 0.5), (0.2, 0.3), (0.8, 0.2), (0.3, 0.8), (0.7, 0.7)].into_iter().all(|(u, v)| near(u, v)).then_some(mix)
+                            }
+                            _ => None,
+                        };
+                        for r in 0..rows {
+                            let out = &mut buf[(r * aw + x) * 4..(r * aw + (x + SQUARE).min(aw)) * 4];
+                            for (k, o) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                                let (u, v) = (k as f32 + 0.5, r as f32 + 0.5);
+                                *o = match &smooth {
+                                    Some(mix) => bytes(mix(u / SQUARE as f32, v / SQUARE as f32)),
+                                    None => color(left + u, y as f32 + v).map_or(back, bytes),
+                                };
+                            }
                         }
                     }
-                    if any {
-                        f(self, y, area.x0, &row);
+                    for (r, row) in buf.chunks_exact(aw * 4).take(rows).enumerate() {
+                        if row.as_chunks::<4>().0.iter().any(|p| p[3] != 0) {
+                            f(self, y + r as i32, area.x0, row);
+                        }
                     }
+                    top = bottom;
                 }
             }
             ShadeKind::Mesh { tris } => {
@@ -681,15 +693,19 @@ impl<'a> DrawDevice<'a> {
                 let ah = area.height() as usize;
                 let mut buf = back.repeat(aw * ah);
                 let lut = sh.uses_function_lut();
+                // Triangles that follow each other share corners.
+                let mut before = [([f32::NAN; 4], [0u8; 3]); 3];
                 for t in tris {
-                    let p: Vec<(f32, f32)> = t.iter().map(|v| ctm.transform_xy(v.x, v.y)).collect();
-                    let cols: Vec<[f32; 4]> = if lut {
-                        t.iter().map(|v| [v.c[0], 0.0, 0.0, 0.0]).collect()
+                    let p: [(f32, f32); 3] = t.map(|v| ctm.transform_xy(v.x, v.y));
+                    let cols: [[f32; 4]; 3] = if lut {
+                        t.map(|v| [v.c[0], 0.0, 0.0, 0.0])
                     } else {
-                        t.iter().map(|v| {
-                            let c = sh.eval_vertex(&v.c);
-                            [c[0] as f32, c[1] as f32, c[2] as f32, 0.0]
-                        }).collect()
+                        let now: [([f32; 4], [u8; 3]); 3] = std::array::from_fn(|k| {
+                            let c = t[k].c;
+                            (c, before.iter().find(|b| b.0 == c).map_or_else(|| sh.eval_vertex(&c), |b| b.1))
+                        });
+                        before = now;
+                        now.map(|(_, c)| [c[0] as f32, c[1] as f32, c[2] as f32, 0.0])
                     };
                     let miny = p.iter().map(|q| q.1).fold(f32::MAX, f32::min).floor().max(area.y0 as f32) as i32;
                     let maxy = p.iter().map(|q| q.1).fold(f32::MIN, f32::max).ceil().min(area.y1 as f32) as i32;
@@ -699,27 +715,44 @@ impl<'a> DrawDevice<'a> {
                     if det.abs() < 1e-9 {
                         continue;
                     }
+                    // The shares of the corners grow evenly to the right.
+                    const E: f32 = -1e-4;
+                    let steps = [(p[1].1 - p[2].1) / det, (p[2].1 - p[0].1) / det, (p[0].1 - p[1].1) / det];
                     for y in miny..maxy {
-                        for x in minx..maxx {
-                            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-                            let l1 = ((p[1].0 - px) * (p[2].1 - py) - (p[2].0 - px) * (p[1].1 - py)) / det;
-                            let l2 = ((p[2].0 - px) * (p[0].1 - py) - (p[0].0 - px) * (p[2].1 - py)) / det;
-                            let l3 = 1.0 - l1 - l2;
-                            const E: f32 = -1e-4;
-                            if l1 < E || l2 < E || l3 < E {
-                                continue;
+                        let (px, py) = (minx as f32 + 0.5, y as f32 + 0.5);
+                        let l1 = ((p[1].0 - px) * (p[2].1 - py) - (p[2].0 - px) * (p[1].1 - py)) / det;
+                        let l2 = ((p[2].0 - px) * (p[0].1 - py) - (p[0].0 - px) * (p[2].1 - py)) / det;
+                        let l = [l1, l2, 1.0 - l1 - l2];
+                        // Where all of them are there.
+                        let (mut from, mut to) = (0.0f32, (maxx - minx) as f32);
+                        for (l, s) in l.into_iter().zip(steps) {
+                            if s > 0.0 {
+                                from = from.max(((E - l) / s).ceil());
+                            } else if s < 0.0 {
+                                to = to.min(((E - l) / s).floor() + 1.0);
+                            } else if l < E {
+                                to = 0.0;
                             }
-                            let o = (((y - area.y0) as usize) * aw + (x - area.x0) as usize) * 4;
-                            if lut {
-                                let tv = l1 * cols[0][0] + l2 * cols[1][0] + l3 * cols[2][0];
-                                let c = sh.eval_vertex(&[tv, 0.0, 0.0, 0.0]);
-                                buf[o..o + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
-                            } else {
-                                for k in 0..3 {
-                                    buf[o + k] = (l1 * cols[0][k] + l2 * cols[1][k] + l3 * cols[2][k]).clamp(0.0, 255.0) as u8;
-                                }
-                                buf[o + 3] = 255;
+                        }
+                        if !(from < to) {
+                            continue;
+                        }
+                        let o = (((y - area.y0) as usize) * aw + (minx - area.x0) as usize + from as usize) * 4;
+                        let out = buf[o..o + (to - from) as usize * 4].as_chunks_mut::<4>().0;
+                        let first: [f32; 3] = std::array::from_fn(|k| l[k] + steps[k] * from);
+                        let at = |k: usize| (0..3).map(|i| first[i] * cols[i][k]).sum::<f32>();
+                        let by = |k: usize| (0..3).map(|i| steps[i] * cols[i][k]).sum::<f32>();
+                        if lut {
+                            // Places in the table, as `eval_vertex` has them.
+                            let (d0, d1) = sh.domain;
+                            let k = if d1 != d0 { 255.0 / (d1 - d0) } else { 0.0 };
+                            let (from, step) = ((at(0) - d0) * k + 0.5, by(0) * k);
+                            for (i, o) in out.iter_mut().enumerate() {
+                                let c = sh.lut[((from + step * i as f32).clamp(0.0, 255.0) as usize).min(255)];
+                                *o = [c[0], c[1], c[2], 255];
                             }
+                        } else {
+                            mesh_row(out, [at(0), at(1), at(2)], [by(0), by(1), by(2)]);
                         }
                     }
                 }
@@ -749,7 +782,7 @@ impl<'a> DrawDevice<'a> {
         let min = (1usize << 15).div_ceil(area.width() as usize);
         par_bands(&mut dst.data[rows], stride, min, |first, band| {
             let direct = s.n == n;
-            let (mut tmp, mut px) = (Vec::new(), vec![0u8; if direct { 0 } else { area.width() as usize * s.n }]);
+            let (mut tmp, mut px) = (Scratch::default(), vec![0u8; if direct { 0 } else { area.width() as usize * s.n }]);
             for (k, row) in band.chunks_exact_mut(stride).enumerate() {
                 let cols = s.span(first + k);
                 let out = &mut row[left + cols.start * n..left + cols.end * n];
@@ -759,9 +792,8 @@ impl<'a> DrawDevice<'a> {
                 }
                 s.row(first + k, cols, &mut px, &mut tmp);
                 match (s.n, n) {
-                    (1, 3) => out.chunks_exact_mut(3).zip(&px).for_each(|(o, &v)| o.copy_from_slice(&[v; 3])),
-                    (1, _) => out.chunks_exact_mut(4).zip(&px).for_each(|(o, &v)| o.copy_from_slice(&[v, v, v, 255])),
-                    _ => out.chunks_exact_mut(4).zip(px.chunks_exact(3)).for_each(|(o, p)| o.copy_from_slice(&[p[0], p[1], p[2], 255])),
+                    (1, _) => gray_as_rgb(&px, out, n),
+                    _ => with_opaque(&px[..out.len() / 4 * 3], out),
                 }
             }
         });
@@ -797,6 +829,61 @@ impl<'a> DrawDevice<'a> {
     }
 }
 
+/// The place in a table of 256 colours, and after them, for no colour.
+const NOWHERE: u32 = 256;
+
+wide! {
+    /// The places along an axial gradient of a row of pixels, the first at
+    /// `t`, each `step` farther.
+    fn axial_row(out: &mut [u32], t: f32, step: f32, extend: (bool, bool)) {
+        let (before, after) = (if extend.0 { f32::NEG_INFINITY } else { 0.0 }, if extend.1 { f32::INFINITY } else { 1.0 });
+        for (i, o) in out.iter_mut().enumerate() {
+            let t = t + step * i as i32 as f32;
+            let v = (t.clamp(0.0, 1.0) * 255.0 + 0.5) as i32 as u32;
+            *o = if (t >= before) & (t <= after) { v } else { NOWHERE };
+        }
+    }
+}
+
+wide! {
+    /// The places between the two circles of a radial gradient of a row of
+    /// pixels, the first at `p`, each `step` farther: the larger of the two
+    /// where the radius is not negative.
+    fn radial_row(out: &mut [u32], p: (f32, f32), step: (f32, f32), coords: &[f32; 6], extend: (bool, bool)) {
+        let [x0, y0, r0, x1, y1, r1] = *coords;
+        let (dx, dy, dr) = (x1 - x0, y1 - y0, r1 - r0);
+        let a = dx * dx + dy * dy - dr * dr;
+        let line = a.abs() < 1e-6;
+        let (before, after) = (if extend.0 { f32::NEG_INFINITY } else { 0.0 }, if extend.1 { f32::INFINITY } else { 1.0 });
+        // No place is not a number, which no comparison is true for.
+        let good = |s: f32| (r0 + s * dr >= 0.0) & (s >= before) & (s <= after);
+        let index = |s: f32| (s.clamp(0.0, 1.0) * 255.0 + 0.5) as i32 as u32;
+        for (i, o) in out.iter_mut().enumerate() {
+            let i = i as i32 as f32;
+            let (x, y) = (p.0 + step.0 * i - x0, p.1 + step.1 * i - y0);
+            let b = x * dx + y * dy + r0 * dr;
+            let c = x * x + y * y - r0 * r0;
+            let root = (b * b - a * c).sqrt();
+            let (s1, s2) = ((b + root) / a, (b - root) / a);
+            let one = if b.abs() > 1e-9 { c / (2.0 * b) } else { f32::NAN };
+            let far = if line { one } else if s1 > s2 { s1 } else { s2 };
+            let near = if line { f32::NAN } else if s1 > s2 { s2 } else { s1 };
+            *o = if good(far) { index(far) } else if good(near) { index(near) } else { NOWHERE };
+        }
+    }
+}
+
+wide! {
+    /// Opaque pixels of colours that grow evenly.
+    fn mesh_row(out: &mut [[u8; 4]], from: [f32; 3], step: [f32; 3]) {
+        for (i, o) in out.iter_mut().enumerate() {
+            let i = i as i32 as f32;
+            let c = |k: usize| (from[k] + step[k] * i).clamp(0.0, 255.0) as i32 as u8;
+            *o = [c(0), c(1), c(2), 255];
+        }
+    }
+}
+
 /// The alpha of `n`-byte pixels (opaque without one).
 fn alphas<'b>(px: &'b [u8], n: usize, buf: &'b mut Vec<u8>) -> &'b [u8] {
     if n == 1 {
@@ -817,7 +904,7 @@ impl Device for DrawDevice<'_> {
             return;
         }
         self.cur_ink = ps.ink;
-        let ko = self.ko_begin(path.transformed_bounds(ctm));
+        let ko = self.ko_begin(path.transformed_bounds(ctm), ps.alpha, ps.blend);
         self.fill_path_inner(path, even_odd, ctm, ps);
         if ko {
             self.ko_end();
@@ -831,7 +918,7 @@ impl Device for DrawDevice<'_> {
         self.cur_ink = ps.ink;
         let b = path.transformed_bounds(ctm);
         let grow = crate::raster::stroke::reach(path, stroke, ctm);
-        let ko = self.ko_begin(Rect::new(b.x0 - grow, b.y0 - grow, b.x1 + grow, b.y1 + grow));
+        let ko = self.ko_begin(Rect::new(b.x0 - grow, b.y0 - grow, b.x1 + grow, b.y1 + grow), ps.alpha, ps.blend);
         self.stroke_path_inner(path, stroke, ctm, ps);
         if ko {
             self.ko_end();
@@ -862,11 +949,17 @@ impl Device for DrawDevice<'_> {
                 return;
             }
         }
+        if let Some(l) = self.last_clip.as_ref().filter(|l| l.even_odd == even_odd && l.ctm == *ctm && l.under.is(self.clip()) && l.path == *path) {
+            let made = l.made.clone();
+            return self.push_clip(made);
+        }
         let bb = path.transformed_bounds(ctm).round_out();
         let target = bb.intersect(&self.clip().scissor);
         self.rast.reset(target);
         self.rast.add_path(path, ctm, TOL);
+        let under = self.clip().clone();
         self.render_clip_mask(if even_odd { FillRule::EvenOdd } else { FillRule::NonZero }, target);
+        self.last_clip = Some(LastClip { path: path.clone(), even_odd, ctm: *ctm, under, made: self.clip().clone() });
     }
 
     fn clip_stroke_path(&mut self, path: &Path, stroke: &StrokeState, ctm: &Matrix) {
@@ -891,7 +984,7 @@ impl Device for DrawDevice<'_> {
                 bb = bb.union(&Rect::new(g.trm.e - em, g.trm.f - em, g.trm.e + em, g.trm.f + em));
             }
         }
-        let ko = self.ko_begin(bb);
+        let ko = self.ko_begin(bb, ps.alpha, ps.blend);
         self.fill_text_inner(run, ps);
         if ko {
             self.ko_end();
@@ -899,7 +992,7 @@ impl Device for DrawDevice<'_> {
     }
 
     fn stroke_text(&mut self, run: &TextRun, stroke: &StrokeState, ctm: &Matrix, ps: &PaintState) {
-        let ko = self.ko_begin(Self::text_path_bbox(run));
+        let ko = self.ko_begin(Self::text_path_bbox(run), ps.alpha, ps.blend);
         self.stroke_text_inner(run, stroke, ctm, ps);
         if ko {
             self.ko_end();
@@ -930,7 +1023,7 @@ impl Device for DrawDevice<'_> {
             return;
         }
         self.cur_ink = None;
-        let ko = self.ko_begin(area.to_rect());
+        let ko = self.ko_begin(area.to_rect(), alpha, blend);
         if let Some(s) = Sampler::new(img, ctm, area) {
             if img.is_stencil() || !self.copy_image(&s, area, alpha, blend) {
                 let mut rgba = std::mem::take(&mut self.rowbuf);
@@ -940,8 +1033,14 @@ impl Device for DrawDevice<'_> {
                         n => {
                             rgba.clear();
                             match n {
-                                3 => rgba.extend(px.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255])),
-                                _ if img.gray => rgba.extend(px.iter().flat_map(|&v| [v, v, v, 255])),
+                                3 => {
+                                    rgba.resize(px.len() / 3 * 4, 0);
+                                    with_opaque(px, &mut rgba);
+                                }
+                                _ if img.gray => {
+                                    rgba.resize(px.len() * 4, 0);
+                                    gray_as_rgb(px, &mut rgba, 4);
+                                }
                                 _ => rgba.extend(px.iter().flat_map(|&a| [a; 4])),
                             }
                             &rgba[..]
@@ -965,7 +1064,7 @@ impl Device for DrawDevice<'_> {
             return;
         }
         self.cur_ink = ps.ink;
-        let ko = self.ko_begin(area.to_rect());
+        let ko = self.ko_begin(area.to_rect(), ps.alpha, ps.blend);
         let a8 = (ps.alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
         let blend = ps.blend;
         if let Some(s) = Sampler::new(img, ctm, area) {
@@ -1023,7 +1122,7 @@ impl Device for DrawDevice<'_> {
             return;
         }
         self.cur_ink = None;
-        let ko = self.ko_begin(area.to_rect());
+        let ko = self.ko_begin(area.to_rect(), alpha, blend);
         self.shade_rows(shade, ctm, area, &mut |dev, y, x, row| dev.paint_rows_rgba(y, x, row, alpha, blend));
         if ko {
             self.ko_end();
@@ -1037,45 +1136,69 @@ impl Device for DrawDevice<'_> {
             return;
         }
         const N: usize = CELL_SAMPLES as usize;
-        // Where the samples of each column and each row are in the cell, as
-        // offsets that add up: one gives the pixel, the other the line.
-        let at = |from: i32, count: i32, k: f32, o: f32, size: i32, unit: i32| -> Vec<usize> {
-            let place = |i: usize| ((k * (from as f32 + (i as f32 + 0.5) / N as f32) + o).floor() as i32).rem_euclid(size) * unit * 4;
-            (0..count as usize * N).map(|i| place(i) as usize).collect()
+        // Which column or line of the cell each sample is in.
+        let at = |from: i32, count: i32, k: f32, o: f32, size: i32| -> Vec<usize> {
+            let place = |i: usize| ((k * (from as f32 + (i as f32 + 0.5) / N as f32) + o).floor() as i32).rem_euclid(size) as usize;
+            (0..count as usize * N).map(place).collect()
         };
-        let (cols, rows) = if inv.b.abs() < inv.a.abs() {
-            (at(area.x0, area.width(), inv.a, inv.e, cell.w, 1), at(area.y0, area.height(), inv.d, inv.f, cell.h, cell.w))
+        // Turned by a quarter, the lines of the cell go down the page.
+        let turned = inv.b.abs() >= inv.a.abs();
+        let (cols, rows) = if turned {
+            (at(area.x0, area.width(), inv.b, inv.f, cell.h), at(area.y0, area.height(), inv.c, inv.e, cell.w))
         } else {
-            (at(area.x0, area.width(), inv.b, inv.f, cell.h, cell.w), at(area.y0, area.height(), inv.c, inv.e, cell.w, 1))
+            (at(area.x0, area.width(), inv.a, inv.e, cell.w), at(area.y0, area.height(), inv.d, inv.f, cell.h))
         };
+        let (cw, ch) = (cell.w as usize, cell.h as usize);
+        // The four bytes of a pixel, 16 bits each: room for all N x N samples.
+        let px = |x: usize, y: usize| cell.data[(y * cw + x) * 4..][..4].iter().rev().fold(0u64, |v, &b| v << 16 | b as u64);
         self.cur_ink = None;
-        let ko = self.ko_begin(area.to_rect());
-        let mut row = vec![0u8; area.width() as usize * 4];
+        let ko = self.ko_begin(area.to_rect(), alpha, blend);
+        // The rows made so far, by the lines they are of: most patterns
+        // come back to them soon.
+        let mut made: HashMap<&[usize], Vec<u8>> = HashMap::new();
         for (y, lines) in (area.y0..).zip(rows.chunks_exact(N)) {
-            for (o, cols) in row.chunks_exact_mut(4).zip(cols.chunks_exact(N)) {
-                let mut sum = [0u32; 4];
-                for l in lines {
-                    for c in cols {
-                        for (s, v) in sum.iter_mut().zip(&cell.data[l + c..l + c + 4]) {
-                            *s += *v as u32;
-                        }
-                    }
-                }
-                let n = (N * N) as u32;
-                for (o, s) in o.iter_mut().zip(sum) {
-                    *o = ((s + n / 2) / n) as u8;
-                }
+            if made.len() > 256 {
+                made.clear();
             }
-            self.paint_rows_rgba(y, area.x0, &row, alpha, blend);
+            let row = made.entry(lines).or_insert_with(|| {
+                let sums: Vec<u64> = (0..if turned { ch } else { cw }).map(|c| lines.iter().map(|&l| if turned { px(l, c) } else { px(c, l) }).sum()).collect();
+                let mut row = Vec::with_capacity(area.width() as usize * 4);
+                for cols in cols.as_chunks::<N>().0 {
+                    let sum: u64 = cols.iter().map(|&c| sums[c]).sum();
+                    let v = (sum + 0x0020_0020_0020_0020) >> 6;
+                    row.extend([v as u8, (v >> 16) as u8, (v >> 32) as u8, (v >> 48) as u8]);
+                }
+                row
+            });
+            self.paint_rows_rgba(y, area.x0, row, alpha, blend);
         }
         if ko {
             self.ko_end();
         }
     }
 
+    fn fill_cell(&mut self, cell: &Pixmap, x: i32, y: i32, clip: IRect) {
+        let r = IRect::new(x, y, x + cell.w, y + cell.h).intersect(&clip).intersect(&self.scissor());
+        self.cur_ink = None;
+        for v in r.y0..r.y1 {
+            let row = cell.row(cell.y + v - y, cell.x + r.x0 - x);
+            self.paint_rows_rgba(v, r.x0, &row[..r.width() as usize * 4], 1.0, BlendMode::Normal);
+        }
+    }
+
+    fn fill_shape(&mut self, shape: &GlyphBitmap, x: i32, y: i32, ps: &PaintState) {
+        let Paint::Solid(rgb) = ps.paint else { return };
+        self.cur_ink = ps.ink;
+        let r = IRect::new(x + shape.x, y + shape.y, x + shape.x + shape.w, y + shape.y + shape.h);
+        let ko = self.ko_begin(r.to_rect(), ps.alpha, ps.blend);
+        self.blit_glyph(shape, x, y, rgb, (ps.alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8, ps.blend);
+        if ko {
+            self.ko_end();
+        }
+    }
+
     fn paints_cells(&self) -> bool {
-        // Cells have no inks of their own.
-        self.sim.is_none()
+        true
     }
 
     fn pop_clip(&mut self) {
@@ -1089,9 +1212,7 @@ impl Device for DrawDevice<'_> {
         let mut pix = Pixmap::new(if r.is_empty() { IRect::new(0, 0, 0, 0) } else { r }, 4, true);
         if luminosity {
             let b = [(backdrop[0] * 255.0) as u8, (backdrop[1] * 255.0) as u8, (backdrop[2] * 255.0) as u8, 255];
-            for px in pix.data.chunks_exact_mut(4) {
-                px.copy_from_slice(&b);
-            }
+            pix.data.as_chunks_mut::<4>().0.fill(b);
         }
         let clip_depth = self.clips.len();
         self.layers.push(Layer::new(pix, LayerKind::SoftMask { luminosity, backdrop, clip_depth }));
@@ -1148,7 +1269,7 @@ impl Device for DrawDevice<'_> {
     }
 
     fn begin_group(&mut self, area: Rect, isolated: bool, knockout: bool, blend: BlendMode, alpha: f32) {
-        let wrapped = self.ko_begin(area);
+        let wrapped = self.ko_begin(area, if isolated { alpha } else { 0.0 }, blend);
         let parent = self.layers.last().unwrap();
         let r = area.round_out().intersect(&self.scissor()).intersect(&parent.pix.rect());
         let r = if r.is_empty() { IRect::new(0, 0, 0, 0) } else { r };
@@ -1236,6 +1357,10 @@ impl Device for DrawDevice<'_> {
         if wrapped {
             self.ko_end();
         }
+    }
+
+    fn takes_samples(&self) -> bool {
+        true
     }
 
     fn simulates_overprint(&self) -> bool {

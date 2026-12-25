@@ -2,10 +2,11 @@
 //! high-level drawing calls (like MuPDF's device model). Implementations
 //! rasterize (draw), extract text, compute bounds, etc.
 
+use super::cache::GlyphBitmap;
 use super::font::PdfFont;
 use super::image::Image;
 use super::shading::Shading;
-use crate::geom::{Matrix, Rect};
+use crate::geom::{IRect, Matrix, Rect};
 use crate::pdf::object::ObjRef;
 use crate::raster::path::Path;
 use crate::raster::pixmap::{BlendMode, Pixmap};
@@ -55,6 +56,9 @@ impl Ink {
 
     /// The inks of a pixel after painting with coverage `a` (0..=255).
     pub fn apply(&self, old: [u8; 4], a: u32) -> [u8; 4] {
+        if a == 255 && self.mask == 0xF && self.mix.is_none() {
+            return self.replace;
+        }
         let mut out = old;
         for c in 0..4 {
             if self.mask & (1 << c) != 0 {
@@ -148,7 +152,12 @@ pub trait Device {
     /// next; `m` maps its pixels to device space, with sides that stay level
     /// and upright.
     fn fill_cells(&mut self, _cell: &Pixmap, _m: &Matrix, _area: Rect, _alpha: f32, _blend: BlendMode) {}
-    /// Whether [`fill_cells`](Self::fill_cells) does anything.
+    /// Paints `cell` with its corner at (`x`, `y`), but nothing beyond `clip`.
+    fn fill_cell(&mut self, _cell: &Pixmap, _x: i32, _y: i32, _clip: IRect) {}
+    /// Paints through a shape that has its corner at (`x`, `y`).
+    fn fill_shape(&mut self, _shape: &GlyphBitmap, _x: i32, _y: i32, _state: &PaintState) {}
+    /// Whether [`fill_cells`](Self::fill_cells), `fill_cell` and
+    /// `fill_shape` do anything.
     fn paints_cells(&self) -> bool {
         false
     }
@@ -178,6 +187,12 @@ pub trait Device {
     /// Device-space bounds of the current clip (used to skip invisible work).
     fn clip_bounds(&self) -> Rect {
         Rect::INFINITE
+    }
+
+    /// Whether images may have what [`Image::extra`] says; others are given
+    /// with their colours.
+    fn takes_samples(&self) -> bool {
+        false
     }
 
     /// Whether the device needs the actual glyph/vector content (false for

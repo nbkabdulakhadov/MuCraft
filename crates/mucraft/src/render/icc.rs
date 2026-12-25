@@ -470,21 +470,26 @@ impl IccProfile {
 #[derive(Debug)]
 pub struct IccTransform {
     pub n: usize,
+    /// Nodes of the table along each component (0: there is none).
     grid: usize,
-    /// sRGB values (0..1) per grid node.
+    /// sRGB values (0..1) per grid node, when they are all that is known.
     samples: Vec<[f32; 3]>,
     profile: IccProfile,
     /// For profiles of curves and a matrix: the curves of 8-bit values, and
     /// the matrix to linear sRGB. Made when images need them.
     quick: OnceLock<Option<Box<Quick>>>,
-    /// The samples of four inks for images, 1/4096 each.
-    fixed: OnceLock<Vec<[i16; 3]>>,
+    /// sRGB values per grid node for images, 1/4096 each. Made when images
+    /// need them.
+    fixed: OnceLock<Vec<[i16; 4]>>,
+    srgb: OnceLock<bool>,
+    even: OnceLock<bool>,
 }
 
 #[derive(Debug)]
 struct Quick {
-    linear: [[f32; 256]; 3],
-    m: [[f32; 3]; 3],
+    /// What each value of each component adds to linear sRGB, in steps of
+    /// 1/256 of those of `encode`.
+    light: [[[i32; 4]; 256]; 3],
     encode: &'static [u8],
 }
 
@@ -508,30 +513,14 @@ impl IccTransform {
     pub fn new(profile: IccProfile) -> Option<Arc<IccTransform>> {
         let n = profile.n;
         // Curves and a matrix are worked out as they are.
-        if matches!(profile.kind, Kind::MatrixTrc { .. }) {
-            return Some(Arc::new(IccTransform { n, grid: 0, samples: Vec::new(), profile, quick: OnceLock::new(), fixed: OnceLock::new() }));
-        }
-        let grid = match n {
-            1 => 256usize,
-            2 | 3 => 33,
-            4 => 17,
+        let grid = match (&profile.kind, n) {
+            (Kind::MatrixTrc { .. }, _) => 0,
+            (_, 1) => 256usize,
+            (_, 2 | 3) => 33,
+            (_, 4) => 17,
             _ => 0,
         };
-        let mut samples = Vec::new();
-        if grid > 0 {
-            let total = grid.pow(n as u32);
-            samples.reserve(total);
-            let mut c = [0f32; 8];
-            for i in 0..total {
-                let mut r = i;
-                for k in (0..n).rev() {
-                    c[k] = (r % grid) as f32 / (grid - 1) as f32;
-                    r /= grid;
-                }
-                samples.push(profile.eval(&c[..n]));
-            }
-        }
-        Some(Arc::new(IccTransform { n, grid, samples, profile, quick: OnceLock::new(), fixed: OnceLock::new() }))
+        Some(Arc::new(IccTransform { n, grid, samples: Vec::new(), profile, quick: OnceLock::new(), fixed: OnceLock::new(), srgb: OnceLock::new(), even: OnceLock::new() }))
     }
 
     /// A calibrated colour space (CalRGB): the exponents of its components,
@@ -557,11 +546,14 @@ impl IccTransform {
                 }
                 // The columns of the matrix to linear sRGB.
                 let s = [[3.133_856, -1.616_866_7, -0.490_614_6], [-0.978_768_4, 1.916_141_5, 0.033_454], [0.071_945_3, -0.228_991_4, 1.405_242_7f32]];
-                Some(Box::new(Quick {
-                    linear: std::array::from_fn(|c| std::array::from_fn(|v| trc[c].eval(v as f32 / 255.0))),
-                    m: std::array::from_fn(|i| std::array::from_fn(|c| (0..3).map(|k| s[i][k] * m[k][c]).sum())),
-                    encode: encode_table(),
-                }))
+                let to: [[f32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|c| (0..3).map(|k| s[i][k] * m[k][c]).sum()));
+                let light = std::array::from_fn(|c| {
+                    std::array::from_fn(|v| {
+                        let l = trc[c].eval(v as f32 / 255.0) * 16383.0 * 256.0;
+                        [to[0][c] * l, to[1][c] * l, to[2][c] * l, 0.0].map(|v| v.round().clamp(-5e8, 5e8) as i32)
+                    })
+                });
+                Some(Box::new(Quick { light, encode: encode_table() }))
             })
             .as_deref()
     }
@@ -605,42 +597,81 @@ impl IccTransform {
         out.map(|v| v.clamp(0.0, 1.0))
     }
 
-    /// Four inks between five nodes of the grid: the way to the farthest one
-    /// goes along the ink with the largest share first.
-    fn inks_to_rgb8(&self, c: &[u8; 4]) -> [u8; 3] {
-        let s = self.fixed.get_or_init(|| self.samples.iter().map(|v| v.map(|v| (v * 4096.0).round().clamp(-32768.0, 32767.0) as i16)).collect());
-        let g = self.grid as u32;
+    /// `N` components between `N` + 1 nodes of the grid: the way to the
+    /// farthest one goes along the one with the largest share first.
+    #[inline(always)]
+    fn between<const N: usize>(s: &[[i16; 4]], g: u32, c: &[u8; N]) -> [u8; 3] {
         let (mut at, mut step) = (0, 1);
-        let mut ways = [(0u32, 0u32); 4];
-        for i in (0..4).rev() {
+        // Shares above steps, so that both are sorted at once.
+        let mut ways = [0u64; N];
+        for i in (0..N).rev() {
             let p = c[i] as u32 * (g - 1);
             let base = (p / 255).min(g - 2);
             at += base * step;
-            ways[i] = (p - base * 255, step);
+            ways[i] = ((p - base * 255) as u64) << 32 | step as u64;
             step *= g;
         }
-        ways.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut order = |i: usize, j: usize| (ways[i], ways[j]) = (ways[i].max(ways[j]), ways[i].min(ways[j]));
+        if N == 4 {
+            order(0, 1);
+            order(2, 3);
+            order(0, 2);
+            order(1, 3);
+            order(1, 2);
+        } else {
+            order(0, 1);
+            order(1, 2);
+            order(0, 1);
+        }
         let mut left = 255;
-        let mut sum = [0i32; 3];
-        for (share, step) in ways.into_iter().chain([(0, 0)]) {
-            let v = s[at as usize];
-            for k in 0..3 {
-                sum[k] += v[k] as i32 * (left - share) as i32;
+        let mut sum = [0i32; 4];
+        for k in 0..=N {
+            let (share, step) = ways.get(k).map_or((0, 0), |w| ((w >> 32) as i32, *w as u32));
+            let v = &s[at as usize];
+            for k in 0..4 {
+                sum[k] += v[k] as i32 * (left - share);
             }
             left = share;
             at += step;
         }
         // Of 255 * 4096.
-        sum.map(|v| ((v + 2048) >> 12).clamp(0, 255) as u8)
+        [sum[0], sum[1], sum[2]].map(|v| ((v + 2048) >> 12).clamp(0, 255) as u8)
+    }
+
+    fn fixed(&self) -> &[[i16; 4]] {
+        self.fixed.get_or_init(|| {
+            let f = |v: f32| (v * 4096.0).round().clamp(-32768.0, 32767.0) as i16;
+            let f = |v: [f32; 3]| [f(v[0]), f(v[1]), f(v[2]), 0];
+            if !self.samples.is_empty() {
+                return self.samples.iter().map(|v| f(*v)).collect();
+            }
+            let node = |mut i: usize| {
+                let mut c = [0f32; 4];
+                for k in (0..self.n).rev() {
+                    c[k] = (i % self.grid) as f32 / (self.grid - 1) as f32;
+                    i /= self.grid;
+                }
+                f(self.profile.eval(&c[..self.n]))
+            };
+            (0..self.grid.pow(self.n as u32)).map(node).collect()
+        })
     }
 
     pub fn to_rgb8(&self, c: &[u8]) -> [u8; 3] {
-        if let (Some(c), false) = (c.first_chunk::<4>().filter(|_| self.n == 4), self.samples.is_empty()) {
-            return self.inks_to_rgb8(c);
+        if self.grid > 0 {
+            if let (1, Some(v)) = (self.n, c.first()) {
+                let v = self.fixed()[*v as usize];
+                return [v[0], v[1], v[2]].map(|v| ((v as i32 * 255 + 2048) >> 12).clamp(0, 255) as u8);
+            }
+            if let (4, Some(c)) = (self.n, c.first_chunk()) {
+                return Self::between::<4>(self.fixed(), self.grid as u32, c);
+            }
+            if let (3, Some(c)) = (self.n, c.first_chunk()) {
+                return Self::between::<3>(self.fixed(), self.grid as u32, c);
+            }
         }
-        if let Some(q) = self.quick().filter(|_| c.len() >= 3) {
-            let l = [q.linear[0][c[0] as usize], q.linear[1][c[1] as usize], q.linear[2][c[2] as usize]];
-            return q.m.map(|r| q.encode[((r[0] * l[0] + r[1] * l[1] + r[2] * l[2]).clamp(0.0, 1.0) * 16383.0 + 0.5) as usize & 16383]);
+        if let (Some(q), Some(c)) = (self.quick(), c.first_chunk()) {
+            return q.of(c);
         }
         let mut f = [0f32; 4];
         for i in 0..self.n.min(4) {
@@ -649,12 +680,78 @@ impl IccTransform {
         let v = self.to_rgb(&f[..self.n.min(4)]);
         [(v[0] * 255.0 + 0.5) as u8, (v[1] * 255.0 + 0.5) as u8, (v[2] * 255.0 + 0.5) as u8]
     }
+
+    /// The colours of pixels of `n` bytes, three bytes each.
+    pub fn row(&self, px: &[u8], n: usize, out: &mut [u8]) {
+        /// Pixels that are like the one before them have its colour.
+        #[inline(always)]
+        fn each<const N: usize>(px: &[u8], out: &mut [u8], f: impl Fn(&[u8; N]) -> [u8; 3]) {
+            let mut last = None;
+            for (o, p) in out.as_chunks_mut::<3>().0.iter_mut().zip(px.as_chunks::<N>().0) {
+                *o = match last {
+                    Some((q, c)) if q == p => c,
+                    _ => f(p),
+                };
+                last = Some((p, *o));
+            }
+        }
+        match (n, self.grid == 0, self.quick()) {
+            _ if n != self.n => px.chunks_exact(n).zip(out.chunks_exact_mut(3)).for_each(|(p, o)| o.copy_from_slice(&self.to_rgb8(p))),
+            (3, _, Some(q)) => each::<3>(px, out, |p| q.of(p)),
+            (3, false, _) => {
+                let s = self.fixed();
+                each::<3>(px, out, |p| Self::between(s, self.grid as u32, p));
+            }
+            (4, false, _) => {
+                let s = self.fixed();
+                each::<4>(px, out, |p| Self::between(s, self.grid as u32, p));
+            }
+            _ => px.chunks_exact(n).zip(out.chunks_exact_mut(3)).for_each(|(p, o)| o.copy_from_slice(&self.to_rgb8(p))),
+        }
+    }
+
+    /// Whether the mean of samples has about the mean of their colours: from
+    /// none to all of each component, and of all of them, colours change
+    /// evenly.
+    pub fn is_even(&self) -> bool {
+        *self.even.get_or_init(|| {
+            let at = |set: usize, v: u8| {
+                let mut c = [0; 8];
+                (0..self.n.min(8)).filter(|i| set >> i & 1 == 1).for_each(|i| c[i] = v);
+                self.to_rgb8(&c[..self.n.min(8)]).map(|v| v as i32)
+            };
+            let sets = (0..self.n.min(8)).map(|i| 1 << i).chain([(1 << self.n.min(8)) - 1]);
+            sets.into_iter().all(|set| {
+                let (a, b) = (at(set, 0), at(set, 255));
+                (1..8).all(|k| {
+                    let v = at(set, (k * 255 / 8) as u8);
+                    (0..3).all(|i| (v[i] - (a[i] * (8 - k) + b[i] * k) / 8).abs() <= 32)
+                })
+            })
+        })
+    }
+
+    /// Three components that are sRGB already, to within one level.
+    pub fn is_srgb(&self) -> bool {
+        *self.srgb.get_or_init(|| {
+            let same = |c: [u8; 3]| self.to_rgb8(&c).iter().zip(c).all(|(a, b)| a.abs_diff(b) <= 1);
+            self.n == 3 && (0..=255).all(|v| same([v; 3])) && (0..512).all(|i| same([i >> 6, i >> 3 & 7, i & 7].map(|v| (v * 255 / 7) as u8)))
+        })
+    }
+}
+
+impl Quick {
+    #[inline(always)]
+    fn of(&self, c: &[u8; 3]) -> [u8; 3] {
+        let (r, g, b) = (&self.light[0][c[0] as usize], &self.light[1][c[1] as usize], &self.light[2][c[2] as usize]);
+        std::array::from_fn(|i| self.encode[((r[i] + g[i] + b[i] + 128) >> 8).clamp(0, 16383) as usize & 16383])
+    }
 }
 
 /// What DeviceCMYK looks like: the profile that `$MUCRAFT_CMYK_ICC` names,
 /// else the printing of American magazines (SWOP), as other viewers have it.
 /// `tools/mkcmyk.py` made the table from its measurements.
-pub fn default_cmyk() -> &'static IccTransform {
+pub fn default_cmyk() -> &'static Arc<IccTransform> {
     static P: OnceLock<Arc<IccTransform>> = OnceLock::new();
     P.get_or_init(|| {
         let own = std::env::var("MUCRAFT_CMYK_ICC").ok().and_then(|p| std::fs::read(p).ok());
@@ -663,7 +760,7 @@ pub fn default_cmyk() -> &'static IccTransform {
         }
         let samples = include_bytes!("cmyk.bin").as_chunks::<6>().0.iter().map(|v| std::array::from_fn(|i| i16::from_le_bytes([v[2 * i], v[2 * i + 1]]) as f32 / 4096.0)).collect();
         let profile = IccProfile { n: 4, space: *b"CMYK", kind: Kind::GrayTrc(Curve::Identity), bp: [0.0; 3] };
-        Arc::new(IccTransform { n: 4, grid: 9, samples, profile, quick: OnceLock::new(), fixed: OnceLock::new() })
+        Arc::new(IccTransform { n: 4, grid: 9, samples, profile, quick: OnceLock::new(), fixed: OnceLock::new(), srgb: OnceLock::new(), even: OnceLock::new() })
     })
 }
 

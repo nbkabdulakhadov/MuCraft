@@ -195,7 +195,7 @@ impl Run<'_> {
                         out.extend(if bits == 1 { [if i == 1 { 255 } else { 0 }; 3] } else { self.color(i) });
                     }
                 }
-                let image = Image { w: w as u32, h: h as u32, n: 3, gray: false, data: Arc::new(out), interpolate: false, file: None };
+                let image = Image { w: w as u32, h: h as u32, n: 3, gray: false, data: Arc::new(out), interpolate: false, file: None, extra: None };
                 let m = if kind == 0x14 {
                     let (w, h) = (place[2] - place[0], place[3] - place[1]);
                     Matrix::new(w, 0.0, 0.0, h, place[0], self.h - place[3])

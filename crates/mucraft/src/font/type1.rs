@@ -484,9 +484,15 @@ impl Type1Font {
     }
 
     pub fn advance_width(&self, name: &str) -> Option<f32> {
-        let cs = self.charstring(name)?;
+        self.advance_width_of(self.glyph_index(name)?)
+    }
+
+    /// The same by the number of the glyph.
+    pub fn advance_width_of(&self, glyph: u32) -> Option<f32> {
+        let cs = self.program(&self.glyphs.get(glyph as usize)?.1);
         let mut sink = NullSink;
         let mut it = T1::new(self, &mut sink);
+        it.width_only = true;
         it.run(&cs, 0);
         it.width_set.then_some(it.width)
     }
@@ -550,6 +556,8 @@ struct T1<'a, 's> {
     open: bool,
     width: f32,
     width_set: bool,
+    /// Whether to stop at the width.
+    width_only: bool,
     flex: Option<Vec<(f32, f32)>>,
     flex_start: (f32, f32),
     ended: bool,
@@ -571,6 +579,7 @@ impl<'a, 's> T1<'a, 's> {
             open: false,
             width: 0.0,
             width_set: false,
+            width_only: false,
             flex: None,
             flex_start: (0.0, 0.0),
             ended: false,
@@ -724,6 +733,10 @@ impl<'a, 's> T1<'a, 's> {
                         self.width = wx;
                         self.width_set = true;
                     }
+                    if self.width_only {
+                        self.ended = true;
+                        return;
+                    }
                     self.sp = 0;
                 }
                 14 => {
@@ -780,6 +793,7 @@ impl<'a, 's> T1<'a, 's> {
                     self.width = wx;
                     self.width_set = true;
                 }
+                self.ended |= self.width_only;
                 self.sp = 0;
             }
             12 => {
