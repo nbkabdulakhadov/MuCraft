@@ -164,6 +164,8 @@ All nine tasks mixed, 32 clients without a pause:
 | most memory | 1.4 GB | 0.46 GB | 0.75 GB |
 | memory kept afterwards | 0.3 GB | 0.44 GB | 0.74 GB |
 
+The same load for 120 s on four cores (25 December, the server and the clients on the same ones), with the program built in the same way: with the library of 0.1.0 it needed 0.40 GB at most and kept 0.38 GB afterwards, with that of today 0.26 GB and 0.17 GB, and it answered 159 requests a second where it answered 151. The container image has the library of 0.1.0 until it is built again.
+
 500 requests at the same moment:
 
 | | Gotenberg | MuCraft, image | MuCraft, program |
