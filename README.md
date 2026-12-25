@@ -2,9 +2,16 @@
 
 # MuCraft
 
-A fast library and command-line tool that reads, renders, edits and signs PDF files and converts other documents to PDF. Written in Rust without any dependencies beyond `std`, under the **MIT** licence.
+MuCraft reads, draws, changes, signs and converts documents (PDF, Word, Excel, PowerPoint, OpenDocument, iWork, HTML, Markdown, EPUB, PostScript, CorelDRAW, Visio, images and many others) in place of MuPDF and Gotenberg: what `mutool` and PyMuPDF do with documents, and what Gotenberg answers over HTTP, faster than both ([numbers](https://github.com/portable-document-format/MuCraft/blob/main/docs/performance.md)). It is written in Rust with nothing but `std`, under the MIT licence, and clean-room: from the public specifications, with no code of MuPDF read or ported.
 
-It is a clean-room alternative to MuPDF: written from the public specifications, with no MuPDF code read or ported.
+| Part | What it is |
+|---|---|
+| [MuCraft](https://github.com/portable-document-format/MuCraft) | the library, for Rust and C, and the program `mucraft`, which does what `mutool` does |
+| [mucraft-server](https://github.com/portable-document-format/mucraft-server) | the routes of Gotenberg and the operations of MuPDF's tools over HTTP; the image `nbkabdulaxadov/mucraft-server` |
+| [mucraft-python](https://github.com/portable-document-format/mucraft-python) | for Python, with the names of PyMuPDF: `pip install mucraft` |
+| [mucraft-csharp](https://github.com/portable-document-format/mucraft-csharp) | for .NET: `dotnet add package MuCraft` |
+
+This repository has the library and the program `mucraft`.
 
 ## What it does
 
@@ -12,7 +19,7 @@ It is a clean-room alternative to MuPDF: written from the public specifications,
 - **Draws** pages as images (PNG, JPEG, WebP, SVG) and **extracts** their text, also as Markdown, HTML or JSON
 - **Converts** any of these to PDF, with the text still searchable
 - **Edits** PDF: merge, split, reorder, rotate, crop, stamp, annotate, redact, fill forms, encrypt and decrypt, make smaller, change metadata, bookmarks and attached files, one by one or several in turn
-- **Serves** all this over HTTP with the routes of Gotenberg: [mucraft-server](https://github.com/portable-document-format/mucraft-server)
+- **Serves** all this over HTTP with the routes of Gotenberg and the operations of MuPDF's tools: [mucraft-server](https://github.com/portable-document-format/mucraft-server)
 - **Signs** PDF and verifies signatures, with time stamps and revocation checks
 
 Everything in detail: [docs/features.md](docs/features.md)
