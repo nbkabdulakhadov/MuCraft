@@ -33,6 +33,9 @@ pub struct DocCaches {
     pub written_fonts: Mutex<HashMap<Vec<u8>, Option<Arc<PdfFont>>>>,
     pub images: Mutex<HashMap<(ObjRef, u32), Option<Arc<Image>>>>,
     pub image_bytes: Mutex<usize>,
+    /// The images that were drawn once: they are kept when they are drawn
+    /// again.
+    pub images_seen: Mutex<std::collections::HashSet<(ObjRef, u32)>>,
     /// What could not be read, for whoever asks.
     pub warnings: Mutex<Vec<String>>,
     pub icc: Mutex<HashMap<ObjRef, Option<Arc<super::icc::IccTransform>>>>,

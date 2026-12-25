@@ -7,6 +7,7 @@
 
 use super::icc::IccTransform;
 use super::image::{shrink_bits, spread, Colors, Image};
+use crate::codec::jpeg::{Planes, RowScratch};
 use crate::codec::par_bands;
 use crate::geom::{IRect, Matrix};
 use crate::raster::pixmap::mul255;
@@ -220,11 +221,13 @@ enum Src<'a> {
 }
 
 impl<'a> Src<'a> {
-    fn of(data: &'a [u8], w: usize, h: usize, from: usize, colors: &'a Colors, alpha: Option<(&'a [u8], &'a Colors)>) -> Src<'a> {
-        match (colors, &alpha) {
-            (Colors::Own, None) => Src::Whole(Cow::Borrowed(data)),
-            _ => Src::Made(Made { data, w, h, from, colors, alpha }),
-        }
+    fn of(img: &'a Image, from: usize, colors: &'a Colors, alpha: Option<(&'a [u8], &'a Colors)>) -> Option<Src<'a>> {
+        let (data, w, h) = (pixels(img)?, img.w as usize, img.h as usize);
+        let planes = img.extra.as_ref().and_then(|e| e.planes.as_deref());
+        Some(match (colors, &alpha, planes) {
+            (Colors::Own, None, None) => Src::Whole(Cow::Borrowed(data)),
+            _ => Src::Made(Made { data, w, h, from, colors, alpha, planes }),
+        })
     }
 }
 
@@ -238,6 +241,18 @@ struct Made<'a> {
     colors: &'a Colors,
     /// The opacity of each pixel, which its colours are multiplied with.
     alpha: Option<(&'a [u8], &'a Colors)>,
+    /// What gives the rows of `data`, which has none then.
+    planes: Option<&'a Planes>,
+}
+
+/// Memory for making rows of a [`Made`].
+#[derive(Default)]
+struct Tmp {
+    px: Vec<u8>,
+    alpha: Vec<u8>,
+    /// A row of the planes.
+    full: Vec<u8>,
+    rows: RowScratch,
 }
 
 static OWN: Colors = Colors::Own;
@@ -249,6 +264,9 @@ fn colors(img: &Image) -> &Colors {
 
 /// The bytes that the pixels of an image take, when it has all of them.
 fn pixels(img: &Image) -> Option<&[u8]> {
+    if img.extra.as_ref().is_some_and(|e| e.planes.is_some()) {
+        return Some(&[]);
+    }
     let row = if matches!(colors(img), Colors::Bits { .. }) { (img.w as usize).div_ceil(8) } else { img.w as usize * img.n as usize };
     img.data.get(..row * img.h as usize).filter(|_| img.w > 0 && img.h > 0)
 }
@@ -275,10 +293,20 @@ impl Made<'_> {
     }
 
     /// The pixels `cols` of row `y`, as many as `out` has room for.
-    fn row(&self, y: usize, cols: Range<usize>, out: &mut [u8], tmp: &mut [Vec<u8>; 2]) {
-        let Some((data, of)) = self.alpha else { return row_of(self.data, self.w, self.from, self.colors, y, cols, out) };
-        let [px, alpha] = tmp;
+    fn row(&self, y: usize, cols: Range<usize>, out: &mut [u8], tmp: &mut Tmp) {
+        let Tmp { px, alpha, full, rows } = tmp;
+        // The pixels of the row, and which row of those they are.
+        let (pixels, line) = match self.planes {
+            Some(p) => {
+                full.resize(self.w * self.from, 0);
+                p.row(y, full, rows);
+                (&full[..], 0)
+            }
+            None => (self.data, y),
+        };
+        let Some((data, of)) = self.alpha else { return row_of(pixels, self.w, self.from, self.colors, line, cols, out) };
         let at = y * self.w + cols.start..y * self.w + cols.end;
+        let own = line * self.w + cols.start..line * self.w + cols.end;
         let a = if let Colors::Own = of {
             &data[at.clone()]
         } else {
@@ -287,11 +315,11 @@ impl Made<'_> {
             alpha
         };
         if matches!(self.colors, Colors::Own) {
-            return premultiply(&self.data[at.start * self.from..at.end * self.from], self.from, a, out);
+            return premultiply(&pixels[own.start * self.from..own.end * self.from], self.from, a, out);
         }
         let n = if let Colors::Bits { n, .. } = self.colors { *n } else { 3 };
         px.resize(cols.len() * n, 0);
-        row_of(self.data, self.w, self.from, self.colors, y, cols, px);
+        row_of(pixels, self.w, self.from, self.colors, line, cols, px);
         premultiply(px, n, a, out);
     }
 
@@ -315,7 +343,7 @@ struct Lines {
     at: [usize; 2],
     px: [Vec<u8>; 2],
     last: usize,
-    tmp: [Vec<u8>; 2],
+    tmp: Tmp,
 }
 
 impl Lines {
@@ -463,7 +491,7 @@ impl<'a> Sampler<'a> {
     /// `area`.
     pub fn new(img: &'a Image, ctm: &Matrix, area: IRect) -> Option<Sampler<'a>> {
         let (w, h, n) = (img.w as usize, img.h as usize, img.n as usize);
-        let data = pixels(img)?;
+        pixels(img)?;
         let colors = colors(img);
         let mask = img.extra.as_ref().and_then(|e| e.mask.as_ref()).filter(|m| pixels(m).is_some());
         let same = mask.filter(|m| (m.w, m.h) == (img.w, img.h));
@@ -473,12 +501,12 @@ impl<'a> Sampler<'a> {
             _ => None,
         };
         let colors = if after.is_some() { &OWN } else { colors };
-        let src = Src::of(data, w, h, n, colors, same.and_then(|m| Some((pixels(m)?, self::colors(m)))));
+        let src = Src::of(img, n, colors, same.and_then(|m| Some((pixels(m)?, self::colors(m)))))?;
         let px = Plane::new(src, w, h, n, img.is_stencil(), img.interpolate, ctm, area)?;
         let mask = match mask.filter(|_| same.is_none()) {
             Some(m) => {
                 let (w, h) = (m.w as usize, m.h as usize);
-                Some(Plane::new(Src::of(pixels(m)?, w, h, 1, self::colors(m), None), w, h, 1, false, m.interpolate, ctm, area)?)
+                Some(Plane::new(Src::of(m, 1, self::colors(m), None)?, w, h, 1, false, m.interpolate, ctm, area)?)
             }
             None => None,
         };
@@ -1121,7 +1149,7 @@ mod tests {
         }
         let gray = Image { data: Arc::new((0..w * h).map(|i| two[bit(i)][0]).collect()), ..image(w, h, 1) };
         let rgb = Image { data: Arc::new(gray.data.iter().flat_map(|v| [*v; 3]).collect()), ..image(w, h, 3) };
-        let packed = |n| Image { data: Arc::new(bits.clone()), extra: Some(Arc::new(Extra { colors: Colors::Bits { two, n }, mask: None })), ..image(w, h, 1) };
+        let packed = |n| Image { data: Arc::new(bits.clone()), extra: Some(Arc::new(Extra { colors: Colors::Bits { two, n }, mask: None, planes: None })), ..image(w, h, 1) };
         let area = IRect::new(3, 2, 90, 61);
         for m in [Matrix::new(75.0, 0.0, 0.0, 43.0, 5.0, 7.0), Matrix::new(33.3, 0.0, 0.0, 20.1, 5.2, 7.0), Matrix::new(110.0, 9.0, -7.0, 61.0, 1.0, 0.0), Matrix::new(31.0, 2.0, -1.5, 19.0, 9.0, 8.0), Matrix::new(0.0, 50.0, 60.0, 0.0, 4.0, 3.0)] {
             let of = |img: &Image| draw(img, m, area);
@@ -1139,7 +1167,7 @@ mod tests {
                     Some(Extra { colors: Colors::Bits { two, n }, .. }) => Colors::Bits { two: *two, n: *n },
                     _ => Colors::Own,
                 };
-                Image { extra: Some(Arc::new(Extra { colors, mask: Some(mask) })), ..img }
+                Image { extra: Some(Arc::new(Extra { colors, mask: Some(mask), planes: None })), ..img }
             };
             let want = of(&masked(rgb.clone(), gray.clone()));
             assert!(of(&masked(rgb.clone(), packed(1))) == want && of(&masked(packed(3), packed(1))) == want, "{m:?}");

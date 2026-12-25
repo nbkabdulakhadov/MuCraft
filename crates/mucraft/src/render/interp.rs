@@ -1260,6 +1260,7 @@ impl<'a> Interp<'a> {
                 let hit = caches.images.lock().unwrap().get(&key).cloned();
                 match hit {
                     Some(i) => i,
+                    None if caches.images_seen.lock().unwrap().insert(key) => load(),
                     None => {
                         let i = load();
                         let sz = i.as_ref().map_or(0, |i| i.bytes());

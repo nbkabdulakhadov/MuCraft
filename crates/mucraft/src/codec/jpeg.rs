@@ -1102,8 +1102,25 @@ fn upsample_map(out_len: usize, src_len: usize, f: usize, fmax: usize) -> Vec<(u
     v
 }
 
+/// The decoded planes of the components of an image, which give its rows.
+pub struct Planes {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes of a pixel of the rows.
+    pub components: u8,
+    pub truncated: bool,
+    planes: Vec<Vec<u8>>,
+    /// Of each plane: its width, and how many of its samples there are to
+    /// one of the image across (1 or 2; 0 for other numbers).
+    strides: Vec<(usize, u8)>,
+    maps_x: Vec<Vec<(u32, u32, u16)>>,
+    maps_y: Vec<Vec<(u32, u32, u16)>>,
+    /// Whether YCbCr (or YCCK) is to become RGB (or CMYK).
+    transform: bool,
+}
+
 impl Decoder<'_> {
-    fn output(&self, opts: &DecodeOptions) -> JpegImage {
+    fn planes(self, opts: &DecodeOptions) -> Planes {
         let shift = self.shift;
         let ow = self.width.div_ceil(1 << shift);
         let oh = self.height.div_ceil(1 << shift);
@@ -1111,98 +1128,103 @@ impl Decoder<'_> {
         // Of each component: the size of its blocks, and what it has of the
         // samples of the image, with its own scale.
         let size: Vec<(usize, usize, usize)> = self.comps.iter().map(|c| (8usize >> c.shift, c.h << (shift - c.shift), c.v << (shift - c.shift))).collect();
-        // Colour transform decision.
         let transform = match opts.color_transform {
             Some(t) => t && (nc == 3 || nc == 4),
             None => match self.adobe {
                 Some(t) => t != 0 && (nc == 3 || nc == 4),
-                None => {
-                    if nc == 3 {
-                        // RGB component ids mean no transform.
-                        !(self.comps[0].id == b'R' && self.comps[1].id == b'G' && self.comps[2].id == b'B')
-                    } else {
-                        false
-                    }
-                }
+                // RGB component ids mean no transform.
+                None => nc == 3 && !(self.comps[0].id == b'R' && self.comps[1].id == b'G' && self.comps[2].id == b'B'),
             },
         };
-        let out_c = if nc == 2 { 1 } else { nc };
-        let mut out = vec![0u8; ow * oh * out_c];
-        let maps_x: Vec<Vec<(u32, u32, u16)>> =
-            self.comps.iter().zip(&size).map(|(c, s)| upsample_map(ow, c.bw * s.0, s.1, self.hmax)).collect();
-        let maps_y: Vec<Vec<(u32, u32, u16)>> =
-            self.comps.iter().zip(&size).map(|(c, s)| upsample_map(oh, c.bh * s.0, s.2, self.vmax)).collect();
+        let maps_x = self.comps.iter().zip(&size).map(|(c, s)| upsample_map(ow, c.bw * s.0, s.1, self.hmax)).collect();
+        let maps_y = self.comps.iter().zip(&size).map(|(c, s)| upsample_map(oh, c.bh * s.0, s.2, self.vmax)).collect();
+        let strides = self.comps.iter().zip(&size).map(|(c, s)| (c.bw * s.0, if s.1 == self.hmax { 1 } else if s.1 * 2 == self.hmax { 2 } else { 0 })).collect();
+        let planes = self.comps.into_iter().map(|c| c.plane).collect();
+        Planes { width: ow as u32, height: oh as u32, components: if nc == 2 { 1 } else { nc as u8 }, truncated: self.truncated, planes, strides, maps_x, maps_y, transform }
+    }
+}
+
+/// Memory for making rows of [`Planes`].
+#[derive(Default)]
+pub struct RowScratch {
+    rows: Vec<Vec<u8>>,
+    vrow: Vec<u16>,
+}
+
+impl Planes {
+    /// The memory the planes take.
+    pub fn bytes(&self) -> usize {
+        self.planes.iter().map(Vec::len).sum()
+    }
+
+    /// Row `y` of the image: `components` bytes a pixel.
+    pub fn row(&self, y: usize, o: &mut [u8], s: &mut RowScratch) {
+        let (ow, nc) = (self.width as usize, self.planes.len());
+        s.rows.resize_with(nc, Vec::new);
         let t = ycc_tables();
-        let row_bytes = ow * out_c;
-        // Bands of output rows on all cores.
-        let fill = |y0: usize, band: &mut [u8]| {
-        let mut rows: Vec<Vec<u8>> = vec![vec![0u8; ow]; nc];
-        let mut vrow: Vec<u16> = Vec::new();
-        for (dy, o) in band.chunks_mut(row_bytes).enumerate() {
-            let y = y0 + dy;
-            for (ci, c) in self.comps.iter().enumerate().take(nc) {
-                let (bsize, h, _) = size[ci];
-                let stride = c.bw * bsize;
-                let (y0, y1, wy) = maps_y[ci][y];
-                let r0 = &c.plane[y0 as usize * stride..(y0 as usize + 1) * stride];
-                let r1 = &c.plane[y1 as usize * stride..(y1 as usize + 1) * stride];
-                let row = &mut rows[ci];
-                let mx = &maps_x[ci];
-                if h == self.hmax && wy == 0 {
-                    row.copy_from_slice(&r0[..ow]);
-                } else if h * 2 == self.hmax && wy % 64 == 0 {
-                    // Vertical blend (weights in quarters), then the 2×
-                    // triangle filter (fancy upsampling), vectorised.
-                    let q = wy / 64;
-                    vrow.clear();
-                    vrow.extend(r0.iter().zip(r1).map(|(&a, &b)| a as u16 * (4 - q) + b as u16 * q));
-                    super::simd::upsample_h2(&vrow, row);
-                } else {
-                    let wy = wy as u32;
-                    for x in 0..ow {
-                        let (x0, x1, wx) = mx[x];
-                        let wx = wx as u32;
-                        let a = r0[x0 as usize] as u32 * (256 - wx) + r0[x1 as usize] as u32 * wx;
-                        let b = r1[x0 as usize] as u32 * (256 - wx) + r1[x1 as usize] as u32 * wx;
-                        row[x] = ((a * (256 - wy) + b * wy + 32768) >> 16) as u8;
-                    }
+        for (ci, plane) in self.planes.iter().enumerate() {
+            let (stride, across) = self.strides[ci];
+            let (y0, y1, wy) = self.maps_y[ci][y];
+            let r0 = &plane[y0 as usize * stride..(y0 as usize + 1) * stride];
+            let r1 = &plane[y1 as usize * stride..(y1 as usize + 1) * stride];
+            let row = &mut s.rows[ci];
+            row.resize(ow, 0);
+            let mx = &self.maps_x[ci];
+            if across == 1 && wy == 0 {
+                row.copy_from_slice(&r0[..ow]);
+            } else if across == 2 && wy % 64 == 0 {
+                // Vertical blend (weights in quarters), then the 2x
+                // triangle filter (fancy upsampling), vectorised.
+                let q = wy / 64;
+                s.vrow.clear();
+                s.vrow.extend(r0.iter().zip(r1).map(|(&a, &b)| a as u16 * (4 - q) + b as u16 * q));
+                super::simd::upsample_h2(&s.vrow, row);
+            } else {
+                let wy = wy as u32;
+                for x in 0..ow {
+                    let (x0, x1, wx) = mx[x];
+                    let wx = wx as u32;
+                    let a = r0[x0 as usize] as u32 * (256 - wx) + r0[x1 as usize] as u32 * wx;
+                    let b = r1[x0 as usize] as u32 * (256 - wx) + r1[x1 as usize] as u32 * wx;
+                    row[x] = ((a * (256 - wy) + b * wy + 32768) >> 16) as u8;
                 }
             }
-            match (nc, transform) {
-                (1, _) | (2, _) => o.copy_from_slice(&rows[0][..ow]),
-                (3, true) => super::simd::ycc_to_rgb(&rows[0][..ow], &rows[1][..ow], &rows[2][..ow], o),
-                (4, true) => {
-                    for x in 0..ow {
-                        let yy = rows[0][x] as i32;
-                        let cb = rows[1][x] as usize;
-                        let cr = rows[2][x] as usize;
-                        let r = clamp_u8(yy + t.cr_r[cr]);
-                        let g = clamp_u8(yy + ((t.cb_g[cb] + t.cr_g[cr]) >> 16));
-                        let b = clamp_u8(yy + t.cb_b[cb]);
-                        if nc == 3 {
-                            o[x * 3] = r;
-                            o[x * 3 + 1] = g;
-                            o[x * 3 + 2] = b;
-                        } else {
-                            o[x * 4] = 255 - r;
-                            o[x * 4 + 1] = 255 - g;
-                            o[x * 4 + 2] = 255 - b;
-                            o[x * 4 + 3] = rows[3][x];
-                        }
-                    }
+        }
+        let rows = &s.rows;
+        match (nc, self.transform) {
+            (1, _) | (2, _) => o[..ow].copy_from_slice(&rows[0][..ow]),
+            (3, true) => super::simd::ycc_to_rgb(&rows[0][..ow], &rows[1][..ow], &rows[2][..ow], &mut o[..ow * 3]),
+            (4, true) => {
+                for x in 0..ow {
+                    let yy = rows[0][x] as i32;
+                    let (cb, cr) = (rows[1][x] as usize, rows[2][x] as usize);
+                    o[x * 4] = 255 - clamp_u8(yy + t.cr_r[cr]);
+                    o[x * 4 + 1] = 255 - clamp_u8(yy + ((t.cb_g[cb] + t.cr_g[cr]) >> 16));
+                    o[x * 4 + 2] = 255 - clamp_u8(yy + t.cb_b[cb]);
+                    o[x * 4 + 3] = rows[3][x];
                 }
-                _ => {
-                    for x in 0..ow {
-                        for ci in 0..nc {
-                            o[x * nc + ci] = rows[ci][x];
-                        }
+            }
+            _ => {
+                for x in 0..ow {
+                    for ci in 0..nc {
+                        o[x * nc + ci] = rows[ci][x];
                     }
                 }
             }
         }
-        };
-        if row_bytes > 0 {
-            super::par_bands(&mut out, row_bytes, 32, fill);
+    }
+
+    /// All the rows, made on all cores.
+    pub fn image(&self) -> JpegImage {
+        let (ow, oh, out_c) = (self.width as usize, self.height as usize, self.components as usize);
+        let mut out = vec![0u8; ow * oh * out_c];
+        if ow * out_c > 0 {
+            super::par_bands(&mut out, ow * out_c, 32, |y0, band| {
+                let mut s = RowScratch::default();
+                for (dy, o) in band.chunks_exact_mut(ow * out_c).enumerate() {
+                    self.row(y0 + dy, o, &mut s);
+                }
+            });
         }
         JpegImage { width: ow as u32, height: oh as u32, components: out_c as u8, data: out, truncated: self.truncated }
     }
@@ -1273,7 +1295,22 @@ pub fn decode(data: &[u8], opts: &DecodeOptions) -> Result<JpegImage, JpegError>
         _ => 0,
     };
     d.decode()?;
-    Ok(d.output(opts))
+    Ok(d.planes(opts).image())
+}
+
+/// Decodes a JPEG image into the planes of its components, which give its
+/// rows when they are asked for.
+pub fn decode_planes(data: &[u8], opts: &DecodeOptions) -> Result<Planes, JpegError> {
+    let mut d = Decoder::new(data);
+    d.known = opts.height;
+    d.shift = match opts.scale_denom {
+        8 => 3,
+        4 => 2,
+        2 => 1,
+        _ => 0,
+    };
+    d.decode()?;
+    Ok(d.planes(opts))
 }
 
 #[cfg(test)]

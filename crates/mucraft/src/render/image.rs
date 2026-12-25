@@ -37,6 +37,9 @@ pub struct Extra {
     pub colors: Colors,
     /// Gray levels that say how opaque the image is, at their own size.
     pub mask: Option<Image>,
+    /// Where the samples are, when `data` has none: the planes of a JPEG
+    /// image, which give its rows.
+    pub planes: Option<Arc<jpeg::Planes>>,
 }
 
 /// What samples are.
@@ -112,7 +115,8 @@ impl Image {
 
     /// The memory its pixels take.
     pub fn bytes(&self) -> usize {
-        self.data.len() + self.extra.as_ref().and_then(|e| e.mask.as_ref()).map_or(0, |m| m.data.len())
+        let extra = self.extra.as_deref();
+        self.data.len() + extra.and_then(|e| e.mask.as_ref()).map_or(0, |m| m.data.len()) + extra.and_then(|e| e.planes.as_ref()).map_or(0, |p| p.bytes())
     }
 
     fn new(w: usize, h: usize, n: usize, gray: bool, data: Vec<u8>, interpolate: bool) -> Image {
@@ -124,7 +128,7 @@ impl Image {
     fn of_bits(mut bits: Vec<u8>, w: usize, h: usize, two: [[u8; 3]; 2], interpolate: bool) -> Image {
         bits.resize(w.div_ceil(8) * h, 0);
         let n = if two.iter().all(|c| c[0] == c[1] && c[1] == c[2]) { 1 } else { 3 };
-        Image { extra: Some(Arc::new(Extra { colors: Colors::Bits { two, n }, mask: None })), ..Image::new(w, h, 1, true, bits, interpolate) }
+        Image { extra: Some(Arc::new(Extra { colors: Colors::Bits { two, n }, mask: None, planes: None })), ..Image::new(w, h, 1, true, bits, interpolate) }
     }
 
     /// With what `data` lacks worked in: opaque colours, or premultiplied
@@ -133,18 +137,22 @@ impl Image {
     fn whole(self, want: (f32, f32)) -> Image {
         let Some(extra) = self.extra.clone() else { return self };
         let (mut w, mut h, n) = (self.w as usize, self.h as usize, self.n as usize);
+        let base: Cow<[u8]> = match &extra.planes {
+            Some(p) => Cow::Owned(p.image().data),
+            None => Cow::Borrowed(&self.data[..]),
+        };
         let (mut px, n) = match &extra.colors {
-            Colors::Own => (Cow::Borrowed(&self.data[..]), n),
+            Colors::Own => (Cow::Borrowed(&base[..]), n),
             Colors::Bits { two, n } => {
                 let (row, mut px) = (w.div_ceil(8), vec![0u8; w * h * n]);
                 par_bands(&mut px, w * n, (1usize << 16).div_ceil(w.max(1)), |first, band| {
-                    band.chunks_exact_mut(w * n).zip(self.data[first * row..].chunks_exact(row)).for_each(|(o, bits)| spread(bits, 0..w, two, *n, o));
+                    band.chunks_exact_mut(w * n).zip(base[first * row..].chunks_exact(row)).for_each(|(o, bits)| spread(bits, 0..w, two, *n, o));
                 });
                 (Cow::Owned(px), *n)
             }
             c => {
                 let mut rgb = vec![0u8; w * h * 3];
-                par_bands(&mut rgb, 3, 1 << 15, |first, band| c.of(&self.data[first * n..first * n + band.len() / 3 * n], n, band));
+                par_bands(&mut rgb, 3, 1 << 15, |first, band| c.of(&base[first * n..first * n + band.len() / 3 * n], n, band));
                 (Cow::Owned(rgb), 3)
             }
         };
@@ -454,12 +462,17 @@ struct Raw {
     /// as stored in the file when `packed`.
     samples: Vec<u8>,
     packed: bool,
+    /// The planes of a JPEG image, when `samples` are not made of them yet.
+    planes: Option<jpeg::Planes>,
     /// JPX colour space hint and alpha.
     jpx_cs: Option<jpx::JpxColorSpace>,
     jpx_alpha: Option<Vec<u8>>,
 }
 
-fn decode_raw(doc: &Document, d: &Dict, data: Vec<u8>, codec: Option<ImageCodec>, is_mask: bool, want: (f32, f32), enough: f32) -> Option<Raw> {
+/// With `planes`, a JPEG image of colours keeps the planes of its
+/// components.
+#[allow(clippy::too_many_arguments)]
+fn decode_raw(doc: &Document, d: &Dict, data: Vec<u8>, codec: Option<ImageCodec>, is_mask: bool, want: (f32, f32), enough: f32, planes: bool) -> Option<Raw> {
     let mut w = doc.resolve(&get_any(doc, d, &[b"Width", b"W"])).as_int().unwrap_or(0).max(0) as usize;
     let mut h = doc.resolve(&get_any(doc, d, &[b"Height", b"H"])).as_int().unwrap_or(0).max(0) as usize;
     let mut bpc = if is_mask { 1 } else { get_any(doc, d, &[b"BitsPerComponent", b"BPC"]).as_int().unwrap_or(8) as u32 };
@@ -483,7 +496,20 @@ fn decode_raw(doc: &Document, d: &Dict, data: Vec<u8>, codec: Option<ImageCodec>
                     denom = [8, 4, 2, 1].into_iter().find(|&d| fits(d)).unwrap_or(1);
                 }
             }
-            let img = match jpeg::decode(&data, &jpeg::DecodeOptions { color_transform, scale_denom: denom, height: u16::try_from(h).ok() }) {
+            let opts = jpeg::DecodeOptions { color_transform, scale_denom: denom, height: u16::try_from(h).ok() };
+            let planes = (planes && info.as_ref().is_some_and(|i| matches!(i.components, 3 | 4))).then(|| jpeg::decode_planes(&data, &opts));
+            if let Some(p) = planes {
+                let p = match p {
+                    Ok(p) => p,
+                    Err(e) => {
+                        doc.warn(format!("an image said to be JPEG is none: {}", e.0));
+                        return None;
+                    }
+                };
+                let (w, h, comps) = (p.width as usize, p.height as usize, p.components as usize);
+                return Some(Raw { w, h, comps, bpc: 8, samples: Vec::new(), packed: false, jpx_cs: None, jpx_alpha: None, planes: Some(p) });
+            }
+            let img = match jpeg::decode(&data, &opts) {
                 Ok(i) => i,
                 Err(e) => {
                     doc.warn(format!("an image said to be JPEG is none: {}", e.0));
@@ -500,6 +526,7 @@ fn decode_raw(doc: &Document, d: &Dict, data: Vec<u8>, codec: Option<ImageCodec>
                 packed: false,
                 jpx_cs: None,
                 jpx_alpha: None,
+                planes: None,
             })
         }
         Some(ImageCodec::Jpx) => {
@@ -521,6 +548,7 @@ fn decode_raw(doc: &Document, d: &Dict, data: Vec<u8>, codec: Option<ImageCodec>
                 packed: false,
                 jpx_cs: Some(img.colorspace),
                 jpx_alpha: img.alpha,
+                planes: None,
             })
         }
         Some(ImageCodec::Jbig2 { globals }) => {
@@ -531,7 +559,7 @@ fn decode_raw(doc: &Document, d: &Dict, data: Vec<u8>, codec: Option<ImageCodec>
             for b in packed.iter_mut() {
                 *b = !*b;
             }
-            Some(Raw { w, h, comps: 1, bpc: 1, samples: packed, packed: true, jpx_cs: None, jpx_alpha: None })
+            Some(Raw { w, h, comps: 1, bpc: 1, samples: packed, packed: true, jpx_cs: None, jpx_alpha: None, planes: None })
         }
         Some(ImageCodec::Ccitt(mut p)) => {
             if p.columns == 0 || p.columns == 1728 && w != 0 && w != 1728 {
@@ -543,13 +571,13 @@ fn decode_raw(doc: &Document, d: &Dict, data: Vec<u8>, codec: Option<ImageCodec>
             }
             let (packed, _e) = ccitt::decode(&data, &p);
             let cw = p.columns as usize;
-            Some(Raw { w: cw.max(1), h, comps: 1, bpc: 1, samples: packed, packed: true, jpx_cs: None, jpx_alpha: None })
+            Some(Raw { w: cw.max(1), h, comps: 1, bpc: 1, samples: packed, packed: true, jpx_cs: None, jpx_alpha: None, planes: None })
         }
         None => {
             if w == 0 || h == 0 {
                 return None;
             }
-            Some(Raw { w, h, comps: if is_mask { 1 } else { 0 }, bpc, samples: data, packed: true, jpx_cs: None, jpx_alpha: None })
+            Some(Raw { w, h, comps: if is_mask { 1 } else { 0 }, bpc, samples: data, packed: true, jpx_cs: None, jpx_alpha: None, planes: None })
         }
     }
 }
@@ -574,7 +602,7 @@ pub(crate) fn samples(doc: &Document, s: &Stream) -> Option<Samples> {
     let (data, codec) = stream::decode(doc, s, true).ok()?;
     let d = &s.dict;
     let jpeg = matches!(codec, Some(ImageCodec::Dct { .. }));
-    let mut raw = decode_raw(doc, d, data, codec, false, (0.0, 0.0), f32::INFINITY)?;
+    let mut raw = decode_raw(doc, d, data, codec, false, (0.0, 0.0), f32::INFINITY, false)?;
     if raw.jpx_alpha.is_some() || (raw.w as u64) * (raw.h as u64) > MAX_SAMPLES {
         return None;
     }
@@ -725,11 +753,11 @@ impl Image {
             _ => None,
         };
         let Some(m) = mask.or(own) else { return self };
-        let colors = match self.extra.and_then(Arc::into_inner) {
-            Some(e) => e.colors,
-            None => Colors::Own,
+        let (colors, planes) = match self.extra.and_then(Arc::into_inner) {
+            Some(e) => (e.colors, e.planes),
+            None => (Colors::Own, None),
         };
-        Image { extra: Some(Arc::new(Extra { colors, mask: Some(m) })), ..self }
+        Image { extra: Some(Arc::new(Extra { colors, mask: Some(m), planes })), ..self }
     }
 
     /// Inline image (dict with abbreviated keys + undecoded data).
@@ -748,7 +776,7 @@ impl Image {
             Goal::Whole => f32::INFINITY,
             _ => 1.96,
         };
-        let mut raw = decode_raw(doc, d, data, codec, is_mask, want, enough)?;
+        let mut raw = decode_raw(doc, d, data, codec, is_mask, want, enough, matches!(goal, Goal::Samples { .. }) && !is_mask)?;
         let decode_arr: Option<Vec<f32>> = get_any(doc, d, &[b"Decode", b"D"]).as_array().map(|a| a.iter().map(|x| doc.resolve(x).as_f32().unwrap_or(0.0)).collect());
         // Bilevel ones that are averaged down are never unpacked.
         let (fx, fy) = if raw.packed && raw.bpc == 1 { bilevel_shrink(raw.w, raw.h, want) } else { (1, 1) };
@@ -854,6 +882,23 @@ impl Image {
             };
             return Some(img.masked(doc, d, want, goal, None));
         }
+        // A JPEG image of colours that are drawn as they are keeps its planes.
+        let plain = default_decode && maxv == 255 && keys.is_none();
+        let kept = match (&raw.planes, &*cs) {
+            (Some(p), ColorSpace::Rgb) if plain && p.components == 3 && ncomp == 3 => Some(Colors::Own),
+            (Some(p), ColorSpace::Cmyk) if plain && p.components == 4 && ncomp == 4 => Some(Colors::Icc(default_cmyk().clone())),
+            (Some(p), ColorSpace::Icc { t, .. }) if plain && p.components as usize == ncomp && ncomp == 3 && t.is_srgb() => Some(Colors::Own),
+            (Some(p), ColorSpace::Icc { t, .. }) if plain && p.components as usize == ncomp && matches!(ncomp, 3 | 4) => Some(Colors::Icc(t.clone())),
+            _ => None,
+        };
+        if let Some(colors) = kept {
+            let extra = Extra { colors, mask: None, planes: raw.planes.take().map(Arc::new) };
+            let img = Image { extra: Some(Arc::new(extra)), ..Image::new(w, h, ncomp, false, Vec::new(), interpolate) };
+            return Some(img.masked(doc, d, want, goal, None));
+        }
+        if let Some(p) = raw.planes.take() {
+            raw.samples = p.image().data;
+        }
         raw.samples.resize(npix * ncomp, 0);
         // What a colour key leaves out.
         let mut alpha: Option<Vec<u8>> = raw.jpx_alpha.filter(|a| a.len() == npix);
@@ -927,7 +972,7 @@ impl Image {
         };
         let mut img = Image::new(w, h, n, n == 1, px, interpolate);
         if !matches!(colors, Colors::Own) {
-            img.extra = Some(Arc::new(Extra { colors, mask: None }));
+            img.extra = Some(Arc::new(Extra { colors, mask: None, planes: None }));
         }
         Some(img.masked(doc, d, want, goal, alpha.map(|a| Image::new(w, h, 1, true, a, interpolate))))
     }
