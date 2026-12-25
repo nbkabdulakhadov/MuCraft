@@ -401,6 +401,17 @@ struct Plane<'a> {
     /// (i, j) relative to the corner of `area`.
     m: [f64; 6],
     upright: Option<Upright>,
+    /// The pixels of a larger image turned by a quarter: drawn upright with
+    /// rows and columns of the device exchanged, so a column of these is a
+    /// row of `area`.
+    turned: Option<Turned>,
+}
+
+struct Turned {
+    px: Vec<u8>,
+    /// The rows of the device that are drawn, and their columns.
+    rows: Range<usize>,
+    cols: Range<usize>,
 }
 
 struct Upright {
@@ -619,6 +630,27 @@ impl<'a> Plane<'a> {
             return None;
         }
         let n = if let Src::Made(m) = &src { m.n() } else { n };
+        let pixels = area.width() as usize * area.height() as usize;
+        if ctm.a == 0.0 && ctm.d == 0.0 && w * h > pixels {
+            // Fewer pixels to exchange than the image has.
+            let m = Matrix::new(ctm.b, 0.0, 0.0, ctm.c, ctm.f, ctm.e);
+            let p = Plane::new(src, w, h, n, stencil, interpolate, &m, IRect::new(area.y0, area.x0, area.y1, area.x1))?;
+            let u = p.upright.as_ref()?;
+            let stride = area.height() as usize * n;
+            let mut px = vec![0u8; area.width() as usize * stride];
+            par_bands(&mut px, stride, (1usize << 15).div_ceil(stride), |first, band| {
+                let mut s = Scratch::default();
+                for (k, row) in band.chunks_exact_mut(stride).enumerate() {
+                    let j = first + k;
+                    let span = p.span(j);
+                    if !span.is_empty() {
+                        p.row(j, span.clone(), &mut row[span.start * n..span.end * n], &mut s);
+                    }
+                }
+            });
+            let turned = Turned { px, rows: u.cols.clone(), cols: u.rows.clone() };
+            return Some(Plane { src: Src::Whole(Cow::Borrowed(&[])), w: 0, h: 0, n, nearest: p.nearest, area, m: [0.0; 6], upright: None, turned: Some(turned) });
+        }
         let dev_w = (ctm.a * ctm.a + ctm.b * ctm.b).sqrt();
         let dev_h = (ctm.c * ctm.c + ctm.d * ctm.d).sqrt();
         // Nearly two is two: the pixels between are not to be left out.
@@ -678,10 +710,13 @@ impl<'a> Plane<'a> {
             let pairs = (!copy && (n == 1 || !stencil)).then(|| x.pairs(n));
             Upright { cols, rows, extent: x.extent(), x, y, copy, pairs }
         });
-        Some(Plane { src, w: w1, h: h1, n, nearest, area, m, upright })
+        Some(Plane { src, w: w1, h: h1, n, nearest, area, m, upright, turned: None })
     }
 
     fn span(&self, j: usize) -> Range<usize> {
+        if let Some(t) = &self.turned {
+            return if t.rows.contains(&j) { t.cols.clone() } else { 0..0 };
+        }
         if let Some(u) = &self.upright {
             return if u.rows.contains(&j) { u.cols.clone() } else { 0..0 };
         }
@@ -696,6 +731,13 @@ impl<'a> Plane<'a> {
     }
 
     fn row(&self, j: usize, span: Range<usize>, out: &mut [u8], s: &mut Scratch) {
+        if let Some(t) = &self.turned {
+            let (n, stride) = (self.n, self.area.height() as usize * self.n);
+            for (o, i) in out.chunks_exact_mut(n).zip(span) {
+                o.copy_from_slice(&t.px[i * stride + j * n..][..n]);
+            }
+            return;
+        }
         match self.n {
             1 => self.row_n::<1>(j, span, out, s),
             3 => self.row_n::<3>(j, span, out, s),
