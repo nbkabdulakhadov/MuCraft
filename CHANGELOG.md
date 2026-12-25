@@ -2,6 +2,14 @@
 
 What users of MuCraft notice, newest first. The layout is that of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- Pages are drawn faster where MuPDF was faster. Over the 10 196 PDF files of the corpus (pages 1–3 at 150 dpi, one thread each) drawing takes 204 s where `mutool` takes 476 s (300 s before); MuCraft is slower on 33 files, by 0.5 s in all (313 files, by 33 s, before). Text comes out faster than `mutool`'s from every file (39 were slower).
+- Less memory: JPEG pictures keep the planes of their components and make their rows as they are drawn, images are kept for later pages from their second use on, turned scans are drawn without copies of all their pixels, the allocator keeps fewer freed blocks and large pictures are read in smaller bands. Over the same files MuCraft takes less memory than `mutool` in all, and more on 78 files (696 before). A document of 100 000 pages takes 134 MB to draw a page from (295 MB before; `mutool` 132 MB).
+- `info`, `draw`, `text`, `convert` and `bench` map PDF files of 8 MB and more instead of reading them.
+
 ## [0.1.0] - 2026-12-24
 
 The first release. Details of each part are in [docs/features.md](docs/features.md).

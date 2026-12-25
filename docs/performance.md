@@ -99,6 +99,17 @@ Office documents cannot be compared page by page: `mutool` pours their text onto
 
 Bold marks where MuCraft takes longer in all, because it fills several times as many pixels; for each megabyte that it draws it is never slower.
 
+### Every file of the corpus
+
+`tools/perfile.py` gives each of the 10 319 PDF files of the corpus to both programs, one thread each, and says where MuCraft is slower (by 5 % and 2 ms) or needs more memory (10 % and 5 MB). Both made something of about 10 200 of them; the memory is that of all files added up (25 December):
+
+| | MuPDF | MuCraft | MuCraft slower on | more memory on |
+|---|---|---|---|---|
+| drawing pages 1–3 at 150 dpi | 476 s, 415 GB | 204 s, 398 GB | 33 files, by 0.5 s in all | 78 files |
+| the text of all pages | 149 s, 385 GB | 64 s, 386 GB | none | 6 files |
+
+On 24 December, before the work of the next day, drawing took 300 s and was slower on 313 files (by 33 s) and needed more memory on 696; text was slower on 39. Several of the files that still take more memory have content streams of tens of megabytes, which MuCraft decodes whole (3500309: 45 MB).
+
 ## The comparison that Artifex publishes
 
 Artifex, who make MuPDF, compare it with other libraries in three tasks on eight files ([their documentation](https://pymupdf.readthedocs.io/en/latest/app1.html)): copying a file, extracting its text, and drawing every page at 150 dpi to PNG. The same files and tasks, in milliseconds for all eight:
@@ -187,26 +198,26 @@ Where MuCraft is behind:
 
 | task | MuPDF | memory | MuCraft, 1 thread | memory | MuCraft, 4 cores |
 |---|---|---|---|---|---|
-| 100 000 pages: drawing the last page | 0.28 s | 132 MB | 0.13 s | **295 MB** | 0.12 s |
-| 100 000 pages: text of all | 36 s | 152 MB | 14.8 s | **325 MB** | 3.9 s |
-| 100 000 pages: drawing 1000 pages | 1.1 s | 132 MB | 0.6 s | **295 MB** | 0.3 s |
-| 100 000 pages: optimizing | 6.3 s | 178 MB | 0.7 s | **448 MB** | 0.4 s |
-| merging 1000 files of 10 pages | 3.6 s | 32 MB | 0.06 s | **73 MB** | 0.06 s |
-| one page with a million paths | 119 s | 74 MB | 37 s | 73 MB | 38 s |
-| one page with 500 000 lines of text | 4.6 s | 733 MB | 0.7 s | 99 MB | 0.7 s |
-| a picture of 400 megapixels | 0.86 s | 23 MB | 0.11 s | **50 MB** | 0.11 s |
+| 100 000 pages: drawing the last page | 0.33 s | 132 MB | 0.08 s | 134 MB | 0.07 s |
+| 100 000 pages: text of all | 36 s | 152 MB | 15.3 s | **161 MB** | 4.0 s |
+| 100 000 pages: drawing 1000 pages | 1.2 s | 132 MB | 0.65 s | 133 MB | 0.25 s |
+| 100 000 pages: optimizing | 6.2 s | 178 MB | 0.67 s | **405 MB** | 0.42 s |
+| merging 1000 files of 10 pages | 3.6 s | 31 MB | 0.07 s | **57 MB** | 0.06 s |
+| one page with a million paths | 120 s | 74 MB | 37 s | 77 MB | 38 s |
+| one page with 500 000 lines of text | 4.7 s | 733 MB | 0.7 s | 73 MB | 0.7 s |
+| a picture of 400 megapixels | 0.87 s | 23 MB | 0.14 s | **37 MB** | 0.13 s |
 
-Bold marks where MuCraft is behind: it needs more memory for files of very many pages.
+Bold marks where MuCraft is behind. Optimizing and merging make the whole new file in memory before it is written, and optimizing holds all objects and all compressed streams of the file until then. Before 25 December a file of 100 000 pages took 295 MB to draw a page from, 325 MB for its text and 448 MB to optimize, and the picture 50 MB.
 
-`tools/stress.py files` draws the first three pages of each of the 10 115 files of the pixel comparison at 72 dpi, four files at a time, each with one thread:
+`tools/stress.py files` draws the first three pages of each of the 10 319 PDF files of the corpus at 72 dpi, four files at a time, each with one thread (25 December):
 
 | | MuPDF | MuCraft |
 |---|---|---|
-| processor time for all files | 313 s, or 253 s without the one that was stopped | 160 s |
-| middle file | 14 ms | 8 ms |
-| 99 of 100 files are done within | 167 ms | 151 ms |
-| slowest file | stopped after 60 s | 2.9 s |
+| processor time for all files | 377 s, with two that were stopped after 60 s | 124 s |
+| middle file | 15 ms | 8 ms |
+| 99 of 100 files are done within | 170 ms | 85 ms |
+| slowest file | stopped after 60 s | 1.2 s |
 | crashes | 0 | 0 |
-| most memory | 6.8 GB | 0.6 GB |
+| most memory | 6.8 GB | 0.62 GB |
 
 A fuzzer, `examples/fuzz.rs`, mutates PDFs and renders them; it has run tens of thousands of iterations over PDF and all other formats with no panics left.
