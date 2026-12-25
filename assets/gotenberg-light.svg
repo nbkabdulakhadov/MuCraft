@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 476" width="880" height="476" font-family="-apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" role="img">
+<title>How many times as many requests a second as Gotenberg</title>
+<text x="0.0" y="22.0" font-size="19" fill="#1f2328" font-weight="600">How many times as many requests a second as Gotenberg</text>
+<text x="0.0" y="44.0" font-size="13" fill="#59636e">Gotenberg 8.37 and mucraft-server on the same four cores, 32 clients at once; Gotenberg is 1×</text>
+<path d="M350 66V468" stroke="#d1d9e0"/>
+<text x="0.0" y="79.0" font-size="14" fill="#1f2328">Excel workbook</text>
+<text x="0.0" y="96.0" font-size="12" fill="#59636e">11 → 4 857 a second</text>
+<path d="M350 72h466.0a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-466.0z" fill="#257de0"/>
+<text x="827.0" y="87.0" font-size="13" fill="#1f2328" font-weight="600">442×</text>
+<text x="0.0" y="123.0" font-size="14" fill="#1f2328">OpenDocument text with pictures</text>
+<text x="0.0" y="140.0" font-size="12" fill="#59636e">7.7 → 1 098 a second</text>
+<path d="M350 116h147.8a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-147.8z" fill="#257de0"/>
+<text x="508.8" y="131.0" font-size="13" fill="#1f2328" font-weight="600">143×</text>
+<text x="0.0" y="167.0" font-size="14" fill="#1f2328">Web page: an invoice</text>
+<text x="0.0" y="184.0" font-size="12" fill="#59636e">22 → 1 921 a second</text>
+<path d="M350 160h88.9a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-88.9z" fill="#257de0"/>
+<text x="449.9" y="175.0" font-size="13" fill="#1f2328" font-weight="600">87×</text>
+<text x="0.0" y="211.0" font-size="14" fill="#1f2328">Word document, 2 pages</text>
+<text x="0.0" y="228.0" font-size="12" fill="#59636e">8.8 → 642 a second</text>
+<path d="M350 204h73.7a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-73.7z" fill="#257de0"/>
+<text x="434.7" y="219.0" font-size="13" fill="#1f2328" font-weight="600">73×</text>
+<text x="0.0" y="255.0" font-size="14" fill="#1f2328">Web page: header, footer and a font</text>
+<text x="0.0" y="272.0" font-size="12" fill="#59636e">18 → 476 a second</text>
+<path d="M350 248h24.1a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-24.1z" fill="#257de0"/>
+<text x="385.1" y="263.0" font-size="13" fill="#1f2328" font-weight="600">26×</text>
+<text x="0.0" y="299.0" font-size="14" fill="#1f2328">Markdown</text>
+<text x="0.0" y="316.0" font-size="12" fill="#59636e">18 → 466 a second</text>
+<path d="M350 292h23.6a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-23.6z" fill="#257de0"/>
+<text x="384.6" y="307.0" font-size="13" fill="#1f2328" font-weight="600">26×</text>
+<text x="0.0" y="343.0" font-size="14" fill="#1f2328">Web page: a table over 41 pages</text>
+<text x="0.0" y="360.0" font-size="12" fill="#59636e">5.3 → 27 a second</text>
+<path d="M350 336h1.4a4 4 0 0 1 4 4v10a4 4 0 0 1 -4 4h-1.4z" fill="#257de0"/>
+<text x="362.4" y="351.0" font-size="13" fill="#1f2328" font-weight="600">5.1×</text>
+<text x="0.0" y="387.0" font-size="14" fill="#1f2328">Merging 10 PDF files</text>
+<text x="0.0" y="404.0" font-size="12" fill="#59636e">234 → 696 a second</text>
+<path d="M350 380h0.0a3.166035803466316 3.166035803466316 0 0 1 3.166035803466316 3.166035803466316v11.667928393067367a3.166035803466316 3.166035803466316 0 0 1 -3.166035803466316 3.166035803466316h-0.0z" fill="#257de0"/>
+<text x="360.2" y="395.0" font-size="13" fill="#1f2328" font-weight="600">3.0×</text>
+<text x="0.0" y="431.0" font-size="14" fill="#1f2328">Encrypting a PDF file</text>
+<text x="0.0" y="448.0" font-size="12" fill="#59636e">205 → 495 a second</text>
+<path d="M350 424h0.0a2.5702405881378145 2.5702405881378145 0 0 1 2.5702405881378145 2.5702405881378145v12.859518823724372a2.5702405881378145 2.5702405881378145 0 0 1 -2.5702405881378145 2.5702405881378145h-0.0z" fill="#257de0"/>
+<text x="359.6" y="439.0" font-size="13" fill="#1f2328" font-weight="600">2.4×</text>
+</svg>

@@ -4,6 +4,21 @@
 
 MuCraft reads, draws, changes, signs and converts documents (PDF, Word, Excel, PowerPoint, OpenDocument, iWork, HTML, Markdown, EPUB, PostScript, CorelDRAW, Visio, images and many others) in place of MuPDF and Gotenberg: what `mutool` and PyMuPDF do with documents, and what Gotenberg answers over HTTP, faster than both ([numbers](https://github.com/portable-document-format/MuCraft/blob/main/docs/performance.md)). It is written in Rust with nothing but `std`, under the MIT licence, and clean-room: from the public specifications, with no code of MuPDF read or ported.
 
+<table>
+<tr>
+<td align="center" width="25%"><h2>28×</h2>as fast as MuPDF on Artifex's own benchmark: every page to PNG in 6.5 s, not 180 s (2.4× on one thread)</td>
+<td align="center" width="25%"><h2>87×</h2>as many web pages a second as Gotenberg: 1921, not 22</td>
+<td align="center" width="25%"><h2>40×</h2>as fast with a Word document of 1842 pages: a PDF in 0.37 s, not 14.7 s</td>
+<td align="center" width="25%"><h2>1/48</h2>of the size: the image of the server has 52 MB, that of Gotenberg 2.5 GB</td>
+</tr>
+<tr>
+<td align="center"><h2>2.3×</h2>as fast as MuPDF over 10 196 real PDF files, both on one thread</td>
+<td align="center"><h2>0</h2>of 10 199 files whose text MuPDF gives more than 2 ms sooner</td>
+<td align="center"><h2>0.5 s</h2>until 500 requests at the same moment are answered; Gotenberg needs 22.8 s</td>
+<td align="center"><h2>4 ms</h2>from the start of the server to its first web page; Gotenberg takes 1.8 s</td>
+</tr>
+</table>
+
 | Part | What it is |
 |---|---|
 | [MuCraft](https://github.com/portable-document-format/MuCraft) | the library, for Rust and C, and the program `mucraft`, which does what `mutool` does |
@@ -64,31 +79,60 @@ More about the library, also for C, and the source tree: [docs/library.md](docs/
 
 ## Speed
 
-Milliseconds for the whole run at 150 dpi; lower is better.
+### Against MuPDF
 
-| | pages | MuPDF | MuCraft, 1 thread | MuCraft, all cores |
-|---|---|---|---|---|
-| RELEASE-NOTES.pdf to PNG | 206 | 4529 | 1191 | 102 |
-| RELEASE-NOTES.pdf to PPM | 206 | 494 | 363 | 85 |
-| RELEASE-NOTES.pdf, its text | 206 | 109 | 76 | 15 |
-| colour JPEG scans to PPM | 8 | 565 | 213 | 40 |
-| JPEG 2000 scans to PPM | 4 | 1120 | 636 | 145 |
-| Artifex's own comparison: copy 8 files | | 932 | 559 | 261 |
-| … their text | | 3844 | 2129 | 604 |
-| … every page to PNG | | 180 205 | 76 123 | 6546 |
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="assets/mupdf-dark.svg">
+<img src="assets/mupdf-light.svg" alt="How many times as fast as MuPDF: from 2.7 times for merging files to 28 times for Artifex's own benchmark; 1.5 to 10 times on one thread" width="880">
+</picture>
 
-The server against Gotenberg 8.37, both on the same four cores, 32 clients at once:
+Not only on chosen files. Every PDF file of a corpus of 10 319, from the web, from US authorities and from the tests of PDFium and pdf.js, both programs on one thread:
 
-| requests a second | Gotenberg | MuCraft, the build of its container |
+| | MuPDF | MuCraft | MuCraft is over 2 ms slower on |
+|---|---|---|---|
+| drawing pages 1–3 at 150 dpi | 476 s | **204 s** | 33 files, by 0.5 s in all |
+| the text of all pages | 149 s | **64 s** | none |
+| 99 of 100 files are drawn within (72 dpi) | 170 ms | **85 ms** | |
+| the slowest file | stopped after 60 s | **1.2 s** | |
+| most memory for a file | 6.8 GB | **0.62 GB** | |
+
+And where files get extreme, on one thread:
+
+| | MuPDF | MuCraft |
 |---|---|---|
-| web page: an invoice | 22 | 1921 |
-| Word document of 2 pages | 8.8 | 642 |
-| Excel workbook | 11 | 4857 |
-| merging 10 PDF files | 234 | 696 |
-| nine different tasks mixed | 15.5 | 176 |
-| size of the image | 2.5 GB | 52 MB |
+| the text of 100 000 pages | 36 s | **15.3 s** (4.0 s on four cores) |
+| the last of 100 000 pages | 0.33 s | **0.08 s** |
+| merging 1000 files | 3.6 s | **0.07 s** |
+| making a file of 100 000 pages smaller | 6.2 s | **0.67 s** |
+| a page with a million paths | 120 s | **37 s** |
+| a page with 500 000 lines of text | 4.7 s, 733 MB | **0.7 s, 73 MB** |
+| a picture of 400 megapixels | 0.87 s | **0.14 s** |
 
-All measurements, and how they were made: [docs/performance.md](docs/performance.md)
+### Against Gotenberg
+
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="assets/gotenberg-dark.svg">
+<img src="assets/gotenberg-light.svg" alt="How many times as many requests a second as Gotenberg: from 2.4 times for encrypting to 442 times for an Excel workbook" width="880">
+</picture>
+
+| | Gotenberg | MuCraft server |
+|---|---|---|
+| an invoice as a web page, one client | 76 ms | **1.5 ms** |
+| nine different tasks mixed, 32 clients | 15.5 a second | **176 a second** |
+| most memory in that time | 1.4 GB | **0.46 GB** |
+| 500 invoices at the same moment | 22.8 s | **0.5 s** |
+| 500 Word documents at the same moment | 241 of them fail | **1.1 s, none fails** |
+| a web page with a table of 100 000 rows, 2001 pages | fails after 25 s, 19.7 GB | **4.6 s, 2.3 GB** |
+| a Word document of 1842 pages | 14.7 s | **0.37 s** |
+| 100 Word documents, merged | 13.7 s | **0.15 s** |
+| the first web page after the start | 1.8 s | **4 ms** |
+| size of the image | 2.5 GB | **52 MB** |
+
+### Where MuCraft is behind
+
+Making files smaller and merging many take more memory than with MuPDF (405 MB against 178 MB for 100 000 pages, 57 MB against 31 MB for 1000 files). Chromium knows more of CSS, and LibreOffice more of old documents.
+
+All measurements and how they were made: [docs/performance.md](docs/performance.md)
 
 ## License
 

@@ -164,7 +164,7 @@ All nine tasks mixed, 32 clients without a pause:
 | most memory | 1.4 GB | 0.46 GB | 0.75 GB |
 | memory kept afterwards | 0.3 GB | 0.44 GB | 0.74 GB |
 
-The same load for 120 s on four cores (25 December, the server and the clients on the same ones), with the program built in the same way: with the library of 0.1.0 it needed 0.40 GB at most and kept 0.38 GB afterwards, with that of today 0.26 GB and 0.17 GB, and it answered 159 requests a second where it answered 151. The container image has the library of 0.1.0 until it is built again.
+The same load for 120 s on four cores (25 December, the server and the clients on the same ones), with the program built in the same way: with the library of 0.1.0 it needed 0.40 GB at most and kept 0.38 GB afterwards, with that of today 0.26 GB and 0.17 GB, and it answered 159 requests a second where it answered 151. The container image has the library of 0.1.1 since then.
 
 500 requests at the same moment:
 
@@ -191,7 +191,6 @@ Both servers keep what pages load from other servers for later requests: a page 
 
 Where MuCraft is behind:
 
-- **Memory after the load.** Gotenberg went back to 0.3 GB; MuCraft keeps 0.4 to 0.7 GB for the requests to come.
 - **What pages look like.** Chromium and LibreOffice know more of CSS and of old documents than MuCraft; this section is about speed only.
 
 ## Under stress, against MuPDF
