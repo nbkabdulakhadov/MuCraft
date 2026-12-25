@@ -38,7 +38,7 @@ extern "C" {
  * the upper 16 bits are the same, the lower ones not less. */
 uint32_t mucraft_abi_version(void);
 
-/* The version of the library: "0.1.0". */
+/* The version of the library: "0.1.1". */
 const char *mucraft_version(void);
 
 typedef int32_t MuStatus;

@@ -2,11 +2,17 @@
 
 What users of MuCraft notice, newest first. The layout is that of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.1] - 2026-12-25
+
+There is a library for macOS in this release (code for Intel and Apple processors in one file), for Python and .NET too; v0.1.0 has the archive for macOS since 25 December, but not the packages.
 
 ### Added
 
 - Operations of what MuPDF's tools do, for the server, the bindings and `stages`: `extract-images` and `extract-fonts` (mutool extract), `poster`, `verify` (the signatures as JSON), `ltv` (validation data for the signatures) and `show` (objects as text). `render` also makes WebP, PPM, PGM, PBM, PAM and SVG pages, and the text with its places as HTML, XHTML, stext and stext.json.
+
+### Fixed
+
+- Text that is drawn slanted or heavier, where a system has no italic or bold face, is italic or bold to readers: on macOS, italic Markdown came out as upright text.
 
 ### Changed
 

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/mucraft", "crates/mucraft-alloc", "crates/mucraft-capi", "crates/mucraft-cli"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 authors = ["MuCraft contributors"]
