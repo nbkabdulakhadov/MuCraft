@@ -16,6 +16,10 @@ on:
         description: Make a release on GitHub of it
         type: boolean
         default: false
+      ref:
+        description: The tag or commit to build (that of the run when empty)
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -44,7 +48,7 @@ jobs:
               {"rid": "linux-musl-arm64", "os": "ubuntu-24.04-arm", "image": "rust:1-alpine"},
               {"rid": "win-x64", "os": "windows-2025"},
               {"rid": "win-arm64", "os": "windows-11-arm"},
-              {"rid": "osx", "os": "macos-15"}
+              {"rid": "osx", "os": "macos-15-intel"}
             ]
         run: |
           matrix=$(jq -c --arg only "$ONLY" 'map(select($only == "" or .rid == $only))' <<<"$ALL")
@@ -62,6 +66,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
 
       # An old glibc, so that the library works with that and all newer ones.
       - if: startsWith(matrix.rid, 'linux') && !contains(matrix.rid, 'musl')
@@ -102,14 +108,19 @@ jobs:
           path: dist
           retention-days: 7
 
-  # The macOS library has code for both kinds of processors; the other one.
-  intel:
+  # The macOS library has code for both kinds of processors: it is made on an
+  # Intel Mac, which GitHub has more of, and tried here on the other kind too.
+  # When GitHub has none of those, the release does not wait for it.
+  arm:
     if: inputs.only == '' || inputs.only == 'osx'
     needs: build
-    runs-on: macos-15-intel
+    runs-on: macos-15
+    continue-on-error: true
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - uses: actions/download-artifact@v4
         with:
           name: osx
@@ -120,13 +131,15 @@ jobs:
 
   package:
     if: inputs.only == ''
-    needs: [build, intel]
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - uses: actions/download-artifact@v4
         with:
           path: dist
