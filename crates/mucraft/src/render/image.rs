@@ -696,8 +696,8 @@ impl Image {
         let cs = doc.dict_get(d, b"ColorSpace");
         let comps = if cs.is_null() { 1 } else { ColorSpace::load(doc, &cs, res)?.n().max(1) };
         let row = (w * comps * bpc).div_ceil(8);
-        // Bands of whole blocks, about 4 MB each.
-        let rows = ((4usize << 20) / row / fy).max(1) * fy;
+        // Bands of whole blocks, about 1 MB each.
+        let rows = ((1usize << 20) / row / fy).max(1) * fy;
         let band = |data: Vec<u8>, w: usize, rows: usize| {
             let mut d = d.clone();
             d.set(b"Width", Object::Int(w as i64));
