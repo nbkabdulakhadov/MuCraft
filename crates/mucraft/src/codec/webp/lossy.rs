@@ -25,7 +25,10 @@ impl<'a> Bools<'a> {
             self.n += 48;
         } else {
             let b = self.d.get(self.at).copied().unwrap_or(0);
-            self.value = self.value << 8 | b as u64;
+            // No sound stream is read so far after its end. A cut one gives
+            // zeros from there on, and no coefficients without an end.
+            let left = if self.at < self.d.len() + 8 { self.value } else { 0 };
+            self.value = left << 8 | b as u64;
             self.at += 1;
             self.n += 8;
         }
@@ -710,4 +713,18 @@ pub fn decode(d: &[u8]) -> Option<Planes> {
     soften(&mut y, &mut uv, &filters, mw, simple);
     let [u, v] = uv;
     Some(Planes { w, h, step: y.step, half: u.step, y: y.d, u: u.d, v: v.d })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stream_gives_zeros_after_its_end() {
+        for d in [&[0xFF; 4][..], &[0x5A; 40], &[]] {
+            let mut b = Bools::new(d);
+            b.bits(8 * (d.len() as u32 + 16));
+            assert!((0..1000).all(|i| !b.read(i as u8 | 1)));
+        }
+    }
 }
