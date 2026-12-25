@@ -6,16 +6,16 @@ MuCraft reads, draws, changes, signs and converts documents (PDF, Word, Excel, P
 
 <table>
 <tr>
-<td align="center" width="25%"><h2>28×</h2>as fast as MuPDF on Artifex's own benchmark: every page to PNG in 6.5 s, not 180 s (2.4× on one thread)</td>
-<td align="center" width="25%"><h2>87×</h2>as many web pages a second as Gotenberg: 1921, not 22</td>
-<td align="center" width="25%"><h2>40×</h2>as fast with a Word document of 1842 pages: a PDF in 0.37 s, not 14.7 s</td>
-<td align="center" width="25%"><h2>1/48</h2>of the size: the image of the server has 52 MB, that of Gotenberg 2.5 GB</td>
+<td align="center" valign="top" width="25%"><h2>28×</h2>as fast as MuPDF on Artifex's own benchmark: every page to PNG in 6.5 s, not 180 s (2.4× on one thread)</td>
+<td align="center" valign="top" width="25%"><h2>87×</h2>as many web pages a second as Gotenberg: 1921, not 22</td>
+<td align="center" valign="top" width="25%"><h2>40×</h2>as fast as Gotenberg with a Word document of 1842 pages: 0.37 s, not 14.7 s</td>
+<td align="center" valign="top" width="25%"><h2>1/48</h2>of the size: the image of the server has 52 MB, that of Gotenberg 2.5 GB</td>
 </tr>
 <tr>
-<td align="center"><h2>2.3×</h2>as fast as MuPDF over 10 196 real PDF files, both on one thread</td>
-<td align="center"><h2>0</h2>of 10 199 files whose text MuPDF gives more than 2 ms sooner</td>
-<td align="center"><h2>0.5 s</h2>until 500 requests at the same moment are answered; Gotenberg needs 22.8 s</td>
-<td align="center"><h2>4 ms</h2>from the start of the server to its first web page; Gotenberg takes 1.8 s</td>
+<td align="center" valign="top"><h2>2.3×</h2>as fast as MuPDF over 10 196 real PDF files, both on one thread</td>
+<td align="center" valign="top"><h2>0</h2>of 10 199 files whose text MuPDF gives more than 2 ms sooner</td>
+<td align="center" valign="top"><h2>0.5 s</h2>until 500 requests at the same moment are answered; Gotenberg needs 22.8 s</td>
+<td align="center" valign="top"><h2>4 ms</h2>from the start of the server to its first web page; Gotenberg takes 1.8 s</td>
 </tr>
 </table>
 
