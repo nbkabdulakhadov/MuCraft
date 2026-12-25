@@ -51,8 +51,12 @@ impl Face {
     fn new(program: impl Into<Option<Arc<FontProgram>>>, sub: &Found, bold: bool, italic: bool) -> Face {
         let program = program.into();
         let (ascent, descent, gap) = sub.metrics.or_else(|| program.as_deref().map(line_metrics)).unwrap_or((0.9, 0.25, 0.0));
+        let (fake_bold, fake_italic) = (bold && !sub.style.0, italic && !sub.style.1);
+        // Text that is slanted or made heavier is italic or bold to readers.
+        let mut font = PdfFont::from_program(program.clone());
+        font.flags |= if fake_italic { 1 << 6 } else { 0 } | if fake_bold { 1 << 18 } else { 0 };
         Face {
-            font: Arc::new(PdfFont::from_program(program.clone())),
+            font: Arc::new(font),
             scale: program.as_ref().map_or(0.001, |p| p.matrix().a),
             program,
             squeeze: sub.squeeze,
@@ -61,9 +65,9 @@ impl Face {
             ascent,
             descent,
             gap,
-            fake_bold: bold && !sub.style.0,
+            fake_bold,
             bold,
-            fake_italic: italic && !sub.style.1,
+            fake_italic,
             lost: None,
             shaper: Shaper::default(),
             direct: OnceLock::new(),
@@ -820,6 +824,18 @@ fn wingdings(code: usize) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imitated_styles_are_read_as_such() {
+        let regular = crate::render::fontsub::load(crate::render::fontsub::classify("Helvetica", 0, None, 0.0));
+        let face = |bold, italic, real| Face::new(regular.clone(), &Found::new(PathBuf::new(), real), bold, italic);
+        let k = face(true, true, (false, false)).font.kind();
+        assert!(k.bold && k.italic);
+        let k = face(false, true, (false, true)).font.kind();
+        assert!(!k.bold && !k.italic, "a real italic face says so itself");
+        let k = face(false, false, (false, false)).font.kind();
+        assert!(!k.bold && !k.italic);
+    }
 
     #[test]
     fn symbols() {

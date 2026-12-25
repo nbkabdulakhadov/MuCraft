@@ -913,7 +913,11 @@ impl PdfFont {
         let mut k = fontsub::classify(&self.name, self.flags, None, 0.0);
         if let (Some(FontProgram::Sfnt(s) | FontProgram::OpenTypeCff(s, _)), None, 0) = (self.program.as_deref(), &self.cid, self.flags) {
             let style = s.table(b"head").and_then(|h| h.get(45)).copied().unwrap_or(0);
-            (k.bold, k.italic) = (k.bold || style & 1 != 0, k.italic || style & 2 != 0);
+            // OS/2 says italic (or oblique) and bold too, post the slant.
+            let os2 = s.table(b"OS/2").and_then(|t| t.get(62..64)).map_or(0, |b| u16::from_be_bytes([b[0], b[1]]));
+            let slant = s.table(b"post").and_then(|t| t.get(4..8)).is_some_and(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]) != 0);
+            k.bold |= style & 1 != 0 || os2 & 0x20 != 0;
+            k.italic |= style & 2 != 0 || os2 & 0x201 != 0 || slant;
         }
         k
     }
