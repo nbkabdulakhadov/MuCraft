@@ -12,6 +12,7 @@ mod print;
 pub mod read;
 pub mod select;
 mod stamps;
+pub mod tools;
 
 use crate::pdf::document::Document;
 use crate::pdf::edit::Edit;
@@ -119,7 +120,7 @@ const fn need(name: &'static str, kind: Kind, help: &'static str) -> Opt {
 const DROP: Opt = opt("dropSignatures", Kind::Flag, "take the signatures of a signed file away; how they look stays on the page");
 
 /// All operations.
-pub const OPS: &[&[Op]] = &[pages::OPS, stamps::OPS, about::OPS, print::OPS, forms::OPS, last::OPS];
+pub const OPS: &[&[Op]] = &[pages::OPS, stamps::OPS, about::OPS, print::OPS, forms::OPS, last::OPS, tools::OPS];
 
 pub fn find(name: &str) -> Option<&'static Op> {
     OPS.iter().flat_map(|o| o.iter()).find(|o| o.name == name)

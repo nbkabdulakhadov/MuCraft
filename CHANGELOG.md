@@ -4,6 +4,10 @@ What users of MuCraft notice, newest first. The layout is that of [Keep a Change
 
 ## [Unreleased]
 
+### Added
+
+- Operations of what MuPDF's tools do, for the server, the bindings and `stages`: `extract-images` and `extract-fonts` (mutool extract), `poster`, `verify` (the signatures as JSON), `ltv` (validation data for the signatures) and `show` (objects as text). `render` also makes WebP, PPM, PGM, PBM, PAM and SVG pages, and the text with its places as HTML, XHTML, stext and stext.json.
+
 ### Changed
 
 - Pages are drawn faster where MuPDF was faster. Over the 10 196 PDF files of the corpus (pages 1–3 at 150 dpi, one thread each) drawing takes 204 s where `mutool` takes 476 s (300 s before); MuCraft is slower on 33 files, by 0.5 s in all (313 files, by 33 s, before). Text comes out faster than `mutool`'s from every file (39 were slower).

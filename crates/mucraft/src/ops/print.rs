@@ -9,7 +9,9 @@ use crate::pdf::opaque;
 use crate::pdf::protect::Seal;
 use crate::pdf::shrink::{smallest, Effort, Passes};
 use crate::output::raster::{encode, Colors, Format};
+use crate::formats::AnyDocument;
 use crate::render::{render_page, RenderOptions};
+use crate::text::page::{read, Form};
 
 pub const OPS: &[Op] = &[
     Op {
@@ -48,7 +50,7 @@ pub const OPS: &[Op] = &[
         name: "render",
         help: "draws pages as images",
         effect: Reads,
-        opts: &[opt("pages", Kind::Pages, "the pages to draw (all)"), opt("dpi", Kind::Number, "pixels to an inch (150)"), opt("format", Kind::Text, "png or jpeg"), opt("quality", Kind::Integer, "of JPEG, 1 to 100 (100)")],
+        opts: &[opt("pages", Kind::Pages, "the pages to draw (all)"), opt("dpi", Kind::Number, "pixels to an inch (150)"), opt("format", Kind::Text, "png (as without it), jpeg, webp, ppm, pgm, pbm, pam, svg; or of the text and its places: html, xhtml, stext or stext.json"), opt("quality", Kind::Integer, "of JPEG, 1 to 100 (100), or WebP (80)")],
         run: Run::Each(render),
     },
 ];
@@ -140,11 +142,34 @@ fn render(t: &Task) -> Res<Vec<File>> {
     if !(1.0..=4800.0).contains(&dpi) {
         return Err("\"dpi\" must be at least 1".into());
     }
-    let (format, end) = match (t.text("format").unwrap_or("png"), quality(t)?) {
-        ("png", None) => (Format::Png, "png"),
-        ("png", Some(_)) => return Err("\"quality\" is of jpeg only".into()),
-        ("jpeg" | "jpg", q) => (Format::Jpeg(crate::codec::jpeg::encode::EncodeOptions { quality: q.unwrap_or(100), dpi: dpi as u16, ..Default::default() }), "jpg"),
-        (f, _) => return Err(format!("\"format\" must be png or jpeg, got \"{f}\"")),
+    let asked = t.text("format").unwrap_or("png");
+    let q = quality(t)?;
+    if q.is_some() && !matches!(asked, "jpeg" | "jpg" | "webp") {
+        return Err("\"quality\" is of jpeg and webp only".into());
+    }
+    let form = match asked {
+        "html" => Some(Form::Html),
+        "xhtml" => Some(Form::Xhtml),
+        "stext" | "xml" => Some(Form::Xml),
+        "stext.json" | "json" => Some(Form::Json),
+        _ => None,
+    };
+    if let Some(f) = form {
+        return text_pages(t, f, asked);
+    }
+    if asked == "svg" {
+        let doc = AnyDocument::Pdf(t.doc.clone());
+        return t.pages("pages")?.into_iter().map(|p| Ok(File::new(format!("{}_{}.svg", t.file.stem(), p + 1), crate::output::svg::page(&doc, p).map_err(|e| e.to_string())?.into_bytes()))).collect();
+    }
+    let (format, end) = match asked {
+        "png" => (Format::Png, "png"),
+        "jpeg" | "jpg" => (Format::Jpeg(crate::codec::jpeg::encode::EncodeOptions { quality: q.unwrap_or(100), dpi: dpi as u16, ..Default::default() }), "jpg"),
+        "webp" => (Format::Webp(crate::codec::webp::EncodeOptions { quality: q.unwrap_or(80), ..Default::default() }), "webp"),
+        "ppm" => (Format::Ppm, "ppm"),
+        "pgm" => (Format::Pgm, "pgm"),
+        "pbm" => (Format::Pbm, "pbm"),
+        "pam" => (Format::Pam, "pam"),
+        f => return Err(format!("\"format\" must be png, jpeg, webp, ppm, pgm, pbm, pam, svg, html, xhtml, stext or stext.json, got \"{f}\"")),
     };
     let pages = t.pages("pages")?;
     let mut out = Vec::new();
@@ -163,6 +188,20 @@ fn render(t: &Task) -> Res<Vec<File>> {
         }
     }
     Ok(out)
+}
+
+/// The text of the pages with its places, in one file.
+fn text_pages(t: &Task, form: Form, end: &str) -> Res<Vec<File>> {
+    let doc = AnyDocument::Pdf(t.doc.clone());
+    let pages = t.pages("pages")?;
+    let name = format!("{}.{end}", t.file.stem());
+    let mut out = form.head(&name);
+    for (k, &p) in pages.iter().enumerate() {
+        let page = read(&doc, p, form.images()).map_err(|e| format!("page {}: {e}", p + 1))?;
+        out.push_str(&form.page(&page, p + 1, k == 0));
+    }
+    out.push_str(form.tail());
+    Ok(vec![File::new(name, out.into_bytes())])
 }
 
 #[cfg(test)]
