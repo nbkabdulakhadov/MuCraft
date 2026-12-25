@@ -1,7 +1,7 @@
 //! Shows the glyphs of lines of text: `shape FONT [FEATURE=N,…] < text`.
 //! For comparisons with other shapers.
 
-use mucraft::font::data::FontData;
+use mucraft::font::data;
 use mucraft::font::sfnt::SfntFont;
 use mucraft::font::shape::{script_of, Shaper};
 
@@ -9,7 +9,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let path = args.next().expect("a font");
     let features: Vec<([u8; 4], u32)> = args.next().iter().flat_map(|a| a.split(',').filter_map(|f| f.split_once('=')).map(|(t, v)| (t.as_bytes().try_into().unwrap(), v.parse().unwrap())).collect::<Vec<_>>()).collect();
-    let font = SfntFont::parse(FontData::open(std::path::Path::new(&path)).expect("readable"), 0).expect("a font");
+    let font = SfntFont::parse(data::open(std::path::Path::new(&path)).expect("readable"), 0).expect("a font");
     let shaper = Shaper::default();
     for l in std::io::stdin().lines() {
         let text: Vec<char> = l.unwrap().chars().collect();

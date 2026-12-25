@@ -267,7 +267,7 @@ fn sign_impl(doc: &Document, id: Option<&Identity>, opts: &SignOptions) -> Resul
             set_acroform(doc, &mut iw, root, &cat, None)?;
         }
         None => {
-            let page = doc.page_node(opts.page)?.clone();
+            let page = doc.page_node(opts.page)?;
             let page_id = page.id.ok_or_else(|| Error::Other("page is not an indirect object".into()))?;
             let n = fields.iter().filter(|f| f.kind == "Sig").count() + 1;
             let mut name = format!("Signature{n}");

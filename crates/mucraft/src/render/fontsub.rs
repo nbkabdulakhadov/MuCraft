@@ -2,7 +2,7 @@
 //! font directories, or those of the program where the system has none.
 
 use super::font::FontProgram;
-use crate::font::data::FontData;
+use crate::font::data;
 use crate::font::sfnt::SfntFont;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -86,7 +86,7 @@ pub(crate) fn find_file(name: &str) -> Option<PathBuf> {
 /// The first of these files that there is: in the usual folders, then anywhere,
 /// also within the program.
 fn first(names: &[&str]) -> Option<Arc<FontProgram>> {
-    let open = |p: PathBuf| FontProgram::from_file_bytes(FontData::open(&p).ok()?).map(Arc::new);
+    let open = |p: PathBuf| FontProgram::from_file_bytes(data::open(&p).ok()?).map(Arc::new);
     names.iter().find_map(|n| open(find_file(n)?)).or_else(|| names.iter().find_map(|n| open(font_index().get(&n.to_lowercase())?.clone())))
 }
 
@@ -289,7 +289,7 @@ pub fn load_cjk_style(cjk: Cjk, serif: bool, bold: bool) -> Option<Arc<FontProgr
     }
     let mut found = None;
     if let Some(p) = std::env::var("MUCRAFT_CJK_FONT").ok().filter(|_| !bold) {
-        if let Ok(d) = FontData::open(Path::new(&p)) {
+        if let Ok(d) = data::open(Path::new(&p)) {
             found = FontProgram::from_file_bytes(d).map(Arc::new);
         }
     }
@@ -307,7 +307,7 @@ pub fn load_cjk_style(cjk: Cjk, serif: bool, bold: bool) -> Option<Arc<FontProgr
             name = name.replace("-regular", "-bold");
         }
         let Some(path) = index.get(&name) else { continue };
-        let Ok(data) = FontData::open(path) else { continue };
+        let Ok(data) = data::open(path) else { continue };
         let faces = if data.get(0..4) == Some(b"ttcf") { u32::from_be_bytes(data[8..12].try_into().unwrap()).min(64) } else { 1 };
         let mut first = None;
         for i in 0..faces {

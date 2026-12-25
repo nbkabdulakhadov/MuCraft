@@ -3,6 +3,7 @@
 use super::lexer::{find_bytes, is_whitespace, Lexer, Token};
 use super::object::{Bytes, Dict, Name, ObjRef, Object, Stream};
 use crate::error::{syntax, Result};
+use crate::util::data::Data;
 use std::sync::Arc;
 
 const MAX_DEPTH: u32 = 256;
@@ -129,7 +130,7 @@ pub struct IndirectObject {
 /// Parses `num gen obj ... endobj` at `offset` of `buf`. `resolve_len`
 /// resolves an indirect /Length value.
 pub fn parse_indirect(
-    buf: &Arc<[u8]>,
+    buf: &Data,
     offset: usize,
     resolve_len: &dyn Fn(ObjRef) -> Option<i64>,
 ) -> Result<IndirectObject> {
@@ -167,7 +168,7 @@ pub fn parse_indirect(
                 _ => Dict::new(),
             };
             let (start, end, after) = locate_stream_data(data, lex.pos, &dict, resolve_len);
-            let stream = Stream { dict, raw: Bytes::new(buf.clone(), start, end), id: Some(id) };
+            let stream = Stream { dict, raw: Bytes::new(buf, start, end), id: Some(id) };
             Ok(IndirectObject { id, obj: Object::Stream(Arc::new(stream)), end: after })
         }
         Token::Keyword(b"endobj") => Ok(IndirectObject { id, obj, end: lex.pos }),
@@ -274,13 +275,13 @@ mod tests {
 
     #[test]
     fn parse_indirect_stream() {
-        let src: Arc<[u8]> = Arc::from(&b"5 0 obj\n<< /Length 5 >>\nstream\nHello\nendstream\nendobj\n"[..]);
+        let src = Data::from(&b"5 0 obj\n<< /Length 5 >>\nstream\nHello\nendstream\nendobj\n"[..]);
         let io = parse_indirect(&src, 0, &|_| None).unwrap();
         assert_eq!(io.id, ObjRef::new(5, 0));
         let s = io.obj.as_stream().unwrap();
         assert_eq!(s.raw.as_slice(), b"Hello");
         // Wrong length is recovered.
-        let src: Arc<[u8]> = Arc::from(&b"5 0 obj\n<< /Length 99 >>\nstream\r\nHello\r\nendstream\nendobj\n"[..]);
+        let src = Data::from(&b"5 0 obj\n<< /Length 99 >>\nstream\r\nHello\r\nendstream\nendobj\n"[..]);
         let io = parse_indirect(&src, 0, &|_| None).unwrap();
         assert_eq!(io.obj.as_stream().unwrap().raw.as_slice(), b"Hello");
     }

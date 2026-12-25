@@ -5,6 +5,7 @@
 //! a static table so the bulk of dictionary keys never allocate.
 
 use std::fmt;
+use crate::util::data::Data;
 use std::sync::Arc;
 
 /// Indirect object reference `num gen R`.
@@ -29,36 +30,34 @@ impl fmt::Debug for ObjRef {
 /// A shared byte slice (sub-range of a larger shared buffer, usually the file).
 #[derive(Clone)]
 pub struct Bytes {
-    buf: Arc<[u8]>,
+    data: Data,
     start: usize,
-    end: usize,
 }
 
 impl Bytes {
-    pub fn new(buf: Arc<[u8]>, start: usize, end: usize) -> Self {
+    pub fn new(buf: &Data, start: usize, end: usize) -> Self {
         let end = end.min(buf.len());
         let start = start.min(end);
-        Bytes { buf, start, end }
+        Bytes { data: buf.part(start..end).expect("inside"), start }
     }
 
     pub fn from_vec(v: Vec<u8>) -> Self {
-        let len = v.len();
-        Bytes { buf: Arc::from(v), start: 0, end: len }
+        Bytes { data: v.into(), start: 0 }
     }
 
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
-        &self.buf[self.start..self.end]
+        &self.data
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.end - self.start
+        self.data.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.end == self.start
+        self.data.is_empty()
     }
 
     /// Absolute offset of this slice within its backing buffer.

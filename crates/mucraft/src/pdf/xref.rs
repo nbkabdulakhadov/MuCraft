@@ -5,8 +5,8 @@ use super::lexer::{find_bytes, is_regular, is_whitespace, rfind_bytes, Lexer, To
 use super::object::{Dict, ObjRef, Object};
 use super::parser::{parse_dict_body, parse_indirect};
 use crate::error::{syntax, Result};
+use crate::util::data::Data;
 use std::collections::HashSet;
-use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum XrefEntry {
@@ -49,7 +49,7 @@ pub fn find_startxref(data: &[u8]) -> Option<u64> {
 /// Reads the whole xref chain starting at `startxref`. `decode` decodes an
 /// xref stream's data (filters).
 pub fn read_xref_chain(
-    buf: &Arc<[u8]>,
+    buf: &Data,
     start: u64,
     header_offset: usize,
     decode: &dyn Fn(&super::object::Stream) -> Option<Vec<u8>>,
@@ -113,7 +113,7 @@ pub fn read_xref_chain(
 
 /// Reads one section (table or stream) at `off`; returns its trailer dict.
 fn read_section(
-    buf: &Arc<[u8]>,
+    buf: &Data,
     off: usize,
     table: &mut XrefTable,
     decode: &dyn Fn(&super::object::Stream) -> Option<Vec<u8>>,
@@ -227,7 +227,7 @@ fn make_entry(offset: u64, gen: u32, kind: u8) -> XrefEntry {
 }
 
 fn read_xref_stream(
-    buf: &Arc<[u8]>,
+    buf: &Data,
     off: usize,
     table: &mut XrefTable,
     decode: &dyn Fn(&super::object::Stream) -> Option<Vec<u8>>,
@@ -303,7 +303,7 @@ fn read_xref_stream(
 /// Returns entries for directly stored objects, the merged trailer, and the
 /// object numbers of object streams found (their contents are registered by
 /// the caller, which can decode streams).
-pub fn repair_scan(buf: &Arc<[u8]>) -> (XrefTable, Vec<u32>) {
+pub fn repair_scan(buf: &Data) -> (XrefTable, Vec<u32>) {
     let data: &[u8] = buf;
     let mut table = XrefTable { entries: Vec::new(), trailer: Dict::new(), repaired: true };
     let mut objstms = Vec::new();

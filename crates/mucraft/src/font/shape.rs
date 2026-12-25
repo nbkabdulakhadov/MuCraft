@@ -553,7 +553,7 @@ mod tests {
     /// Words in a font of the system, where it is there.
     fn shape(file: &str, text: &str, rtl: bool) -> Option<Vec<(String, f32)>> {
         let path = crate::render::fontsub::font_index().get(file)?;
-        let f = SfntFont::parse(crate::font::data::FontData::open(path).ok()?, 0).ok()?;
+        let f = SfntFont::parse(crate::font::data::open(path).ok()?, 0).ok()?;
         let text: Vec<char> = text.chars().collect();
         let g = Shaper::default().shape(&f, &|c| f.lookup_unicode(c as u32).unwrap_or(0) as u32, &text, rtl, *b"dflt", &[]);
         Some(g.iter().map(|g| (f.glyph_name(g.gid as u16).unwrap_or_default(), g.adv)).collect())

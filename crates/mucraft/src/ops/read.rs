@@ -87,7 +87,7 @@ pub fn bookmarks_of(d: &AnyDocument) -> Json {
 
 /// The numbers of the pages by their objects.
 fn numbers(d: &Document) -> HashMap<ObjRef, usize> {
-    (0..d.page_count()).filter_map(|i| Some((d.page_node(i).ok()?.id?, i + 1))).collect()
+    (0..d.page_count()).filter_map(|i| Some((d.page_id(i)?, i + 1))).collect()
 }
 
 /// Bookmarks with those below them.

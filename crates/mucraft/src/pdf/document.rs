@@ -8,6 +8,7 @@ use super::xref::{self, XrefEntry, XrefTable};
 use crate::crypt::security::{self, CryptMethod, EncryptDict};
 use crate::error::{Error, Result};
 use crate::geom::Rect;
+use crate::util::data::Data;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -15,6 +16,9 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 thread_local! {
     static RESOLVE_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
+
+/// Files from this size on are mapped by [`Document::open_mapped`].
+const MAPPED: u64 = 8 << 20;
 
 /// A decoded object stream.
 struct ObjStm {
@@ -45,7 +49,41 @@ pub(crate) struct WriteCrypt {
     pub encrypt_dict: Option<ObjRef>,
 }
 
-/// Flattened page tree entry.
+/// Where a page is, and what it has from the branches of the tree above it.
+/// Its dictionary is read when it is asked for: there can be 100 000 pages.
+struct PagePlace {
+    at: Place,
+    from: Arc<Inherited>,
+}
+
+enum Place {
+    Object(ObjRef),
+    /// Pages that are no objects of their own.
+    Direct(Arc<Dict>),
+}
+
+#[derive(Default)]
+struct Inherited {
+    resources: Option<Object>,
+    media_box: Option<Object>,
+    crop_box: Option<Object>,
+    rotate: Option<i64>,
+}
+
+impl Inherited {
+    /// What a node of the tree has itself, or else from above.
+    fn with(&self, doc: &Document, d: &Dict) -> Inherited {
+        let own = |key: &[u8], above: &Option<Object>| d.get(key).or(above.as_ref()).cloned();
+        Inherited {
+            resources: own(b"Resources", &self.resources),
+            media_box: own(b"MediaBox", &self.media_box),
+            crop_box: own(b"CropBox", &self.crop_box),
+            rotate: doc.dict_get_int(d, b"Rotate").or(self.rotate),
+        }
+    }
+}
+
+/// A page of the tree.
 #[derive(Clone, Debug)]
 pub struct PageNode {
     pub id: Option<ObjRef>,
@@ -58,7 +96,7 @@ pub struct PageNode {
 }
 
 pub(crate) struct DocInner {
-    pub data: Arc<[u8]>,
+    pub data: Data,
     entries: Vec<Option<XrefEntry>>,
     cache: Vec<OnceLock<Object>>,
     pub trailer: Dict,
@@ -67,7 +105,7 @@ pub(crate) struct DocInner {
     crypt: RwLock<Option<Arc<CryptState>>>,
     pub version: (u8, u8),
     pub repaired: bool,
-    pages: OnceLock<Vec<PageNode>>,
+    pages: OnceLock<Vec<PagePlace>>,
     pub(crate) resources: crate::render::cache::DocCaches,
 }
 
@@ -85,15 +123,29 @@ impl std::fmt::Debug for Document {
 
 impl Document {
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Document> {
-        Document::from_shared(crate::util::file::read(path.as_ref())?)
+        Document::from_data(crate::util::file::read(path.as_ref())?.into())
+    }
+
+    /// Opens a file without reading all of it into memory if it is a large
+    /// one. Nobody may write to it as long as the document is in use:
+    /// a program that reads what was cut off is ended by the system.
+    pub fn open_mapped(path: impl AsRef<std::path::Path>) -> Result<Document> {
+        let path = path.as_ref();
+        if std::fs::metadata(path)?.len() < MAPPED {
+            return Document::open(path);
+        }
+        Document::from_data(Data::map(path)?)
     }
 
     pub fn from_bytes(data: Vec<u8>) -> Result<Document> {
-        let buf: Arc<[u8]> = Arc::from(data);
-        Document::from_shared(buf)
+        Document::from_data(data.into())
     }
 
     pub fn from_shared(buf: Arc<[u8]>) -> Result<Document> {
+        Document::from_data(buf.into())
+    }
+
+    fn from_data(buf: Data) -> Result<Document> {
         let (header_offset, version) = find_header(&buf);
         // First try the xref chain, then fall back to a full scan.
         let mut table = None;
@@ -133,7 +185,7 @@ impl Document {
         Ok(doc)
     }
 
-    fn build(buf: Arc<[u8]>, t: XrefTable, version: (u8, u8), repaired: bool) -> Document {
+    fn build(buf: Data, t: XrefTable, version: (u8, u8), repaired: bool) -> Document {
         let n = t.entries.len();
         let mut cache = Vec::with_capacity(n);
         cache.resize_with(n, OnceLock::new);
@@ -203,7 +255,7 @@ impl Document {
 
     /// Finds the objects of a damaged file by reading all of it. `root` is the
     /// catalog the file's own trailer names: it goes before other trailers.
-    fn repair(buf: Arc<[u8]>, version: (u8, u8), root: Option<ObjRef>) -> Result<Document> {
+    fn repair(buf: Data, version: (u8, u8), root: Option<ObjRef>) -> Result<Document> {
         let (mut table, objstms) = xref::repair_scan(&buf);
         // Register objects in object streams (only where no direct definition exists).
         let tmp = Document::build(buf.clone(), XrefTable { entries: table.entries.clone(), trailer: Dict::new(), repaired: true }, version, true);
@@ -755,91 +807,93 @@ impl Document {
         v.as_string().map(crate::font::encodings::decode_pdf_text_string)
     }
 
-    fn pages(&self) -> &Vec<PageNode> {
-        self.inner.pages.get_or_init(|| self.flatten_page_tree())
+    fn pages(&self) -> &[PagePlace] {
+        self.inner.pages.get_or_init(|| self.page_places())
     }
 
-    fn flatten_page_tree(&self) -> Vec<PageNode> {
+    /// The pages in their order.
+    fn page_places(&self) -> Vec<PagePlace> {
         let mut out = Vec::new();
-        let cat = self.catalog();
-        let root = cat.get(b"Pages").cloned().unwrap_or(Object::Null);
         let mut visited = std::collections::HashSet::new();
-        // Stack of (node, inherited res, mediabox, cropbox, rotate)
-        struct Inh {
-            res: Option<Object>,
-            mb: Option<Object>,
-            cb: Option<Object>,
-            rot: Option<i64>,
-        }
-        let mut stack: Vec<(Object, Arc<Inh>)> = vec![(root, Arc::new(Inh { res: None, mb: None, cb: None, rot: None }))];
-        while let Some((node_ref, inh)) = stack.pop() {
-            let node = self.resolve(&node_ref);
-            let Some(d) = node.as_dict() else { continue };
-            let d = Arc::new(d.clone());
+        let root = self.catalog().get(b"Pages").cloned().unwrap_or(Object::Null);
+        let mut stack = vec![(root, Arc::new(Inherited::default()))];
+        while let Some((node, from)) = stack.pop() {
+            let Some(d) = self.node(&node) else { continue };
             let kids = self.dict_get(&d, b"Kids");
-            let is_page = d.is_type(b"Page") || (kids.as_array().is_none() && !d.is_type(b"Pages"));
-            let res = d.get(b"Resources").cloned().or_else(|| inh.res.clone());
-            let mb = d.get(b"MediaBox").cloned().or_else(|| inh.mb.clone());
-            let cb = d.get(b"CropBox").cloned().or_else(|| inh.cb.clone());
-            let rot = self.dict_get_int(&d, b"Rotate").or(inh.rot);
-            if is_page {
-                out.push(PageNode {
-                    id: node_ref.as_ref(),
-                    dict: d,
-                    resources: res,
-                    media_box: mb,
-                    crop_box: cb,
-                    rotate: rot.unwrap_or(0),
-                });
+            if d.is_type(b"Page") || (kids.as_array().is_none() && !d.is_type(b"Pages")) {
+                out.push(PagePlace { at: node.as_ref().map_or(Place::Direct(d), Place::Object), from });
                 if out.len() > 1_000_000 {
                     break;
                 }
             } else if let Some(kids) = kids.as_array() {
                 // A page may be in the tree more than once; a branch only once, so that a loop ends.
-                if node_ref.as_ref().is_some_and(|r| !visited.insert(r)) {
+                if node.as_ref().is_some_and(|r| !visited.insert(r)) {
                     continue;
                 }
-                let inh = Arc::new(Inh { res, mb, cb, rot });
-                for k in kids.iter().rev() {
-                    stack.push((k.clone(), inh.clone()));
-                }
+                let from = Arc::new(from.with(self, &d));
+                stack.extend(kids.iter().rev().map(|k| (k.clone(), from.clone())));
             }
         }
         if out.is_empty() {
             // Broken page tree: collect all /Type /Page objects in file order.
-            for num in 1..self.inner.entries.len() as u32 {
-                if self.entry(num).is_none() {
-                    continue;
-                }
-                let o = self.get(ObjRef::new(num, 0));
-                if let Some(d) = o.as_dict() {
-                    if d.is_type(b"Page") {
-                        out.push(PageNode {
-                            id: Some(ObjRef::new(num, 0)),
-                            dict: Arc::new(d.clone()),
-                            resources: d.get(b"Resources").cloned(),
-                            media_box: d.get(b"MediaBox").cloned(),
-                            crop_box: d.get(b"CropBox").cloned(),
-                            rotate: self.dict_get_int(d, b"Rotate").unwrap_or(0),
-                        });
-                    }
+            let from = Arc::new(Inherited::default());
+            for num in (1..self.inner.entries.len() as u32).filter(|n| self.entry(*n).is_some()) {
+                let r = ObjRef::new(num, 0);
+                if self.once(r).as_dict().is_some_and(|d| d.is_type(b"Page")) {
+                    out.push(PagePlace { at: Place::Object(r), from: from.clone() });
                 }
             }
         }
+        out.shrink_to_fit();
         out
+    }
+
+    /// An object that is not kept in memory for others who may ask for it.
+    fn once(&self, r: ObjRef) -> Object {
+        match self.inner.cache.get(r.num as usize).map(|c| c.get()) {
+            Some(Some(o)) => o.clone(),
+            Some(None) => self.load_object(r.num),
+            None => Object::Null,
+        }
+    }
+
+    /// The dictionary of a node of the page tree.
+    fn node(&self, o: &Object) -> Option<Arc<Dict>> {
+        match o {
+            Object::Ref(r) => match self.once(*r) {
+                Object::Ref(_) => self.node(&self.resolve(o)),
+                o => self.node(&o),
+            },
+            Object::Dict(d) => Some(d.clone()),
+            Object::Stream(s) => Some(Arc::new(s.dict.clone())),
+            _ => None,
+        }
     }
 
     pub fn page_count(&self) -> usize {
         self.pages().len()
     }
 
-    pub fn page_node(&self, index: usize) -> Result<&PageNode> {
-        self.pages().get(index).ok_or(Error::PageRange(index))
+    pub fn page_node(&self, index: usize) -> Result<PageNode> {
+        let place = self.pages().get(index).ok_or(Error::PageRange(index))?;
+        let (id, dict) = match &place.at {
+            Place::Object(r) => (Some(*r), self.node(&Object::Ref(*r)).unwrap_or_default()),
+            Place::Direct(d) => (None, d.clone()),
+        };
+        let own = place.from.with(self, &dict);
+        Ok(PageNode { id, dict, resources: own.resources, media_box: own.media_box, crop_box: own.crop_box, rotate: own.rotate.unwrap_or(0) })
+    }
+
+    /// The object that a page is, if it is one of its own.
+    pub fn page_id(&self, index: usize) -> Option<ObjRef> {
+        match self.pages().get(index)?.at {
+            Place::Object(r) => Some(r),
+            Place::Direct(_) => None,
+        }
     }
 
     pub fn page(&self, index: usize) -> Result<crate::pdf::page::Page> {
-        let node = self.page_node(index)?.clone();
-        Ok(crate::pdf::page::Page::new(self.clone(), index, node))
+        Ok(crate::pdf::page::Page::new(self.clone(), index, self.page_node(index)?))
     }
 
     /// Reads a rectangle array (resolving refs).

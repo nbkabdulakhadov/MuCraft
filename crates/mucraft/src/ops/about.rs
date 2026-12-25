@@ -205,7 +205,7 @@ fn set_bookmarks(t: &Task) -> Res<Vec<File>> {
                     return Err(format!("{path}.pageNumber {n} is past the last page {count}"));
                 }
                 let page = t.doc.page(n as usize - 1).map_err(|e| e.to_string())?;
-                let id = t.doc.page_node(n as usize - 1).ok().and_then(|p| p.id).ok_or("the page is no object of its own")?;
+                let id = t.doc.page_id(n as usize - 1).ok_or("the page is no object of its own")?;
                 // To its top as it is seen, as large as the reader has it.
                 let place = if page.rotation() == 0 {
                     let b = page.crop_box();

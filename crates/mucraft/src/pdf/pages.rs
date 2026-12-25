@@ -91,7 +91,7 @@ pub fn gather<'a>(docs: &[&'a Document], leaves: &[Leaf], titles: Option<&[Strin
     for (k, from) in docs.iter().enumerate().skip(1) {
         let mut g = Guest::new(from);
         for l in leaves.iter().filter(|l| l.doc == k) {
-            if let Some(r) = l.page.and_then(|p| from.page_node(p).ok()?.id) {
+            if let Some(r) = l.page.and_then(|p| from.page_id(p)) {
                 if let std::collections::hash_map::Entry::Vacant(v) = g.map.entry(r.num) {
                     v.insert(e.alloc());
                 }

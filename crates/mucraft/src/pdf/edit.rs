@@ -125,7 +125,7 @@ impl<'a> Edit<'a> {
 
     /// A page as it is by now, if it is an object of its own.
     pub fn page(&self, i: usize) -> Option<(ObjRef, Dict)> {
-        let r = self.doc.page_node(i).ok()?.id?;
+        let r = self.doc.page_id(i)?;
         Some((r, self.dict(r)))
     }
 
@@ -133,7 +133,7 @@ impl<'a> Edit<'a> {
     /// the things that it uses, given with the kind of resource that each is.
     pub fn draw(&mut self, page: usize, under: bool, things: &[(&[u8], Object)], content: impl Fn(&[String]) -> String) {
         let Some((id, mut d)) = self.page(page) else { return };
-        let inherited = self.doc.page_node(page).ok().and_then(|n| n.resources.clone());
+        let inherited = self.doc.page_node(page).ok().and_then(|n| n.resources);
         let mut res = d.get(b"Resources").cloned().or(inherited).map(|o| self.resolve(&o)).and_then(|o| o.as_dict().cloned()).unwrap_or_default();
         let mut names = Vec::new();
         for (kind, thing) in things {

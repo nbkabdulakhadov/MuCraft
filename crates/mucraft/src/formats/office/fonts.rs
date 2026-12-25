@@ -5,7 +5,7 @@
 //! `MUCRAFT_FONTS` names more directories to look in first (separated like
 //! `PATH`).
 
-use crate::font::data::FontData;
+use crate::font::data;
 use crate::font::sfnt::SfntFont;
 use crate::font::shape::{Shaper, Tag};
 use crate::font::{encodings, glyphlist, otl};
@@ -473,7 +473,7 @@ fn program(path: &Path, index: u32) -> Option<Arc<FontProgram>> {
     if let Some(p) = c.lock().unwrap().get(&(path.to_path_buf(), index)) {
         return p.clone();
     }
-    let p = FontData::open(path)
+    let p = data::open(path)
         .ok()
         .and_then(|d| if d.starts_with(b"ttcf") { FontProgram::from_sfnt_index(d, index) } else { FontProgram::from_file_bytes(d) })
         .map(Arc::new);

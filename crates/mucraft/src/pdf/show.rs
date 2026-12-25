@@ -125,7 +125,7 @@ pub fn lines(doc: &Document) -> String {
 pub fn outline(doc: &Document) -> String {
     let mut s = String::new();
     if let Object::Dict(o) = doc.dict_get(&doc.catalog(), b"Outlines") {
-        let pages = (0..doc.page_count()).filter_map(|i| doc.page_node(i).ok().and_then(|n| n.id).map(|r| (r, i + 1))).collect();
+        let pages = (0..doc.page_count()).filter_map(|i| doc.page_id(i).map(|r| (r, i + 1))).collect();
         marks(doc, &o, &pages, &mut s, &mut HashSet::new(), 0);
     }
     s

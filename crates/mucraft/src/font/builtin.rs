@@ -37,7 +37,7 @@ static FILES: [File; 13] = [
     file!("DejaVuSans"),
 ];
 
-/// The names of the files and paths that [`FontData::open`] takes.
+/// The names of the files and paths that [`super::data::open`] takes.
 pub fn files() -> impl Iterator<Item = (&'static str, PathBuf)> {
     FILES.iter().map(|f| (f.name, PathBuf::from(format!("{FOLDER}{}", f.name))))
 }
@@ -57,13 +57,13 @@ mod tests {
     #[test]
     fn they_are_what_they_are_called() {
         for (name, path) in files() {
-            let f = SfntFont::parse(FontData::open(&path).unwrap(), 0).unwrap();
+            let f = SfntFont::parse(crate::font::data::open(&path).unwrap(), 0).unwrap();
             let family = f.family_name().unwrap().replace(' ', "");
             assert!(name.starts_with(&family), "{name}: {family}");
             for c in "Az09ÄßЖґΩ•€–".chars() {
                 assert!(f.lookup_unicode(c as u32).is_some_and(|g| g != 0), "{name} has no {c}");
             }
         }
-        assert!(FontData::open(Path::new("builtin:None.ttf")).is_err());
+        assert!(crate::font::data::open(Path::new("builtin:None.ttf")).is_err());
     }
 }

@@ -265,7 +265,7 @@ impl Change<'_, '_> {
     fn page(&mut self, i: usize) {
         let Ok(page) = self.doc.page(i) else { return };
         let Some((id, mut d)) = self.e.page(i) else { return };
-        let node = self.doc.page_node(i).ok().and_then(|n| n.resources.clone());
+        let node = self.doc.page_node(i).ok().and_then(|n| n.resources);
         let res = page.resources().unwrap_or_default();
         let mut out = Vec::new();
         // Black at the start is black of this kind.
