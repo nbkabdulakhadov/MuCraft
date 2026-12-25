@@ -209,8 +209,26 @@ fn open_pages(a: &Args) -> Document {
     open_with(a, |d| d.pages_need_password())
 }
 
+/// Whether an output name, which may have a number in it (`%d`, `%03d`),
+/// is that of the file `input`.
+fn names_input(out: &str, input: &str) -> bool {
+    let full = |p: &std::path::Path| p.parent().and_then(|d| std::fs::canonicalize(if d.as_os_str().is_empty() { std::path::Path::new(".") } else { d }).ok());
+    let (o, i) = (std::path::Path::new(out), std::path::Path::new(input));
+    let (Some(on), Some(inn)) = (o.file_name().and_then(|n| n.to_str()), i.file_name().and_then(|n| n.to_str())) else { return false };
+    let same_name = match on.split_once('%') {
+        None => on == inn,
+        Some((before, rest)) => {
+            let after = rest.trim_start_matches(|c: char| c.is_ascii_digit()).strip_prefix('d').unwrap_or(rest);
+            inn.len() > before.len() + after.len() && inn.starts_with(before) && inn.ends_with(after) && inn[before.len()..inn.len() - after.len()].bytes().all(|b| b.is_ascii_digit())
+        }
+    };
+    same_name && full(o) == full(i)
+}
+
 fn open_with(a: &Args, locked: fn(&Document) -> bool) -> Document {
-    let doc = match Document::open(&a.file) {
+    // A large file is mapped, unless it is written to while it is read.
+    let mapped = !a.out.as_deref().is_some_and(|o| names_input(o, &a.file));
+    let doc = match if mapped { Document::open_mapped(&a.file) } else { Document::open(&a.file) } {
         Ok(d) => d,
         Err(e) => {
             eprintln!("error: cannot open {}: {e}", a.file);
@@ -1025,5 +1043,23 @@ fn main() {
         "text" => cmd_draw(&Args { format: Some("txt".into()), ..a }),
         "bench" => cmd_bench(&a),
         _ => usage(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_input;
+
+    #[test]
+    fn outputs_that_are_the_input() {
+        let dir = std::env::temp_dir();
+        let at = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        assert!(names_input(&at("a.pdf"), &at("a.pdf")));
+        assert!(names_input(&at("page%d.pdf"), &at("page12.pdf")));
+        assert!(names_input(&at("page%03d.pdf"), &at("page007.pdf")));
+        assert!(!names_input(&at("page%d.pdf"), &at("page.pdf")));
+        assert!(!names_input(&at("page%d.png"), &at("page1.pdf")));
+        assert!(!names_input(&at("b.pdf"), &at("a.pdf")));
+        assert!(!names_input("a.pdf", &dir.join("x").join("a.pdf").to_string_lossy()));
     }
 }

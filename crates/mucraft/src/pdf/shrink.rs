@@ -324,6 +324,9 @@ pub fn smallest(doc: &Document, changes: &Changes, passes: impl Into<Passes>) ->
             .collect::<Vec<_>>()
     })
     .concat();
+    // Those of the document are not needed any more.
+    drop(parts);
+    drop(found);
     let first = if p.merge { merge(&objects, &*to) } else { (0..objects.len() as u32).collect() };
     // The largest streams first: the last ones to start are short.
     let mut order: Vec<usize> = (0..objects.len()).filter(|&i| first[i] == i as u32 && objects[i].as_stream().is_some()).collect();
@@ -415,6 +418,8 @@ pub fn smallest(doc: &Document, changes: &Changes, passes: impl Into<Passes>) ->
         out
     });
     // The file: streams, then object streams, then the table.
+    // The text of what is packed is in the packs.
+    let texts = if p.pack { Vec::new() } else { texts };
     let mut out = Output::default();
     out.text(b"%PDF-1.5\n%\xE2\xE3\xCF\xD3\n".to_vec());
     let count = plain.len() + streams.len();
