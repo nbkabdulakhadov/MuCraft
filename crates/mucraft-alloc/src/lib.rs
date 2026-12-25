@@ -94,7 +94,7 @@ mod pool {
     pub const LARGE: usize = 32 << 20;
     /// So many bytes of large blocks are kept, and as many of empty spans; or
     /// more, up to half of what is in use, for that soon needs them again.
-    const KEPT: usize = 64 << 20;
+    const KEPT: usize = 16 << 20;
     /// What small blocks are cut from, and what the kernel is asked for: the
     /// first span of a region has the [`Span`]s of the others.
     const SPAN: usize = 128 << 10;
@@ -558,7 +558,7 @@ mod pool {
     /// Nobody uses it, and it is of that class.
     unsafe fn keep(p: *mut u8, class: usize) {
         let over = |b: &mut Big| {
-            if b.kept <= KEPT.max(b.used / 2) {
+            if b.kept <= KEPT.max(b.used / 4) {
                 return None;
             }
             let c = (SMALLS..CLASSES).rev().find(|c| b.lists[*c].count > 0)?;
